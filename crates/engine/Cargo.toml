@@ -1,0 +1,13 @@
+[package]
+name = "boardgame-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+futures.workspace = true
+rand.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

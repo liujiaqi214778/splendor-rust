@@ -1,0 +1,15 @@
+[package]
+name = "boardgame-client"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "boardgame-client"
+path = "src/main.rs"
+
+[dependencies]
+boardgame-protocol = { path = "../protocol" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

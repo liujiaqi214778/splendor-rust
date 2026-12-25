@@ -1,0 +1,754 @@
+//! Central Lobby coordinator routing logins, room lifecycles, chat, and admin commands.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use boardgame_engine::{ComputePool, GameRegistry};
+use boardgame_protocol::{
+    ERR_AUTH, ERR_FULL, ERR_INVALID_REQ, ERR_LOCKED, ERR_NOT_FOUND, ERR_ROOM_STATE, ERR_VERSION,
+    PROTOCOL_VERSION,
+};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tracing::info;
+
+use crate::room::Room;
+use crate::session::ClientHandle;
+
+#[derive(Clone)]
+struct PlayerEntry {
+    name: String,
+    handle: ClientHandle,
+    room_id: Option<u32>,
+}
+
+struct LobbyInner {
+    players: HashMap<String, PlayerEntry>,
+    conn_to_name: HashMap<u64, String>,
+    rooms: BTreeMap<u32, Arc<Room>>,
+    next_room_id: u32,
+    locked: bool,
+    total_attempts: u64,
+    total_logins: u64,
+}
+
+pub struct LobbyManager {
+    max_players: usize,
+    max_rooms: usize,
+    turn_timeout_override: Option<u64>,
+    registry: GameRegistry,
+    compute: ComputePool,
+    started_at: Instant,
+    inner: Mutex<LobbyInner>,
+}
+
+impl LobbyManager {
+    pub fn new(
+        max_players: usize,
+        max_rooms: usize,
+        default_rooms: usize,
+        default_game: &str,
+        turn_timeout_override: Option<u64>,
+        compute: ComputePool,
+    ) -> Arc<Self> {
+        let registry = GameRegistry::with_builtin_games();
+        let mut rooms = BTreeMap::new();
+        let factory = registry
+            .get(default_game)
+            .expect("default game must be registered");
+
+        let mut next_room_id = 0u32;
+        for _ in 0..default_rooms {
+            let room = Room::new(
+                next_room_id,
+                factory.clone(),
+                compute.clone(),
+                turn_timeout_override,
+            );
+            rooms.insert(next_room_id, room);
+            next_room_id += 1;
+        }
+
+        Arc::new(Self {
+            max_players,
+            max_rooms,
+            turn_timeout_override,
+            registry,
+            compute,
+            started_at: Instant::now(),
+            inner: Mutex::new(LobbyInner {
+                players: HashMap::new(),
+                conn_to_name: HashMap::new(),
+                rooms,
+                next_room_id,
+                locked: false,
+                total_attempts: 0,
+                total_logins: 0,
+            }),
+        })
+    }
+
+    pub fn compute_pool(&self) -> &ComputePool {
+        &self.compute
+    }
+
+    pub async fn lobby_snapshot(&self) -> Value {
+        let (players_meta, rooms_vec): (Vec<(String, Option<u32>)>, Vec<Arc<Room>>) = {
+            let guard = self.inner.lock().await;
+            let mut p: Vec<(String, Option<u32>)> = guard
+                .players
+                .values()
+                .map(|e| (e.name.clone(), e.room_id))
+                .collect();
+            p.sort_by(|a, b| a.0.cmp(&b.0));
+            let r = guard.rooms.values().cloned().collect();
+            (p, r)
+        };
+
+        let mut room_summaries = Vec::with_capacity(rooms_vec.len());
+        let mut seat_states: HashMap<String, (bool, bool)> = HashMap::new();
+        for room in &rooms_vec {
+            let summary = room.summary().await;
+            if let Some(arr) = summary.get("players").and_then(|v| v.as_array()) {
+                for p in arr {
+                    if let Some(name) = p.get("name").and_then(|v| v.as_str()) {
+                        let ready = p.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let in_game = p.get("status").and_then(|v| v.as_str()) == Some("PLAYING");
+                        seat_states.insert(name.to_string(), (ready, in_game));
+                    }
+                }
+            }
+            room_summaries.push(summary);
+        }
+
+        let players_json: Vec<Value> = players_meta
+            .into_iter()
+            .map(|(name, room_id)| {
+                let (ready, in_game) = seat_states.get(&name).copied().unwrap_or((false, false));
+                let status = if in_game {
+                    "PLAYING"
+                } else if room_id.is_some() {
+                    if ready { "READY" } else { "IN_ROOM" }
+                } else {
+                    "LOBBY"
+                };
+                json!({
+                    "name": name,
+                    "status": status,
+                    "room_id": room_id,
+                    "ready": ready,
+                })
+            })
+            .collect();
+
+        json!({
+            "players": players_json,
+            "rooms": room_summaries,
+            "games": self.registry.list_specs(),
+        })
+    }
+
+    pub async fn handle_request(
+        &self,
+        handle: &ClientHandle,
+        req_id: &str,
+        action: &str,
+        data: Value,
+    ) {
+        let Some(obj) = data.as_object() else {
+            handle.reply_error(req_id, ERR_INVALID_REQ, "'data' must be an object");
+            return;
+        };
+
+        if action == "auth.login" {
+            self.handle_login(handle, req_id, obj).await;
+            return;
+        }
+
+        let player_name = {
+            let guard = self.inner.lock().await;
+            guard.conn_to_name.get(&handle.conn_id).cloned()
+        };
+        let Some(name) = player_name else {
+            handle.reply_error(req_id, ERR_AUTH, "Authenticate with 'auth.login' first");
+            return;
+        };
+
+        match action {
+            "ping" => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                handle.reply(req_id, json!({ "ts": ts }));
+            }
+            "lobby.state" => {
+                let snap = self.lobby_snapshot().await;
+                handle.reply(req_id, snap);
+            }
+            "room.create" => self.handle_room_create(&name, handle, req_id, obj).await,
+            "room.join" => self.handle_room_join(&name, handle, req_id, obj).await,
+            "room.leave" => self.handle_room_leave(&name, handle, req_id).await,
+            "room.info" => self.handle_room_info(&name, handle, req_id, obj).await,
+            "room.config" => self.handle_room_config(&name, handle, req_id, obj).await,
+            "room.ready" => self.handle_room_ready(&name, handle, req_id).await,
+            "game.action" => self.handle_game_action(&name, handle, req_id, obj).await,
+            "chat.send" => self.handle_chat(&name, handle, req_id, obj).await,
+            _ => {
+                handle.reply_error(req_id, ERR_INVALID_REQ, format!("Unknown action '{action}'"));
+            }
+        }
+    }
+
+    pub async fn disconnect(&self, conn_id: u64) {
+        let removed: Option<(String, Option<Arc<Room>>)> = {
+            let mut guard = self.inner.lock().await;
+            let Some(name) = guard.conn_to_name.remove(&conn_id) else {
+                return;
+            };
+            let room_arc = guard
+                .players
+                .remove(&name)
+                .and_then(|p| p.room_id)
+                .and_then(|rid| guard.rooms.get(&rid).cloned());
+            Some((name, room_arc))
+        };
+
+        if let Some((name, room_opt)) = removed {
+            if let Some(room) = room_opt {
+                room.remove_player(&name, "disconnected from").await;
+            }
+            info!("Player '{name}' disconnected");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Request handlers
+    // ------------------------------------------------------------------
+
+    async fn handle_login(
+        &self,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let name_result: Result<String, (&'static str, String)> = {
+            let mut guard = self.inner.lock().await;
+            guard.total_attempts += 1;
+
+            if guard.conn_to_name.contains_key(&handle.conn_id) {
+                Err((ERR_AUTH, "Already logged in".to_string()))
+            } else {
+                let version = data.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                if version != PROTOCOL_VERSION {
+                    Err((
+                        ERR_VERSION,
+                        format!(
+                            "Protocol mismatch: client={version}, server={PROTOCOL_VERSION}"
+                        ),
+                    ))
+                } else if guard.locked {
+                    Err((ERR_LOCKED, "Server is currently locked".to_string()))
+                } else if guard.players.len() >= self.max_players {
+                    Err((
+                        ERR_FULL,
+                        format!("Server is full (max {} players)", self.max_players),
+                    ))
+                } else {
+                    let name = data
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if name.is_empty()
+                        || name.chars().count() > 15
+                        || name.chars().any(char::is_whitespace)
+                    {
+                        Err((
+                            ERR_AUTH,
+                            "Username must be 1-15 non-whitespace characters".to_string(),
+                        ))
+                    } else if guard.players.contains_key(&name) {
+                        Err((ERR_AUTH, format!("Username '{name}' is already online")))
+                    } else {
+                        guard.players.insert(
+                            name.clone(),
+                            PlayerEntry {
+                                name: name.clone(),
+                                handle: handle.clone(),
+                                room_id: None,
+                            },
+                        );
+                        guard.conn_to_name.insert(handle.conn_id, name.clone());
+                        guard.total_logins += 1;
+                        Ok(name)
+                    }
+                }
+            }
+        };
+
+        match name_result {
+            Ok(name) => {
+                info!("Player '{name}' logged in from {}", handle.peer);
+                let snap = self.lobby_snapshot().await;
+                handle.reply(req_id, json!({ "name": name, "lobby": snap }));
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_room_create(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let game_name = data
+            .get("game")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Splendor");
+
+        let factory = match self.registry.get(game_name) {
+            Ok(f) => f,
+            Err(msg) => {
+                handle.reply_error(req_id, ERR_NOT_FOUND, msg);
+                return;
+            }
+        };
+
+        // Check if player is currently in an active playing match
+        let prev_room = {
+            let guard = self.inner.lock().await;
+            guard
+                .players
+                .get(name)
+                .and_then(|p| p.room_id)
+                .and_then(|rid| guard.rooms.get(&rid).cloned())
+        };
+        if let Some(r) = &prev_room {
+            if r.is_playing().await {
+                handle.reply_error(req_id, ERR_ROOM_STATE, "Leave your active game first");
+                return;
+            }
+        }
+
+        let new_room = {
+            let mut guard = self.inner.lock().await;
+            if guard.rooms.len() >= self.max_rooms {
+                handle.reply_error(
+                    req_id,
+                    ERR_FULL,
+                    format!("Max rooms ({}) reached", self.max_rooms),
+                );
+                return;
+            }
+            let rid = guard.next_room_id;
+            guard.next_room_id += 1;
+            let room = Room::new(
+                rid,
+                factory,
+                self.compute.clone(),
+                self.turn_timeout_override,
+            );
+            guard.rooms.insert(rid, room.clone());
+            room
+        };
+
+        if let Some(old) = prev_room {
+            old.remove_player(name, "left").await;
+        }
+
+        match new_room.add_player(name.to_string(), handle.clone()).await {
+            Ok(summary) => {
+                let mut guard = self.inner.lock().await;
+                if let Some(p) = guard.players.get_mut(name) {
+                    p.room_id = Some(new_room.room_id);
+                }
+                handle.reply(req_id, json!({ "room": summary }));
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_room_join(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let Some(room_id) = data.get("room_id").and_then(|v| v.as_u64()).map(|n| n as u32) else {
+            handle.reply_error(req_id, ERR_INVALID_REQ, "'room_id' must be a non-negative integer");
+            return;
+        };
+
+        let (prev_room, target_room) = {
+            let guard = self.inner.lock().await;
+            let prev = guard
+                .players
+                .get(name)
+                .and_then(|p| p.room_id)
+                .and_then(|rid| guard.rooms.get(&rid).cloned());
+            let target = guard.rooms.get(&room_id).cloned();
+            (prev, target)
+        };
+
+        let Some(target) = target_room else {
+            handle.reply_error(req_id, ERR_NOT_FOUND, format!("Room #{room_id} does not exist"));
+            return;
+        };
+
+        if let Some(prev) = &prev_room {
+            if prev.room_id == room_id {
+                let summary = target.summary().await;
+                handle.reply(req_id, json!({ "room": summary }));
+                return;
+            }
+            if prev.is_playing().await {
+                handle.reply_error(req_id, ERR_ROOM_STATE, "Cannot switch rooms during a game");
+                return;
+            }
+        }
+
+        match target.add_player(name.to_string(), handle.clone()).await {
+            Ok(summary) => {
+                if let Some(prev) = prev_room {
+                    prev.remove_player(name, "left").await;
+                }
+                let mut guard = self.inner.lock().await;
+                if let Some(p) = guard.players.get_mut(name) {
+                    p.room_id = Some(room_id);
+                }
+                handle.reply(req_id, json!({ "room": summary }));
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_room_leave(&self, name: &str, handle: &ClientHandle, req_id: &str) {
+        let prev = {
+            let mut guard = self.inner.lock().await;
+            let Some(p) = guard.players.get_mut(name) else {
+                return;
+            };
+            let rid = p.room_id.take();
+            rid.map(|id| (id, guard.rooms.get(&id).cloned()))
+        };
+
+        let Some((prev_id, room_opt)) = prev else {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "You are not in any room");
+            return;
+        };
+        if let Some(room) = room_opt {
+            room.remove_player(name, "left").await;
+        }
+        let snap = self.lobby_snapshot().await;
+        handle.reply(req_id, json!({ "left_room_id": prev_id, "lobby": snap }));
+    }
+
+    async fn handle_room_info(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let target_id = if let Some(v) = data.get("room_id") {
+            if v.is_null() {
+                let guard = self.inner.lock().await;
+                guard.players.get(name).and_then(|p| p.room_id)
+            } else {
+                match v.as_u64() {
+                    Some(n) => Some(n as u32),
+                    None => {
+                        handle.reply_error(req_id, ERR_INVALID_REQ, "'room_id' must be an integer");
+                        return;
+                    }
+                }
+            }
+        } else {
+            let guard = self.inner.lock().await;
+            guard.players.get(name).and_then(|p| p.room_id)
+        };
+
+        let Some(rid) = target_id else {
+            handle.reply_error(
+                req_id,
+                ERR_ROOM_STATE,
+                "Specify a room_id or join a room first",
+            );
+            return;
+        };
+
+        let room = {
+            let guard = self.inner.lock().await;
+            guard.rooms.get(&rid).cloned()
+        };
+        let Some(room) = room else {
+            handle.reply_error(req_id, ERR_NOT_FOUND, format!("Room #{rid} does not exist"));
+            return;
+        };
+        let summary = room.summary().await;
+        handle.reply(req_id, json!({ "room": summary }));
+    }
+
+    async fn handle_room_config(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let room = self.current_room_of(name).await;
+        let Some(room) = room else {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "Join a room before changing settings");
+            return;
+        };
+        let Some(settings) = data.get("settings").and_then(|v| v.as_object()) else {
+            handle.reply_error(
+                req_id,
+                ERR_INVALID_REQ,
+                "'settings' must be a non-empty object",
+            );
+            return;
+        };
+
+        match room.update_config(name, handle.conn_id, settings).await {
+            Ok((applied, summary)) => {
+                handle.reply(req_id, json!({ "applied": applied, "room": summary }));
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_room_ready(&self, name: &str, handle: &ClientHandle, req_id: &str) {
+        let Some(room) = self.current_room_of(name).await else {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "Join a room before toggling ready");
+            return;
+        };
+        match room.toggle_ready(name).await {
+            Ok((ready, summary)) => {
+                handle.reply(req_id, json!({ "ready": ready, "room": summary }));
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_game_action(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let Some(room) = self.current_room_of(name).await else {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "You are not in an active game");
+            return;
+        };
+        let Some(action) = data.get("action").filter(|v| v.is_object()).cloned() else {
+            handle.reply_error(
+                req_id,
+                ERR_INVALID_REQ,
+                "'action' payload must be an object",
+            );
+            return;
+        };
+
+        match room.apply_player_action(name, action).await {
+            Ok(events) => {
+                handle.reply(req_id, json!({ "events": events }));
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_chat(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let text = data
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if text.is_empty() {
+            handle.reply_error(req_id, ERR_INVALID_REQ, "Chat message cannot be empty");
+            return;
+        }
+
+        if let Some(target_raw) = data.get("to").and_then(|v| v.as_str()) {
+            let target = target_raw.trim();
+            if !target.is_empty() {
+                let recipient = {
+                    let guard = self.inner.lock().await;
+                    guard.players.get(target).map(|p| p.handle.clone())
+                };
+                let Some(rec_handle) = recipient else {
+                    handle.reply_error(req_id, ERR_NOT_FOUND, format!("Player '{target}' is offline"));
+                    return;
+                };
+                let payload = json!({
+                    "scope": "whisper",
+                    "from": name,
+                    "to": target,
+                    "message": text,
+                });
+                let _ = rec_handle.push("chat.message", payload.clone());
+                if rec_handle.conn_id != handle.conn_id {
+                    let _ = handle.push("chat.message", payload);
+                }
+                handle.reply(req_id, json!({ "delivered": true }));
+                return;
+            }
+        }
+
+        if let Some(room) = self.current_room_of(name).await {
+            room.broadcast_chat(name, text).await;
+        } else {
+            let peers: Vec<ClientHandle> = {
+                let guard = self.inner.lock().await;
+                guard
+                    .players
+                    .values()
+                    .filter(|p| p.room_id.is_none())
+                    .map(|p| p.handle.clone())
+                    .collect()
+            };
+            let payload = json!({
+                "scope": "lobby",
+                "from": name,
+                "message": text,
+            });
+            for peer in peers {
+                let _ = peer.push("chat.message", payload.clone());
+            }
+        }
+        handle.reply(req_id, json!({ "delivered": true }));
+    }
+
+    async fn current_room_of(&self, name: &str) -> Option<Arc<Room>> {
+        let guard = self.inner.lock().await;
+        let rid = guard.players.get(name)?.room_id?;
+        guard.rooms.get(&rid).cloned()
+    }
+
+    // ------------------------------------------------------------------
+    // Admin commands
+    // ------------------------------------------------------------------
+
+    pub async fn set_locked(&self, locked: bool) {
+        self.inner.lock().await.locked = locked;
+    }
+
+    pub async fn is_locked(&self) -> bool {
+        self.inner.lock().await.locked
+    }
+
+    pub async fn kick_player(&self, name: &str, reason: &str) -> bool {
+        let target = {
+            let guard = self.inner.lock().await;
+            guard.players.get(name).map(|p| p.handle.clone())
+        };
+        if let Some(h) = target {
+            h.kick(reason);
+            self.disconnect(h.conn_id).await;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn kick_all(&self, reason: &str) {
+        let handles: Vec<ClientHandle> = {
+            let guard = self.inner.lock().await;
+            guard.players.values().map(|p| p.handle.clone()).collect()
+        };
+        for h in handles {
+            h.kick(reason);
+            self.disconnect(h.conn_id).await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.set_locked(true).await;
+        let rooms: Vec<Arc<Room>> = self.inner.lock().await.rooms.values().cloned().collect();
+        for r in rooms {
+            r.shutdown().await;
+        }
+        self.kick_all("Server is shutting down").await;
+    }
+
+    pub async fn format_report(&self) -> String {
+        let uptime = self.started_at.elapsed().as_secs();
+        let hours = uptime / 3600;
+        let mins = (uptime % 3600) / 60;
+        let secs = uptime % 60;
+
+        let (online, locked, logins, attempts, rooms_vec) = {
+            let guard = self.inner.lock().await;
+            (
+                guard.players.len(),
+                guard.locked,
+                guard.total_logins,
+                guard.total_attempts,
+                guard.rooms.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let snap = self.lobby_snapshot().await;
+        let mut lines = vec![
+            format!(
+                "Online players: {online}/{} | Locked: {locked} | CPU pool threads: {}",
+                self.max_players,
+                self.compute.num_threads()
+            ),
+            format!("Connections: {logins} logged in / {attempts} attempted"),
+            format!("Uptime: {hours}h {mins}m {secs}s"),
+            "Players:".to_string(),
+        ];
+
+        let players = snap["players"].as_array().cloned().unwrap_or_default();
+        if players.is_empty() {
+            lines.push("  (none)".to_string());
+        } else {
+            for (idx, p) in players.iter().enumerate() {
+                let pname = p["name"].as_str().unwrap_or("?");
+                let status = p["status"].as_str().unwrap_or("?");
+                let room_tag = p["room_id"]
+                    .as_u64()
+                    .map(|rid| format!(" (Room #{rid})"))
+                    .unwrap_or_default();
+                lines.push(format!("  {}. {pname} [{status}]{room_tag}", idx + 1));
+            }
+        }
+
+        lines.push("Rooms:".to_string());
+        for r in rooms_vec {
+            let s = r.summary().await;
+            lines.push(format!(
+                "  Room #{} [{}] - {} ({}/{})",
+                s["room_id"], s["game"], s["status"], s["player_count"], s["max_players"]
+            ));
+        }
+        lines.join("\n")
+    }
+}

@@ -1,0 +1,160 @@
+"""Cross-language end-to-end test: Python CLI & Textual TUI clients <-> Rust boardgame-server."""
+
+import asyncio
+import os
+import socket
+import subprocess
+import sys
+import unittest
+
+from textual.widgets import Button, ContentSwitcher, Input
+
+from client.net import NetworkClient, ServerError
+from client.tui import BoardGameTUIApp
+
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+RUST_SERVER_BIN = os.path.join(ROOT_DIR, "target", "debug", "boardgame-server")
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        if not os.path.exists(RUST_SERVER_BIN):
+            self.fail(
+                f"Rust server binary not found at {RUST_SERVER_BIN}. Run `cargo build` first."
+            )
+        self.port = _pick_free_port()
+        self.proc = subprocess.Popen(
+            [
+                RUST_SERVER_BIN,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.port),
+                "--rooms",
+                "2",
+                "--cpu-threads",
+                "2",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        # Wait until Rust TCP listener accepts connections
+        for _ in range(50):
+            try:
+                r, w = await asyncio.open_connection("127.0.0.1", self.port)
+                w.close()
+                await w.wait_closed()
+                break
+            except OSError:
+                await asyncio.sleep(0.05)
+        else:
+            self.fail("Rust boardgame-server failed to start in time")
+        self.clients = []
+
+    async def asyncTearDown(self) -> None:
+        for c in self.clients:
+            await c.close()
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+    async def _connect_py_client(self, name: str) -> NetworkClient:
+        c = NetworkClient()
+        await c.connect("127.0.0.1", self.port)
+        await c.login(name)
+        self.clients.append(c)
+        return c
+
+    @staticmethod
+    async def _wait_event(client: NetworkClient, name: str, timeout: float = 3.0):
+        async def _consume():
+            while True:
+                item = await client.event_queue.get()
+                if item["event"] == name:
+                    return item["data"]
+
+        return await asyncio.wait_for(_consume(), timeout=timeout)
+
+    async def test_python_textual_tui_and_net_client_against_rust_server(self) -> None:
+        bob = await self._connect_py_client("bob")
+
+        # Duplicate login rejected by Rust server
+        dup = NetworkClient()
+        await dup.connect("127.0.0.1", self.port)
+        self.clients.append(dup)
+        with self.assertRaises(ServerError):
+            await dup.login("bob")
+
+        # Launch Python Textual TUI for Alice connected directly to Rust server!
+        app = BoardGameTUIApp("127.0.0.1", self.port, "alice")
+        async with app.run_test(size=(140, 48)) as pilot:
+            await pilot.pause(0.15)
+            switcher = app.query_one("#stage-switcher", ContentSwitcher)
+            self.assertEqual(switcher.current, "pane-lobby")
+
+            # Alice joins Room #0 and configures target_score=12
+            app.query_one("#btn-join-selected", Button).press()
+            await pilot.pause(0.1)
+            self.assertEqual(switcher.current, "pane-room")
+
+            app.query_one("#inp-target-score", Input).value = "12"
+            app.query_one("#btn-apply-config", Button).press()
+            await pilot.pause(0.1)
+
+            # Bob joins Room #0 & readies; Alice clicks Ready -> Rust server starts Splendor!
+            await bob.request("room.join", {"room_id": 0})
+            await bob.request("room.ready")
+            app.query_one("#btn-ready", Button).press()
+            await pilot.pause(0.15)
+
+            self.assertEqual(switcher.current, "pane-game")
+            bob_state = await self._wait_event(bob, "game.state")
+            self.assertEqual(bob_state["view"]["winning_score"], 12)
+
+            if bob_state["view"]["current_player"] == "bob":
+                await bob.request("game.action", {"action": {"type": "pass"}})
+                bob_state = await self._wait_event(bob, "game.state")
+                await pilot.pause(0.1)
+            self.assertEqual(bob_state["view"]["current_player"], "alice")
+
+            # Alice takes 3 gems (W, U, G) via Textual buttons -> Rust server validates & broadcasts
+            app.query_one("#btn-gem-0", Button).press()
+            app.query_one("#btn-gem-1", Button).press()
+            app.query_one("#btn-gem-2", Button).press()
+            await pilot.pause()
+            app.query_one("#btn-take-confirm", Button).press()
+
+            after_take = await self._wait_event(bob, "game.state")
+            alice_view = next(
+                p for p in after_take["view"]["players"] if p["name"] == "alice"
+            )
+            self.assertEqual(alice_view["gems"][:3], [1, 1, 1])
+
+            # Bob passes back; Alice blind-reserves Tier 1 -> Bob sees hidden=True
+            await bob.request("game.action", {"action": {"type": "pass"}})
+            await self._wait_event(bob, "game.state")
+            await pilot.pause(0.1)
+
+            app.query_one("#btn-blind-1", Button).press()
+            after_res = await self._wait_event(bob, "game.state")
+            alice_res_for_bob = next(
+                p for p in after_res["view"]["players"] if p["name"] == "alice"
+            )["reserved"][0]
+            self.assertTrue(alice_res_for_bob["hidden"])
+
+            # Alice leaves via TUI button -> Bob receives forfeit game.ended from Rust server
+            app.query_one("#btn-leave-game", Button).press()
+            ended = await self._wait_event(bob, "game.ended")
+            self.assertEqual(ended["result"]["reason"], "forfeit")
+
+
+if __name__ == "__main__":
+    unittest.main()

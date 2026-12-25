@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "boardgame-client-py"
+version = "2.0.0"
+description = "Standalone Python CLI & Textual TUI thin client for splendor-rust"
+requires-python = ">=3.14"
+dependencies = [
+    "colorama>=0.4.6",
+    "mcp>=2.4.1",
+    "textual>=8.2.8",
+]
+
+[project.scripts]
+boardgame-client = "client.__main__:main"
+boardgame-mcp = "client.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["protocol*", "client*"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
