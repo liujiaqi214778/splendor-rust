@@ -6,8 +6,9 @@
 
 ```text
   ┌──────────────────────────┐        ┌───────────────────────────────────┐
-  │ Rust CLI (client-rs)     │        │ Python Client (client-py/, uv)    │
-  │ 单文件二进制纯命令行     │        │ --mode cli | --tui (Textual) | MCP│
+  │ Rust Client (client-rs)  │        │ Python Client (client-py/, uv)    │
+  │ CLI 默认 | --features gui│        │ --mode cli | --tui (Textual) | MCP│
+  │ (iced 原生桌面 GUI 可选) │        │                                   │
   └────────────┬─────────────┘        └─────────────────┬─────────────────┘
                └──────────────────┬─────────────────────┘
                                   │ TCP + 4B BE Length + UTF-8 JSON (v2.0)

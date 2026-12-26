@@ -27,6 +27,9 @@ jobs:
       - name: Run cargo clippy
         run: cargo clippy --workspace --all-targets
 
+      - name: Check optional iced GUI build
+        run: cargo check -p boardgame-client --features gui
+
       - name: Run cargo test
         run: cargo test --workspace
 

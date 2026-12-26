@@ -11,7 +11,7 @@
 A high-concurrency online board game server and pure game engine framework built with **Rust (Tokio + Rayon + Serde)**, featuring the complete official rules of **Splendor**, server-hosted built-in & local Ollama LLM bots, and a dedicated CPU thread-pool offload API (`ComputePool`) for compute-heavy games (such as future MCTS + ONNX bots).
 
 Two fully interoperable clients share the same v2.0 TCP/JSON wire protocol:
-- **Rust CLI Client (`crates/client-rs`)**: zero-dependency, single-binary pure command-line client;
+- **Rust Client (`crates/client-rs`)**: zero-dependency single-binary pure CLI by default; opt-in native desktop GUI powered by **`iced`** via `--features gui` + `--gui`;
 - **Python Thin Client (`client-py/`)**: standalone reusable Python client supporting CLI mode (`--mode cli`), interactive full-screen **Textual TUI** mode (`--tui`), and a standard **MCP Server** (`boardgame-mcp`).
 
 > See **[Splendor Rules & Board Guide](crates/engine/src/splendor/README.md)** ([中文版](crates/engine/src/splendor/README.zh-CN.md)) for full gameplay rules; **[ARCHITECTURE.md](ARCHITECTURE.md)** for architecture, bot hosting, and `ComputePool` design; **[PROTOCOL.md](PROTOCOL.md)** for the wire protocol; **[ADDING_A_GAME.md](ADDING_A_GAME.md)** for adding new board games; **[CONTRIBUTING.md](CONTRIBUTING.md)** for contribution guidelines; and **[CHANGELOG.md](CHANGELOG.md)** for release history.
@@ -63,10 +63,15 @@ Interactive Server Admin Console commands (run directly in the server terminal):
 
 ### 3. Start a Client (Rust CLI & Python CLI/TUI Can Play in the Same Room)
 
-**Option A: Rust Pure CLI Client (single binary, zero runtime dependencies)**
+**Option A: Rust Client (Pure CLI by default, or opt-in Native `iced` Desktop GUI)**
 ```bash
+# Pure CLI build (default: tiny binary, no GUI dependencies compiled):
 cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
-# Or directly: ./target/release/boardgame-client --host 127.0.0.1 --port 26104 --name alice
+
+# Native desktop GUI build (compile with `--features gui`, launch with `--gui`):
+cargo run -p boardgame-client --features gui -- --host 127.0.0.1 --port 26104 --name alice --gui
+# Or omit `--name` to enter host/port/username in the Login window:
+cargo run -p boardgame-client --features gui -- --gui
 ```
 
 **Option B: Python Thin Client (CLI + Interactive Textual TUI)**
@@ -155,9 +160,10 @@ cd client-py && uv run pytest -v
   - Encode canonical game states as fixed-shape tensors and reuse `GameMatch::legal_actions` as the Policy/Value network's legal action mask.
   - Build a self-play reinforcement learning pipeline (PUCT Monte Carlo Tree Search + PyTorch Policy/Value network training) and export quantized **ONNX** models.
   - Integrate an `OnnxMctsBot` implementing `BotAgent` in `crates/server`, running tree search and ONNX Runtime (`ort`) inference offloaded onto `ComputePool` (Rayon) so it slots cleanly into `bot list` / `bot add` with zero Tokio blocking.
-- [ ] **Native Rust Desktop GUI Client (`crates/client-gui`)**
-  - Build a cross-platform native desktop GUI client (e.g. `iced` / `egui` / `gpui`) sharing the same `boardgame-protocol` v2.0 wire protocol and single-binary distribution philosophy.
-  - Feature visual gem bank stacks, interactive card market & noble tracks, room/bot management panel, live move feed, and match replay.
+- [x] **Native Rust Desktop GUI Client (`boardgame-client --features gui`)**
+  - Implemented opt-in native desktop GUI powered by **`iced`** (compile with `--features gui`, launch with `--gui`; default build stays pure CLI with zero GUI dependencies).
+  - Features dark-velvet & brushed-gold Splendor board UI, clickable gem bank, affordable-card highlights, room/bot management, live event feed, and chat.
+  - *Next polish*: SVG jewel artwork, animated card deal/token transitions, and match replay viewer.
 
 ---
 

@@ -1,5 +1,7 @@
 //! Event-driven pure command-line Rust client (`boardgame-client`).
 
+#[cfg(feature = "gui")]
+mod gui;
 mod net;
 mod render;
 
@@ -17,7 +19,7 @@ use crate::render::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "boardgame-client", about = "Pure Command-Line Rust Board Game Client")]
+#[command(name = "boardgame-client", about = "Rust Board Game Client (CLI + optional iced GUI)")]
 struct Args {
     /// Server IP/hostname
     #[arg(long, default_value = "127.0.0.1")]
@@ -30,6 +32,10 @@ struct Args {
     /// Player username (1-15 chars, no spaces)
     #[arg(long)]
     name: Option<String>,
+
+    /// Launch native iced desktop GUI (requires compiling with `--features gui`)
+    #[arg(long, default_value_t = false)]
+    gui: bool,
 }
 
 struct CliState {
@@ -98,9 +104,34 @@ impl CliState {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args = Args::parse();
+    if args.gui {
+        #[cfg(feature = "gui")]
+        {
+            if let Err(e) = gui::run(args.host, args.port, args.name) {
+                eprintln!("GUI error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            eprintln!(
+                "Native GUI support was not compiled into this binary.\n\
+                 Rebuild with `--features gui`, e.g.:\n  \
+                 cargo run -p boardgame-client --features gui -- --host {} --port {} --gui",
+                args.host, args.port
+            );
+            std::process::exit(1);
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().expect("Failed to initialize Tokio runtime");
+    rt.block_on(run_cli(args));
+}
+
+async fn run_cli(args: Args) {
     let username = match args.name {
         Some(n) => n.split_whitespace().collect::<Vec<_>>().join("_"),
         None => {

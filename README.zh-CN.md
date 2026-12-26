@@ -11,7 +11,7 @@
 基于 **Rust（Tokio + Rayon + Serde）** 重构的高并发联机桌游服务端与游戏引擎框架，内置完整官方规则的 **《璀璨宝石（Splendor）》**，支持服务端托管的内置/本地 Ollama 大模型 Bot，并为未来重计算游戏（如 MCTS + ONNX）预留独立线程池卸载 API（`ComputePool`）。
 
 客户端提供两种完全互通的版本（共享 v2.0 TCP/JSON 协议）：
-- **Rust CLI 客户端（`crates/client-rs`）**：零依赖单二进制纯命令行客户端；
+- **Rust 客户端（`crates/client-rs`）**：默认零依赖单二进制纯命令行客户端；编译时指定 `--features gui` 可启用基于 **`iced`** 的原生桌面 GUI（运行时加 `--gui`）；
 - **Python 瘦客户端（`client-py/`）**：独立复用的 Python 客户端，支持默认命令模式（`--mode cli`）、可交互全屏 **Textual TUI** 模式（`--tui`），以及标准 **MCP Server**（`boardgame-mcp`）。
 
 > **《璀璨宝石》规则与棋盘图解**见 **[crates/engine/src/splendor/README.zh-CN.md](crates/engine/src/splendor/README.zh-CN.md)**（[English](crates/engine/src/splendor/README.md)）；架构设计与 Bot 托管原理见 **[ARCHITECTURE.md](ARCHITECTURE.md)**；通信协议见 **[PROTOCOL.md](PROTOCOL.md)**；扩展新游戏开发指南见 **[ADDING_A_GAME.md](ADDING_A_GAME.md)**。
@@ -63,10 +63,15 @@ cargo run -p boardgame-server -- --host 127.0.0.1 --port 26104
 
 ### 3. 启动客户端（Rust CLI 与 Python CLI/TUI 可混合同房联机）
 
-**方式 A：Rust 纯命令行客户端（单文件免环境）**
+**方式 A：Rust 客户端（默认纯命令行，可选编译 `iced` 原生桌面 GUI）**
 ```bash
+# 纯命令行编译（默认不编入任何 GUI 依赖，单文件极简快速）：
 cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
-# 或直接运行：./target/release/boardgame-client --host 127.0.0.1 --port 26104 --name alice
+
+# 原生桌面 GUI 编译（通过 `--features gui` 开启，启动时加 `--gui`）：
+cargo run -p boardgame-client --features gui -- --host 127.0.0.1 --port 26104 --name alice --gui
+# 也可省略 `--name`，启动后在登录窗口填写服务器与昵称：
+cargo run -p boardgame-client --features gui -- --gui
 ```
 
 **方式 B：Python 瘦客户端（支持 Textual 可交互 TUI）**
@@ -155,9 +160,10 @@ cd client-py && uv run pytest -v
   - 设计标准盘面张量编码，直接复用 `GameMatch::legal_actions` 作为策略/价值网络（Policy + Value Network）的合法动作掩码（Action Mask）。
   - 搭建自博弈强化学习训练管线（PUCT 蒙特卡洛树搜索 + PyTorch 神经网络迭代训练），导出量化后的 **ONNX** 轻量模型权重。
   - 在 `crates/server` 中实现 `OnnxMctsBot`（实现统一 `BotAgent` trait），将 MCTS 搜索与 ONNX Runtime（`ort`）推理卸载到 `ComputePool`（Rayon 独立线程池），不阻塞网络协程，并通过 `BotCatalog` 透明接入 `bot list` / `bot add`。
-- [ ] **原生 Rust 桌面端 GUI 客户端（`crates/client-gui`）**
-  - 基于原生 Rust GUI 框架（如 `iced` / `egui` / `gpui`）构建跨平台桌面客户端，直接复用 `boardgame-protocol` v2.0 通信层并保持单文件分发体验。
-  - 提供可视化宝石银行、三级发展卡市场与贵族轨交互、房间/Bot 管理侧栏、实时战报日志与对局回放功能。
+- [x] **原生 Rust 桌面端 GUI 客户端（`boardgame-client --features gui`）**
+  - 基于 **`iced`** 实现编译期可选的原生桌面 GUI（`--features gui` 编译、`--gui` 启动；默认编译保持零 GUI 依赖的纯 CLI 单二进制）。
+  - 支持暗金风格 Splendor 棋盘、宝石银行点选、可买发展卡高亮、等待房间 Bot 管理、实时战报与聊天。
+  - *后续精修*：SVG 宝石图标、发牌/拿币过渡动画与对局回放器。
 
 ---
 

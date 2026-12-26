@@ -27,6 +27,7 @@ impl std::fmt::Display for ClientError {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct NetworkClient {
     out_tx: mpsc::UnboundedSender<Envelope>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Envelope>>>>,
