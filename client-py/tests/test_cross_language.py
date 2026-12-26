@@ -74,7 +74,7 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
         return c
 
     @staticmethod
-    async def _wait_event(client: NetworkClient, name: str, timeout: float = 3.0):
+    async def _wait_event(client: NetworkClient, name: str, timeout: float = 8.0):
         async def _consume():
             while True:
                 item = await client.event_queue.get()
@@ -82,6 +82,20 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
                     return item["data"]
 
         return await asyncio.wait_for(_consume(), timeout=timeout)
+
+    @staticmethod
+    async def _wait_until(pilot, predicate, timeout: float = 8.0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            try:
+                if predicate():
+                    return
+            except Exception:
+                pass
+            if loop.time() >= deadline:
+                raise TimeoutError("Timed out waiting for Textual UI condition")
+            await pilot.pause(0.05)
 
     async def test_python_textual_tui_and_net_client_against_rust_server(self) -> None:
         bob = await self._connect_py_client("bob")
@@ -96,40 +110,57 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
         # Launch Python Textual TUI for Alice connected directly to Rust server!
         app = BoardGameTUIApp("127.0.0.1", self.port, "alice")
         async with app.run_test(size=(140, 48)) as pilot:
-            await pilot.pause(0.15)
             switcher = app.query_one("#stage-switcher", ContentSwitcher)
-            self.assertEqual(switcher.current, "pane-lobby")
+            await self._wait_until(
+                pilot,
+                lambda: switcher.current == "pane-lobby" and bool(app._room_ids_in_table),
+            )
 
             # Alice joins Room #0 and configures target_score=12
             app.query_one("#btn-join-selected", Button).press()
-            await pilot.pause(0.1)
-            self.assertEqual(switcher.current, "pane-room")
+            await self._wait_until(pilot, lambda: switcher.current == "pane-room")
 
             app.query_one("#inp-target-score", Input).value = "12"
             app.query_one("#btn-apply-config", Button).press()
-            await pilot.pause(0.1)
+            await self._wait_until(
+                pilot,
+                lambda: (app.current_room or {}).get("config", {}).get("target_score") == 12,
+            )
 
             # Bob joins Room #0 & readies; Alice clicks Ready -> Rust server starts Splendor!
             await bob.request("room.join", {"room_id": 0})
             await bob.request("room.ready")
             app.query_one("#btn-ready", Button).press()
-            await pilot.pause(0.15)
+            await self._wait_until(
+                pilot,
+                lambda: switcher.current == "pane-game" and app.game_widget is not None,
+            )
 
-            self.assertEqual(switcher.current, "pane-game")
             bob_state = await self._wait_event(bob, "game.state")
             self.assertEqual(bob_state["view"]["winning_score"], 12)
 
             if bob_state["view"]["current_player"] == "bob":
                 await bob.request("game.action", {"action": {"type": "pass"}})
                 bob_state = await self._wait_event(bob, "game.state")
-                await pilot.pause(0.1)
             self.assertEqual(bob_state["view"]["current_player"], "alice")
+
+            # Wait until Alice's TUI has processed game.state showing it's Alice's turn
+            await self._wait_until(
+                pilot,
+                lambda: (
+                    app.game_widget is not None
+                    and app.game_widget._latest_view.get("current_player") == "alice"
+                ),
+            )
 
             # Alice takes 3 gems (W, U, G) via Textual buttons -> Rust server validates & broadcasts
             app.query_one("#btn-gem-0", Button).press()
             app.query_one("#btn-gem-1", Button).press()
             app.query_one("#btn-gem-2", Button).press()
-            await pilot.pause()
+            await self._wait_until(
+                pilot,
+                lambda: app.game_widget is not None and len(app.game_widget._staged_gems) == 3,
+            )
             app.query_one("#btn-take-confirm", Button).press()
 
             after_take = await self._wait_event(bob, "game.state")
@@ -140,8 +171,16 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
 
             # Bob passes back; Alice blind-reserves Tier 1 -> Bob sees hidden=True
             await bob.request("game.action", {"action": {"type": "pass"}})
-            await self._wait_event(bob, "game.state")
-            await pilot.pause(0.1)
+            after_bob_pass = await self._wait_event(bob, "game.state")
+            expected_round = after_bob_pass["view"]["round"]
+            await self._wait_until(
+                pilot,
+                lambda: (
+                    app.game_widget is not None
+                    and app.game_widget._latest_view.get("current_player") == "alice"
+                    and app.game_widget._latest_view.get("round") == expected_round
+                ),
+            )
 
             app.query_one("#btn-blind-1", Button).press()
             after_res = await self._wait_event(bob, "game.state")
