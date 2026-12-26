@@ -1738,19 +1738,15 @@ impl App {
         // 5. Bottom Gem Bank & Action Bar
         let can_pick_gems = my_turn && phase == "MAIN";
         let mut bank_row = Row::new().spacing(10).align_y(Alignment::Center);
-        for c in 0..6usize {
-            let qty = if c < 5 {
-                view["bank"]["gems"][c].as_u64().unwrap_or(0)
-            } else {
-                view["bank"]["gold"].as_u64().unwrap_or(0)
-            };
+        for c in 0..5usize {
+            let qty = view["bank"]["gems"][c].as_u64().unwrap_or(0);
             let sel = self.selected_gems.iter().filter(|&&x| x == c).count();
             let lbl = if sel > 0 {
                 format!("{}\nx{qty} (+{sel})", GEM_CODES[c])
             } else {
                 format!("{}\nx{qty}", GEM_CODES[c])
             };
-            let clickable = can_pick_gems && c < 5 && qty > 0;
+            let clickable = can_pick_gems && qty > 0;
             bank_row = bank_row.push(
                 button(
                     text(lbl)
@@ -1765,6 +1761,29 @@ impl App {
                 .on_press_maybe(clickable.then_some(Message::ToggleGem(c))),
             );
         }
+        // Gold (Y): display-only gold badge (acquired via Reserve, cannot be taken directly)
+        let gold_qty = view["bank"]["gold"].as_u64().unwrap_or(0);
+        bank_row = bank_row.push(
+            container(
+                text(format!("Y (Rsv)\nx{gold_qty}"))
+                    .size(11)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .color(if gold_qty > 0 { TEXT_DARK } else { TEXT_MUTED }),
+            )
+            .width(Length::Fixed(68.0))
+            .height(Length::Fixed(52.0))
+            .center_x(Length::Fixed(68.0))
+            .center_y(Length::Fixed(52.0))
+            .style(pill_style(
+                if gold_qty > 0 {
+                    gem_color(5)
+                } else {
+                    BG_CARD
+                },
+                if gold_qty > 0 { TEXT_DARK } else { TEXT_MUTED },
+                GOLD_BRIGHT,
+            )),
+        );
 
         let sel_preview = if self.selected_gems.is_empty() {
             "Take Gems".to_string()
