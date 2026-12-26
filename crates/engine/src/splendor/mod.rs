@@ -1,6 +1,7 @@
 //! Official Splendor (2-4 players) rules engine with embedded card data,
 //! sub-phases (DISCARD_GEMS, CHOOSE_NOBLE), and viewer-specific view cropping.
 
+pub mod ai;
 pub mod models;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -135,6 +136,7 @@ impl GameFactory for SplendorFactory {
     }
 }
 
+#[derive(Clone)]
 pub struct SplendorMatch {
     pub state: SplendorState,
 }
@@ -1470,6 +1472,14 @@ impl GameMatch for SplendorMatch {
     fn get_result(&self) -> Option<Value> {
         self.state.result.clone()
     }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn clone_box(&self) -> Option<Box<dyn GameMatch>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 fn format_payment_brief(paid_gems: &[u32; NUM_COLORS], paid_gold: u32) -> String {
@@ -1506,7 +1516,7 @@ fn format_vec_brief(vec: &[u32; NUM_COLORS]) -> String {
     }
 }
 
-fn compute_payment(player: &PlayerState, card: &Card) -> Result<([u32; NUM_COLORS], u32), RuleError> {
+pub(crate) fn compute_payment(player: &PlayerState, card: &Card) -> Result<([u32; NUM_COLORS], u32), RuleError> {
     let mut paid_gems = [0u32; NUM_COLORS];
     let mut gold_needed = 0u32;
     for c in 0..NUM_COLORS {

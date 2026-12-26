@@ -396,7 +396,8 @@ mod tests {
         let catalog = crate::bot::BotCatalog::new(
             format!("http://{mock_addr}"),
             std::time::Duration::from_secs(5),
-        );
+        )
+        .with_models_dir("__nonexistent_test_models_dir__", 0);
         let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
         let server = Arc::new(GameServer::new(lobby.clone()));
 
@@ -629,6 +630,123 @@ mod tests {
         assert_eq!(snap["rooms"][0]["player_count"], json!(0));
 
         mock_task.abort();
+        server.shutdown_handle().notify_waiters();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_onnx_mcts_bot_discovery_and_live_match() {
+        let models_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        if !models_dir.join("splendor_ppo.onnx").is_file() {
+            return;
+        }
+
+        let pool = ComputePool::new(2).unwrap();
+        let catalog = crate::bot::BotCatalog::new(
+            "http://127.0.0.1:1",
+            std::time::Duration::from_secs(2),
+        )
+        .with_models_dir(&models_dir, 16);
+        let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+        let server = Arc::new(GameServer::new(lobby.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = server.clone();
+        let srv_task = tokio::spawn(async move {
+            srv.serve_listener(listener).await.unwrap();
+        });
+
+        let mut alice = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+        alice
+            .send(&Envelope::request_with_id(
+                "l1",
+                "auth.login",
+                json!({"version": PROTOCOL_VERSION, "name": "alice"}),
+            ))
+            .await
+            .unwrap();
+        let _ = alice.recv().await.unwrap().unwrap();
+
+        // 1. bot.list discovers local ONNX model `splendor_ppo` alongside heuristic
+        alice
+            .send(&Envelope::request_with_id("bl", "bot.list", json!({})))
+            .await
+            .unwrap();
+        if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
+            assert!(ok);
+            let bots = data["bots"].as_array().unwrap();
+            assert!(bots.iter().any(|b| b["name"] == json!("splendor_ppo")));
+        } else {
+            panic!("Expected bot.list response");
+        }
+
+        // Admin `report b` shows ONNX model count
+        let rep_b = server.execute_admin_command("report b").await;
+        assert!(rep_b.contains("ONNX Models:"));
+        assert!(rep_b.contains("splendor_ppo"));
+
+        // 2. Join Room #0, add `splendor_ppo` by name, ready up, and verify bot plays legally
+        alice
+            .send(&Envelope::request_with_id("j1", "room.join", json!({"room_id": 0})))
+            .await
+            .unwrap();
+        let _ = alice.recv().await.unwrap().unwrap();
+
+        alice
+            .send(&Envelope::request_with_id(
+                "ba",
+                "room.bot_add",
+                json!({"target": "splendor_ppo"}),
+            ))
+            .await
+            .unwrap();
+        if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
+            assert!(ok);
+            assert_eq!(data["model"], json!("splendor_ppo"));
+        } else {
+            panic!("Expected room.bot_add response");
+        }
+
+        alice
+            .send(&Envelope::request_with_id("r1", "room.ready", json!({})))
+            .await
+            .unwrap();
+
+        let mut onnx_turns = 0usize;
+        while onnx_turns < 2 {
+            let env = tokio::time::timeout(std::time::Duration::from_secs(10), alice.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Envelope::Event { event, data } = env
+                && event == "game.state"
+            {
+                let curr = data["view"]["current_player"].as_str().unwrap_or("");
+                if curr == "alice" {
+                    alice
+                        .send(&Envelope::request(
+                            "game.action",
+                            json!({"action": {"type": "pass"}}),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                if let Some(evts) = data["events"].as_array()
+                    && evts.iter().any(|e| {
+                        e["message"]
+                            .as_str()
+                            .map(|m| m.starts_with("Bot_splendor"))
+                            .unwrap_or(false)
+                    })
+                {
+                    onnx_turns += 1;
+                }
+            }
+        }
+        assert!(onnx_turns >= 2);
+
         server.shutdown_handle().notify_waiters();
         srv_task.await.unwrap();
     }

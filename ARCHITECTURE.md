@@ -83,12 +83,17 @@
                                                                     HeuristicBot::pick_best()
 ```
 
-- **`BotCatalog`（目录与工厂）**：只在 `bot list`、`bot add` 和管理员 `report` 时工作。
+- **`BotCatalog`（目录与工厂）**：只在 `bot list`、`bot add`、`auto` 和管理员 `report` 时工作。
   - `id = 0` 固定注册内置 `heuristic`；
-  - 实时向 `--ollama-url`（默认 `http://127.0.0.1:11434`）请求 `GET /api/tags`，解析模型的 `details`（`family`、`parameter_size`、`quantization_level`）与体积生成纯模型描述（如 `qwen3 · 8.2B · Q4_K_M (4.9 GB)`）；
-  - **前后端运维隔离**：向客户端返回 `bot.list` 时严格剥离 `ollama_online`、`ollama_url` 等后端状态，客户端只看到干净的模型列表；Ollama 在线状态与地址仅向服务端管理员 `report` 暴露。
-- **`BotAgent`（统一异步 Trait）**：房间座位 `SeatKind::Bot` 仅持有 `Arc<dyn BotAgent>`，对上层完全隐藏实现差异。
-- **`HeuristicBot`（游戏无关规则封装）**：本身不包含任何具体游戏规则，直接返回引擎 `GameMatch::heuristic_pick()` 给出的最优合法动作下标；既是 `id = 0` 的零延迟默认 Bot，也是 `OllamaBot` 异常/超时时的兜底引擎。
+  - 扫描 `--models-dir`（默认 `models/`）下的 `*.onnx` 专用神经网络模型（读取伴随 `.meta.json` 描述并按路径缓存 `Arc<OnnxMctsBot>` 共享权重）；
+  - 实时向 `--ollama-url`（默认 `http://127.0.0.1:11434`）请求 `GET /api/tags`，解析模型的 `details`（`family`、`parameter_size`、`quantization_level`）与体积生成纯模型描述；
+  - **前后端运维隔离**：向客户端返回 `bot.list` 时严格剥离 `ollama_online`、`ollama_url`、模型文件路径等后端细节，客户端只看到干净的模型列表；ONNX 模型数量与 Ollama 状态仅向服务端管理员 `report b` 暴露。
+- **`BotAgent`（统一异步 Trait）**：房间座位 `SeatKind::Bot` 与人类托管字段 `RoomSeat.delegate` 均仅持有 `Arc<dyn BotAgent>`，对上层完全隐藏实现差异。
+- **`HeuristicBot`（游戏无关规则封装）**：本身不包含任何具体游戏规则，直接返回引擎 `GameMatch::heuristic_pick()` 给出的最优合法动作下标；既是 `id = 0` 的零延迟默认 Bot，也是其他 Bot 异常/超时时的兜底引擎。
+- **`OnnxMctsBot`（专用神经网络 + Determinized PUCT MCTS）**：
+  - 使用纯 Rust `tract-onnx`（零 C++ 依赖）加载离线训练导出的 `.onnx` 权重（输入 `541` 维规范化视角特征，输出 `72` 维策略 logits 与价值标量）；
+  - 通过 `BotAgent::needs_match_snapshot() == true` 按需克隆轻量 `GameMatch` 状态，在 `ComputePool`（Rayon 独立线程池）上执行 Determinized PUCT MCTS（对隐藏牌堆与对手盲留牌做均匀后验重采样，支持同玩家多子阶段与 2–4 人局价值向量回传）；
+  - 详见离线训练与基准文档 **[training/splendor/README.md](training/splendor/README.md)**。
 - **`OllamaBot`（游戏无关大模型封装）**：每个入房的 LLM Bot 持有独立实例，内存仅保留 1 句 `last_plan` 滚动便签；通过 Ollama `/api/chat` 原生 **`format` JSON Schema** 强制输出 `{"thought", "plan", "choice", "chat"}`，从编号列表中选择合法动作。
 
 ### 3.2 游戏无关解耦：`GameMatch` 的 4 个 Bot 钩子

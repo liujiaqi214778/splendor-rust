@@ -1,15 +1,22 @@
-//! Game-agnostic BotAgent abstraction, auto-discovering BotCatalog (Ollama /api/tags),
-//! Built-in HeuristicBot (delegating to `GameMatch::heuristic_pick`), and stateless+micro-context
-//! OllamaBot with native JSON Schema constraints.
+//! Game-agnostic BotAgent abstraction, auto-discovering BotCatalog (built-in Heuristic,
+//! local ONNX neural models with Determinized MCTS, and Ollama /api/tags LLMs).
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use boardgame_engine::{ComputePool, LegalAction};
+use boardgame_engine::splendor::SplendorMatch;
+use boardgame_engine::splendor::ai::{
+    ACTION_DIM, MctsConfig, OBS_DIM, action_id_to_json, run_determinized_mcts,
+};
+use boardgame_engine::{ComputePool, GameMatch, LegalAction};
 use futures::future::BoxFuture;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tract_onnx::prelude::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotCatalogEntry {
@@ -18,11 +25,16 @@ pub struct BotCatalogEntry {
     #[serde(skip_serializing)]
     pub kind: String,
     pub description: String,
+    #[serde(skip_serializing, default)]
+    pub model_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub struct BotCatalogSnapshot {
     pub bots: Vec<BotCatalogEntry>,
+    pub onnx_model_count: usize,
+    pub models_dir: String,
+    pub mcts_sims: usize,
     pub ollama_online: bool,
     pub ollama_url: String,
     pub ollama_model_count: usize,
@@ -35,6 +47,14 @@ impl BotCatalogSnapshot {
         json!({
             "bots": self.bots,
         })
+    }
+
+    /// Server-admin-only status line for local ONNX neural models (`report b`).
+    pub fn format_onnx_admin_status(&self) -> String {
+        format!(
+            "{} model(s) in '{}' (MCTS sims={})",
+            self.onnx_model_count, self.models_dir, self.mcts_sims
+        )
     }
 
     /// Server-admin-only status line for `report`.
@@ -59,7 +79,7 @@ impl BotCatalogSnapshot {
 }
 
 /// Game-agnostic per-turn decision context built by `Room` from `GameMatch` hooks.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BotTurnContext {
     pub bot_name: String,
     pub game_name: String,
@@ -68,6 +88,8 @@ pub struct BotTurnContext {
     pub legal_actions: Vec<LegalAction>,
     pub heuristic_choice: usize,
     pub recent_events: Vec<String>,
+    /// Optional cloned match snapshot populated only for search-based bots (`needs_match_snapshot`).
+    pub match_snapshot: Option<Arc<dyn GameMatch>>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,9 +102,13 @@ pub struct BotDecision {
 }
 
 /// Unified asynchronous decision interface for all server-hosted bots
-/// (built-in heuristics, local Ollama LLMs, and future MCTS+ONNX engines).
+/// (built-in heuristics, local ONNX neural + MCTS engines, and local Ollama LLMs).
 pub trait BotAgent: Send + Sync {
     fn model_label(&self) -> String;
+    /// Return `true` if this bot inspects structured match state / runs tree search.
+    fn needs_match_snapshot(&self) -> bool {
+        false
+    }
     fn decide<'a>(
         &'a self,
         ctx: BotTurnContext,
@@ -357,7 +383,251 @@ impl BotAgent for OllamaBot {
 }
 
 // ======================================================================
-// 3. Auto-Discovering BotCatalog (scans Ollama /api/tags + built-in)
+// 3. Dedicated Neural + Determinized MCTS Bot (Pure Rust `tract-onnx`)
+// ======================================================================
+
+type RunnableOnnxModel =
+    SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+
+#[derive(Deserialize)]
+struct OnnxModelMeta {
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// Dedicated Splendor Neural Policy+Value Bot with online Determinized PUCT MCTS.
+///
+/// Runs pure-Rust `tract-onnx` inference and tree search offloaded onto `ComputePool`
+/// (Rayon worker threads) so Tokio async networking never stalls.
+pub struct OnnxMctsBot {
+    model_name: String,
+    plan: Arc<RunnableOnnxModel>,
+    mcts_config: MctsConfig,
+}
+
+impl OnnxMctsBot {
+    pub fn load(
+        model_name: impl Into<String>,
+        path: &Path,
+        mcts_sims: usize,
+    ) -> Result<Self, String> {
+        let model = tract_onnx::onnx()
+            .model_for_path(path)
+            .map_err(|e| format!("failed to load ONNX '{}': {e}", path.display()))?
+            .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec!(1, OBS_DIM)))
+            .map_err(|e| format!("failed to set ONNX input shape [1, {OBS_DIM}]: {e}"))?
+            .into_optimized()
+            .map_err(|e| format!("failed to optimize ONNX graph: {e}"))?
+            .into_runnable()
+            .map_err(|e| format!("failed to build runnable ONNX plan: {e}"))?;
+
+        let num_dets = if mcts_sims >= 16 { 4 } else { 1 };
+        Ok(Self {
+            model_name: model_name.into(),
+            plan: Arc::new(model),
+            mcts_config: MctsConfig {
+                num_simulations: mcts_sims,
+                num_determinizations: num_dets,
+                c_puct: 1.5,
+            },
+        })
+    }
+
+    pub fn eval_single(
+        plan: &RunnableOnnxModel,
+        obs: &[f32; OBS_DIM],
+    ) -> Result<([f32; ACTION_DIM], f32), String> {
+        let input = Tensor::from_shape(&[1, OBS_DIM], obs)
+            .map_err(|e| format!("tensor build failed: {e}"))?;
+        let outputs = plan
+            .run(tvec!(input.into()))
+            .map_err(|e| format!("ONNX inference failed: {e}"))?;
+
+        let logits_slice = outputs[0]
+            .as_slice::<f32>()
+            .map_err(|e| format!("invalid logits output: {e}"))?;
+        let value_slice = outputs[1]
+            .as_slice::<f32>()
+            .map_err(|e| format!("invalid value output: {e}"))?;
+
+        if logits_slice.len() < ACTION_DIM || value_slice.is_empty() {
+            return Err(format!(
+                "unexpected ONNX output sizes: logits={}, value={}",
+                logits_slice.len(),
+                value_slice.len()
+            ));
+        }
+
+        let mut logits = [0.0f32; ACTION_DIM];
+        logits.copy_from_slice(&logits_slice[..ACTION_DIM]);
+        let value = value_slice[0].clamp(-1.0, 1.0);
+        Ok((logits, value))
+    }
+
+    /// Directly pick a Splendor action ID using this model + Determinized MCTS (useful in benchmarks/tests).
+    pub fn pick_action_id(&self, state: &boardgame_engine::splendor::models::SplendorState, actor_id: &str) -> usize {
+        let mut rng = StdRng::from_os_rng();
+        let plan = &self.plan;
+        run_determinized_mcts(state, actor_id, &self.mcts_config, &mut rng, |obs, _mask| {
+            Self::eval_single(plan, obs).unwrap_or(([0.0f32; ACTION_DIM], 0.0))
+        })
+    }
+}
+
+impl BotAgent for OnnxMctsBot {
+    fn model_label(&self) -> String {
+        self.model_name.clone()
+    }
+
+    fn needs_match_snapshot(&self) -> bool {
+        true
+    }
+
+    fn decide<'a>(
+        &'a self,
+        ctx: BotTurnContext,
+        compute: &'a ComputePool,
+    ) -> BoxFuture<'a, BotDecision> {
+        Box::pin(async move {
+            if ctx.legal_actions.is_empty() {
+                return BotDecision {
+                    action: json!({"type": "pass"}),
+                    chat: None,
+                    fallback_notice: None,
+                    warn_log: None,
+                };
+            }
+            if ctx.legal_actions.len() == 1 {
+                return BotDecision {
+                    action: ctx.legal_actions[0].action.clone(),
+                    chat: None,
+                    fallback_notice: None,
+                    warn_log: None,
+                };
+            }
+
+            let Some(snapshot) = ctx.match_snapshot.as_ref() else {
+                return BotDecision {
+                    action: HeuristicBot::pick_best(&ctx),
+                    chat: None,
+                    fallback_notice: None,
+                    warn_log: Some(format!(
+                        "ONNX bot '{}' missing match snapshot for game '{}'; falling back to HeuristicBot",
+                        self.model_name, ctx.game_name
+                    )),
+                };
+            };
+
+            let Some(splendor_match) = snapshot.as_any().downcast_ref::<SplendorMatch>() else {
+                return BotDecision {
+                    action: HeuristicBot::pick_best(&ctx),
+                    chat: None,
+                    fallback_notice: None,
+                    warn_log: Some(format!(
+                        "ONNX bot '{}' only supports Splendor (got '{}'); falling back to HeuristicBot",
+                        self.model_name, ctx.game_name
+                    )),
+                };
+            };
+
+            let state_owned = splendor_match.state.clone();
+            let actor = ctx.bot_name.clone();
+            let plan = self.plan.clone();
+            let mcts_cfg = self.mcts_config.clone();
+
+            let search_res = compute
+                .spawn_cpu(move || {
+                    let mut rng = StdRng::from_os_rng();
+                    let mut infer_err: Option<String> = None;
+                    let chosen = run_determinized_mcts(
+                        &state_owned,
+                        &actor,
+                        &mcts_cfg,
+                        &mut rng,
+                        |obs, _mask| match Self::eval_single(&plan, obs) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                if infer_err.is_none() {
+                                    infer_err = Some(e);
+                                }
+                                ([0.0f32; ACTION_DIM], 0.0)
+                            }
+                        },
+                    );
+                    if let Some(err) = infer_err {
+                        Err(err)
+                    } else {
+                        Ok(action_id_to_json(chosen))
+                    }
+                })
+                .await;
+
+            match search_res {
+                Ok(Ok(action_json)) => BotDecision {
+                    action: action_json,
+                    chat: None,
+                    fallback_notice: None,
+                    warn_log: None,
+                },
+                Ok(Err(err)) => BotDecision {
+                    action: HeuristicBot::pick_best(&ctx),
+                    chat: None,
+                    fallback_notice: Some(format!(
+                        "{} encountered inference error; used fallback move.",
+                        ctx.bot_name
+                    )),
+                    warn_log: Some(format!(
+                        "ONNX bot '{}' inference failed ({err}); falling back to HeuristicBot",
+                        self.model_name
+                    )),
+                },
+                Err(compute_err) => BotDecision {
+                    action: HeuristicBot::pick_best(&ctx),
+                    chat: None,
+                    fallback_notice: Some(format!(
+                        "{} compute task failed; used fallback move.",
+                        ctx.bot_name
+                    )),
+                    warn_log: Some(format!(
+                        "ONNX bot '{}' compute error ({compute_err}); falling back to HeuristicBot",
+                        self.model_name
+                    )),
+                },
+            }
+        })
+    }
+}
+
+fn read_onnx_description(onnx_path: &Path, mcts_sims: usize) -> String {
+    let meta_path = onnx_path.with_extension("meta.json");
+    if let Ok(raw) = std::fs::read_to_string(&meta_path)
+        && let Ok(meta) = serde_json::from_str::<OnnxModelMeta>(&raw)
+        && let Some(desc) = meta
+            .description
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    {
+        return if mcts_sims > 0 {
+            format!("{desc} [MCTS:{mcts_sims}]")
+        } else {
+            format!("{desc} [0-sim]")
+        };
+    }
+    let size_part = std::fs::metadata(onnx_path)
+        .map(|m| {
+            let mb = (m.len() as f64) / 1_048_576.0;
+            format!(" ({mb:.1} MB)")
+        })
+        .unwrap_or_default();
+    if mcts_sims > 0 {
+        format!("Dedicated Neural ONNX + MCTS({mcts_sims}){size_part}")
+    } else {
+        format!("Dedicated Neural ONNX (0-sim){size_part}")
+    }
+}
+
+// ======================================================================
+// 4. Auto-Discovering BotCatalog (built-in + local ONNX + Ollama /api/tags)
 // ======================================================================
 
 #[derive(Deserialize)]
@@ -428,6 +698,9 @@ pub struct BotCatalog {
     http: reqwest::Client,
     ollama_url: String,
     ollama_timeout: Duration,
+    models_dir: PathBuf,
+    mcts_sims: usize,
+    onnx_cache: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<OnnxMctsBot>>>>,
 }
 
 impl BotCatalog {
@@ -440,22 +713,76 @@ impl BotCatalog {
             http,
             ollama_url: ollama_url.into().trim_end_matches('/').to_string(),
             ollama_timeout,
+            models_dir: PathBuf::from("models"),
+            mcts_sims: 64,
+            onnx_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    pub fn with_models_dir(mut self, dir: impl Into<PathBuf>, mcts_sims: usize) -> Self {
+        self.models_dir = dir.into();
+        self.mcts_sims = mcts_sims;
+        self
     }
 
     pub fn ollama_url(&self) -> &str {
         &self.ollama_url
     }
 
-    /// Scan built-in bots + currently deployed Ollama models (`GET /api/tags`).
+    fn discover_onnx_models(&self) -> Vec<(String, PathBuf, String)> {
+        let Ok(entries) = std::fs::read_dir(&self.models_dir) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("onnx"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        paths.sort();
+
+        paths
+            .into_iter()
+            .filter_map(|p| {
+                let stem = p.file_stem()?.to_str()?.trim().to_string();
+                if stem.is_empty() {
+                    return None;
+                }
+                let desc = read_onnx_description(&p, self.mcts_sims);
+                Some((stem, p, desc))
+            })
+            .collect()
+    }
+
+    /// Scan built-in bots + local ONNX neural models + deployed Ollama models (`GET /api/tags`).
     pub async fn list_available(&self) -> BotCatalogSnapshot {
         let mut bots = vec![BotCatalogEntry {
             id: 0,
             name: "heuristic".to_string(),
             kind: "builtin".to_string(),
             description: "Built-in fast rule-based bot".to_string(),
+            model_path: None,
         }];
 
+        let onnx_models = self.discover_onnx_models();
+        let onnx_model_count = onnx_models.len();
+        for (stem, path, desc) in onnx_models {
+            let next_id = bots.len();
+            bots.push(BotCatalogEntry {
+                id: next_id,
+                name: stem,
+                kind: "onnx".to_string(),
+                description: desc,
+                model_path: Some(path),
+            });
+        }
+
+        let models_dir_str = self.models_dir.display().to_string();
         let url = format!("{}/api/tags", self.ollama_url);
         let resp = self
             .http
@@ -470,13 +797,15 @@ impl BotCatalog {
                     let mut models = parsed.models;
                     models.sort_by(|a, b| a.name.cmp(&b.name));
                     let ollama_model_count = models.len();
-                    for (idx, m) in models.into_iter().enumerate() {
+                    for m in models {
                         let desc = format_model_description(&m);
+                        let next_id = bots.len();
                         bots.push(BotCatalogEntry {
-                            id: idx + 1,
+                            id: next_id,
                             name: m.name,
                             kind: "ollama".to_string(),
                             description: desc,
+                            model_path: None,
                         });
                     }
                     let admin_notice = if ollama_model_count == 0 {
@@ -486,6 +815,9 @@ impl BotCatalog {
                     };
                     BotCatalogSnapshot {
                         bots,
+                        onnx_model_count,
+                        models_dir: models_dir_str,
+                        mcts_sims: self.mcts_sims,
                         ollama_online: true,
                         ollama_url: self.ollama_url.clone(),
                         ollama_model_count,
@@ -494,6 +826,9 @@ impl BotCatalog {
                 }
                 Err(e) => BotCatalogSnapshot {
                     bots,
+                    onnx_model_count,
+                    models_dir: models_dir_str,
+                    mcts_sims: self.mcts_sims,
                     ollama_online: false,
                     ollama_url: self.ollama_url.clone(),
                     ollama_model_count: 0,
@@ -502,6 +837,9 @@ impl BotCatalog {
             },
             Ok(r) => BotCatalogSnapshot {
                 bots,
+                onnx_model_count,
+                models_dir: models_dir_str,
+                mcts_sims: self.mcts_sims,
                 ollama_online: false,
                 ollama_url: self.ollama_url.clone(),
                 ollama_model_count: 0,
@@ -509,6 +847,9 @@ impl BotCatalog {
             },
             Err(_) => BotCatalogSnapshot {
                 bots,
+                onnx_model_count,
+                models_dir: models_dir_str,
+                mcts_sims: self.mcts_sims,
                 ollama_online: false,
                 ollama_url: self.ollama_url.clone(),
                 ollama_model_count: 0,
@@ -561,6 +902,26 @@ impl BotCatalog {
 
         let agent: Arc<dyn BotAgent> = match entry.kind.as_str() {
             "builtin" => Arc::new(HeuristicBot),
+            "onnx" => {
+                let path = entry
+                    .model_path
+                    .as_ref()
+                    .ok_or_else(|| format!("ONNX model path missing for '{}'", entry.name))?;
+                if let Some(cached) = self
+                    .onnx_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(path).cloned())
+                {
+                    cached
+                } else {
+                    let loaded = Arc::new(OnnxMctsBot::load(&entry.name, path, self.mcts_sims)?);
+                    if let Ok(mut g) = self.onnx_cache.lock() {
+                        g.insert(path.clone(), loaded.clone());
+                    }
+                    loaded
+                }
+            }
             "ollama" => Arc::new(OllamaBot::new(
                 self.http.clone(),
                 self.ollama_url.clone(),
@@ -659,4 +1020,144 @@ pub fn make_bot_seat_name(model_name: &str, existing_names: &[String]) -> String
         }
     }
     format!("Bot_{}", existing_names.len() + 1)
+}
+
+#[cfg(test)]
+mod onnx_tests {
+    use super::*;
+    use boardgame_engine::splendor::SplendorMatch;
+    use boardgame_engine::splendor::ai::{
+        apply_action_id, encode_observation, heuristic_action_id, legal_action_mask,
+        strong_heuristic_action_id, terminal_values,
+    };
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    #[test]
+    fn test_onnx_mcts_bot_loads_and_plays_legal_moves() {
+        let model_path = std::env::var("TEST_ONNX_MODEL")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../models/splendor_ppo.onnx")
+            });
+        if !model_path.is_file() {
+            // Skip gracefully when running in fresh checkouts without trained weights
+            return;
+        }
+
+        let mcts_sims: usize = std::env::var("TEST_MCTS_SIMS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+
+        let bot = OnnxMctsBot::load("splendor_ppo", &model_path, mcts_sims)
+            .expect("tract-onnx must load exported Splendor ONNX model cleanly");
+
+        let players = vec!["Neural".to_string(), "Heuristic".to_string()];
+        let mut m = SplendorMatch::setup(&players, Some(2026), &BTreeMap::new()).unwrap();
+
+        // Verify raw single-pass inference latency & numerical validity
+        let actor = m.state.current_player_id().unwrap().to_string();
+        let obs = encode_observation(&m.state, &actor);
+        let t0 = Instant::now();
+        let (logits, value) = OnnxMctsBot::eval_single(&bot.plan, &obs).unwrap();
+        let single_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert!(value.is_finite() && (-1.0..=1.0).contains(&value));
+
+        // Verify full match completion with zero illegal moves
+        let mut steps = 0usize;
+        let t_move = Instant::now();
+        let mut neural_moves = 0usize;
+        while !m.state.is_over && steps < 240 {
+            let cur = m.state.current_player_id().unwrap().to_string();
+            let mask = legal_action_mask(&m.state, &cur);
+            let act = if cur == "Neural" {
+                neural_moves += 1;
+                bot.pick_action_id(&m.state, &cur)
+            } else {
+                heuristic_action_id(&m.state)
+            };
+            assert!(mask[act], "Chosen action {act} must be legal");
+            apply_action_id(&mut m.state, act).unwrap();
+            steps += 1;
+        }
+        let avg_move_ms = t_move.elapsed().as_secs_f64() * 1000.0 / (neural_moves.max(1) as f64);
+        println!(
+            "[ONNX Test] single_fwd={single_ms:.3}ms | avg_mcts({mcts_sims})_move={avg_move_ms:.2}ms | finished in {} rounds (over={})",
+            m.state.round_num, m.state.is_over
+        );
+        assert!(m.state.is_over);
+
+        // Optional Rust-native multi-threaded benchmark when BENCH_GAMES is set (e.g. BENCH_GAMES=100)
+        if let Ok(bench_str) = std::env::var("BENCH_GAMES")
+            && let Ok(num_games) = bench_str.parse::<usize>()
+        {
+                use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+                let opp = std::env::var("BENCH_OPP").unwrap_or_else(|_| "heuristic".to_string());
+                let wins = AtomicUsize::new(0);
+                let draws = AtomicUsize::new(0);
+                let tot_rounds = AtomicU64::new(0);
+                let next_game = AtomicUsize::new(0);
+                let bt0 = Instant::now();
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8);
+
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| loop {
+                            let g = next_game.fetch_add(1, Ordering::Relaxed);
+                            if g >= num_games {
+                                break;
+                            }
+                            let mut gm = SplendorMatch::setup(
+                                &players,
+                                Some(70000 + g as u64),
+                                &BTreeMap::new(),
+                            )
+                            .unwrap();
+                            let mut gsteps = 0usize;
+                            while !gm.state.is_over && gsteps < 240 {
+                                let cur = gm.state.current_player_id().unwrap().to_string();
+                                let act = if cur == "Neural" {
+                                    bot.pick_action_id(&gm.state, &cur)
+                                } else if opp == "strong" {
+                                    strong_heuristic_action_id(&gm.state)
+                                } else {
+                                    heuristic_action_id(&gm.state)
+                                };
+                                apply_action_id(&mut gm.state, act).unwrap();
+                                gsteps += 1;
+                            }
+                            let tv = terminal_values(&gm.state);
+                            let n_idx = gm
+                                .state
+                                .player_order
+                                .iter()
+                                .position(|p| p == "Neural")
+                                .unwrap();
+                            if tv[n_idx] > 0.5 {
+                                wins.fetch_add(1, Ordering::Relaxed);
+                            } else if tv[n_idx].abs() < 0.1 {
+                                draws.fetch_add(1, Ordering::Relaxed);
+                            }
+                            tot_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);
+                        });
+                    }
+                });
+                let secs = bt0.elapsed().as_secs_f64();
+                let w = wins.load(Ordering::Relaxed);
+                let d = draws.load(Ordering::Relaxed);
+                let r = tot_rounds.load(Ordering::Relaxed);
+                println!(
+                    "[Rust ONNX Bench] MCTS({mcts_sims}) vs {opp} ({num_games} games in {secs:.1}s): win={:.1}% draw={:.1}% avg_rounds={:.1}",
+                    w as f64 * 100.0 / num_games as f64,
+                    d as f64 * 100.0 / num_games as f64,
+                    r as f64 / num_games as f64
+                );
+        }
+    }
 }

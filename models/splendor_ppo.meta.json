@@ -1,0 +1,17 @@
+{
+  "game": "Splendor",
+  "obs_dim": 541,
+  "action_dim": 72,
+  "parameters": 799601,
+  "stage": "ppo_selfplay",
+  "total_hero_steps": 1310720,
+  "description": "Splendor Neural+MCTS \u00b7 Maskable PPO (83% vs Heuristic, 74% vs 1-ply)",
+  "eval": {
+    "vs_heuristic_win_rate": 0.83,
+    "vs_heuristic_draw_rate": 0.0,
+    "vs_heuristic_avg_rounds": 26.67,
+    "vs_strong_win_rate": 0.74,
+    "vs_strong_draw_rate": 0.01,
+    "vs_strong_avg_rounds": 28.39
+  }
+}

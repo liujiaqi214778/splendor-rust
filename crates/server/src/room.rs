@@ -987,6 +987,11 @@ fn maybe_trigger_bot_locked(weak_room: Weak<Room>, compute: &ComputePool, inner:
 
     let legal_actions = game.legal_actions(&actor);
     let heuristic_choice = game.heuristic_pick(&actor, &legal_actions);
+    let match_snapshot = if agent.needs_match_snapshot() {
+        game.clone_box().map(Arc::from)
+    } else {
+        None
+    };
     let ctx = BotTurnContext {
         bot_name: actor.clone(),
         game_name: inner.factory.name().to_string(),
@@ -995,6 +1000,7 @@ fn maybe_trigger_bot_locked(weak_room: Weak<Room>, compute: &ComputePool, inner:
         legal_actions,
         heuristic_choice,
         recent_events: inner.recent_events.iter().cloned().collect(),
+        match_snapshot,
     };
     let expected_gen = inner.bot_gen;
     let pool = compute.clone();

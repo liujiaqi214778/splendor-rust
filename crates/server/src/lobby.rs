@@ -941,7 +941,10 @@ impl LobbyManager {
 
         if mode == "bot" || mode == "all" {
             let bot_snap = self.bot_catalog.list_available().await;
-            let mut lines = vec![format!("Ollama: {}", bot_snap.format_admin_status())];
+            let mut lines = vec![
+                format!("ONNX Models: {}", bot_snap.format_onnx_admin_status()),
+                format!("Ollama: {}", bot_snap.format_admin_status()),
+            ];
             lines.push("Available Bots:".to_string());
             for b in &bot_snap.bots {
                 lines.push(format!("  {:>2}: {:<22} {}", b.id, b.name, b.description));

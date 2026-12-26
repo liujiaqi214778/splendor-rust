@@ -1,5 +1,6 @@
 //! Core pure-logic board game traits, domain events, and error types.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 
 use futures::future::BoxFuture;
@@ -109,6 +110,15 @@ pub trait GameMatch: Send + Sync {
     fn get_view(&self, viewer_id: Option<&str>) -> Value;
     fn is_over(&self) -> bool;
     fn get_result(&self) -> Option<Value>;
+
+    /// Downcast hook allowing game-specific neural/MCTS bots to inspect structured state safely.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Optional lightweight clone hook used by search-based bots (e.g. Determinized MCTS).
+    /// Games that do not need tree search can rely on the default `None`.
+    fn clone_box(&self) -> Option<Box<dyn GameMatch>> {
+        None
+    }
 }
 
 /// Factory & metadata for a registered board game.

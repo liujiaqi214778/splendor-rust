@@ -47,6 +47,14 @@ struct Args {
     /// Timeout in seconds for each Ollama LLM bot decision before heuristic fallback
     #[arg(long, default_value_t = 30)]
     ollama_timeout: u64,
+
+    /// Directory containing local dedicated `.onnx` neural bot models
+    #[arg(long, default_value = "models")]
+    models_dir: String,
+
+    /// Determinized MCTS simulations per move for local ONNX bots (0 = pure neural policy)
+    #[arg(long, default_value_t = 64)]
+    mcts_sims: usize,
 }
 
 #[tokio::main]
@@ -64,7 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(n) => ComputePool::new(n)?,
         None => ComputePool::default_sized(),
     };
-    let bot_catalog = BotCatalog::new(args.ollama_url, Duration::from_secs(args.ollama_timeout));
+    let bot_catalog = BotCatalog::new(args.ollama_url, Duration::from_secs(args.ollama_timeout))
+        .with_models_dir(args.models_dir, args.mcts_sims);
     let lobby = LobbyManager::new(
         args.max_players,
         30,

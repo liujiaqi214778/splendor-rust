@@ -1,14 +1,17 @@
 # Rust build artifacts
 /target/
+crates/engine-py/target/
 **/*.rs.bk
 *.pdb
 
 # Logs
 *.log
 
-# Python virtual environments & caches
+# Python virtual environments, caches & training checkpoints
 .venv/
 client-py/.venv/
+training/splendor/.venv/
+training/splendor/checkpoints/
 **/__pycache__/
 *.py[cod]
 *$py.class

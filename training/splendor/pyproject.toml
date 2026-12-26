@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "splendor-train"
+version = "0.1.0"
+description = "Behavior Cloning + Maskable PPO Self-Play + ONNX export pipeline for splendor-rust"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "maturin>=1.8.0",
+    "numpy>=2.2.0",
+    "onnx>=1.17.0",
+    "onnxscript>=0.2.0",
+    "torch>=2.6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["splendor_train*"]

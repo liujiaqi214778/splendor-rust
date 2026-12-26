@@ -1,0 +1,16 @@
+[package]
+name = "splendor-engine-py"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "splendor_engine_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+boardgame-engine = { path = "../engine" }
+numpy = "0.24"
+pyo3 = { version = "0.24", features = ["extension-module"] }
+rand = "0.9"
+rayon = "1.10"
