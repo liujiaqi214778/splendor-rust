@@ -306,6 +306,21 @@ impl SplendorMatch {
             colors.push(parse_gem_color(&s, false)?);
         }
 
+        let held = self.state.players[player_id].total_tokens();
+        let cap_space = MAX_TOKENS.saturating_sub(held) as usize;
+        if cap_space == 0 {
+            return Err(RuleError::new(format!(
+                "Cannot take gems: you already hold {held}/{MAX_TOKENS} tokens. Buy or reserve a card instead."
+            )));
+        }
+        if colors.len() > cap_space {
+            return Err(RuleError::new(format!(
+                "Cannot exceed {MAX_TOKENS} tokens (you hold {held}/{MAX_TOKENS}, taking {} would make {}; at most {cap_space} allowed).",
+                colors.len(),
+                held + colors.len() as u32
+            )));
+        }
+
         let mut delta = [0u32; NUM_COLORS];
         if colors.len() == 2 && colors[0] == colors[1] {
             let c = colors[0];
@@ -328,13 +343,13 @@ impl SplendorMatch {
             }
 
             let available_piles = self.state.bank_gems.iter().filter(|&&cnt| cnt > 0).count();
-            let required_distinct = available_piles.min(3);
+            let required_distinct = available_piles.min(3).min(cap_space);
             if required_distinct == 0 {
                 return Err(RuleError::new("No regular gems remain in the bank"));
             }
             if colors.len() != required_distinct {
                 return Err(RuleError::new(format!(
-                    "Must take {required_distinct} different gem color(s) when {available_piles} pile(s) are available"
+                    "Must take {required_distinct} different gem color(s) (bank piles: {available_piles}, token space left: {cap_space})"
                 )));
             }
             for &c in &colors {
@@ -427,10 +442,11 @@ impl SplendorMatch {
         };
 
         let mut got_gold = false;
+        let at_cap_before_gold = self.state.players[player_id].total_tokens() >= MAX_TOKENS;
         {
             let player = self.state.players.get_mut(player_id).unwrap();
             player.reserved.push(reserved_card);
-            if self.state.bank_gold > 0 {
+            if self.state.bank_gold > 0 && !at_cap_before_gold {
                 self.state.bank_gold -= 1;
                 player.gold += 1;
                 got_gold = true;
@@ -439,6 +455,8 @@ impl SplendorMatch {
 
         let gold_note = if got_gold {
             " and gained 1 Gold (Y)"
+        } else if at_cap_before_gold {
+            " (at 10/10 token cap — no Gold gained)"
         } else {
             " (no Gold left in bank)"
         };
@@ -932,58 +950,83 @@ impl GameMatch for SplendorMatch {
             }
         }
 
-        // 3. Take 3 distinct gems (or all available piles if < 3)
+        // 3. Take distinct gems respecting both bank availability and the hard 10-token cap
+        let cap_space = MAX_TOKENS.saturating_sub(player.total_tokens()) as usize;
         let avail: Vec<usize> = (0..NUM_COLORS)
             .filter(|&c| self.state.bank_gems[c] > 0)
             .collect();
-        if avail.len() >= 3 {
-            for i in 0..avail.len() {
-                for j in (i + 1)..avail.len() {
-                    for k in (j + 1)..avail.len() {
-                        let (a, b, c) = (avail[i], avail[j], avail[k]);
+        let req_distinct = avail.len().min(3).min(cap_space);
+        match req_distinct {
+            3 => {
+                for i in 0..avail.len() {
+                    for j in (i + 1)..avail.len() {
+                        for k in (j + 1)..avail.len() {
+                            let (a, b, c) = (avail[i], avail[j], avail[k]);
+                            out.push(LegalAction {
+                                action: json!({
+                                    "type": "take_gems",
+                                    "colors": [
+                                        COLOR_CODES[a].to_lowercase(),
+                                        COLOR_CODES[b].to_lowercase(),
+                                        COLOR_CODES[c].to_lowercase(),
+                                    ]
+                                }),
+                                label: format!(
+                                    "take {} {} {}",
+                                    COLOR_CODES[a], COLOR_CODES[b], COLOR_CODES[c]
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            2 => {
+                for i in 0..avail.len() {
+                    for j in (i + 1)..avail.len() {
+                        let (a, b) = (avail[i], avail[j]);
                         out.push(LegalAction {
                             action: json!({
                                 "type": "take_gems",
                                 "colors": [
                                     COLOR_CODES[a].to_lowercase(),
                                     COLOR_CODES[b].to_lowercase(),
-                                    COLOR_CODES[c].to_lowercase(),
                                 ]
                             }),
-                            label: format!(
-                                "take {} {} {}",
-                                COLOR_CODES[a], COLOR_CODES[b], COLOR_CODES[c]
-                            ),
+                            label: format!("take {} {}", COLOR_CODES[a], COLOR_CODES[b]),
                         });
                     }
                 }
             }
-        } else if !avail.is_empty() {
-            let codes_low: Vec<String> = avail
-                .iter()
-                .map(|&c| COLOR_CODES[c].to_lowercase())
-                .collect();
-            let codes_hi: Vec<&str> = avail.iter().map(|&c| COLOR_CODES[c]).collect();
-            out.push(LegalAction {
-                action: json!({"type": "take_gems", "colors": codes_low}),
-                label: format!("take {}", codes_hi.join(" ")),
-            });
+            1 => {
+                for &c in &avail {
+                    out.push(LegalAction {
+                        action: json!({
+                            "type": "take_gems",
+                            "colors": [COLOR_CODES[c].to_lowercase()]
+                        }),
+                        label: format!("take {}", COLOR_CODES[c]),
+                    });
+                }
+            }
+            _ => {}
         }
 
-        // 4. Take 2 identical gems (bank >= 4)
-        for c in 0..NUM_COLORS {
-            if self.state.bank_gems[c] >= 4 {
-                let low = COLOR_CODES[c].to_lowercase();
-                out.push(LegalAction {
-                    action: json!({"type": "take_gems", "colors": [low, low]}),
-                    label: format!("take {} {} (2 identical)", COLOR_CODES[c], COLOR_CODES[c]),
-                });
+        // 4. Take 2 identical gems (bank >= 4 and token space >= 2)
+        if cap_space >= 2 {
+            for c in 0..NUM_COLORS {
+                if self.state.bank_gems[c] >= 4 {
+                    let low = COLOR_CODES[c].to_lowercase();
+                    out.push(LegalAction {
+                        action: json!({"type": "take_gems", "colors": [low, low]}),
+                        label: format!("take {} {} (2 identical)", COLOR_CODES[c], COLOR_CODES[c]),
+                    });
+                }
             }
         }
 
         // 5. Reserve face-up board cards or blind-draw from deck (if reserved < 3)
         if player.reserved.len() < MAX_RESERVED {
-            let gold_suffix = if self.state.bank_gold > 0 {
+            let gold_suffix = if self.state.bank_gold > 0 && cap_space > 0 {
                 ", +1 Gold"
             } else {
                 ""
@@ -1583,25 +1626,46 @@ mod tests {
     }
 
     #[test]
-    fn test_take_gems_and_discard_subphase() {
+    fn test_take_gems_enforces_hard_10_token_cap_without_discard() {
         let mut m =
             SplendorMatch::setup(&players(&["alice", "bob"]), Some(42), &BTreeMap::new()).unwrap();
         let actor = m.state.current_player_id().unwrap().to_string();
-        m.state.players.get_mut(&actor).unwrap().gems = [3, 3, 2, 1, 0];
+        m.state.players.get_mut(&actor).unwrap().gems = [3, 3, 2, 1, 0]; // 9/10 tokens
 
-        m.apply_action_sync(&actor, &json!({"type": "take_gems", "colors": ["w", "u", "g"]}))
-            .unwrap();
-        assert_eq!(m.state.phase, TurnPhase::DiscardGems);
-        assert_eq!(m.state.players[&actor].total_tokens(), 12);
+        // Taking 3 gems or 2 gems exceeds 10 -> rejected cleanly so player can retry!
+        let err3 = m
+            .apply_action_sync(&actor, &json!({"type": "take_gems", "colors": ["w", "u", "g"]}))
+            .unwrap_err();
+        assert!(err3.0.contains("Cannot exceed 10 tokens"));
+        assert_eq!(m.state.phase, TurnPhase::Main);
+        assert_eq!(m.state.players[&actor].total_tokens(), 9);
+        assert_eq!(m.state.current_player_id(), Some(actor.as_str()));
 
-        // Passing during DISCARD_GEMS fails atomically
-        assert!(m.apply_action_sync(&actor, &json!({"type": "pass"})).is_err());
+        assert!(
+            m.apply_action_sync(&actor, &json!({"type": "take_gems", "colors": ["w", "w"]}))
+                .is_err()
+        );
 
-        m.apply_action_sync(&actor, &json!({"type": "discard_gems", "colors": ["w", "u"]}))
+        // Taking 1 gem cleanly tops up to 10/10 and finishes the turn without DiscardGems
+        m.apply_action_sync(&actor, &json!({"type": "take_gems", "colors": ["w"]}))
             .unwrap();
         assert_eq!(m.state.phase, TurnPhase::Main);
         assert_eq!(m.state.players[&actor].total_tokens(), 10);
         assert_ne!(m.state.current_player_id(), Some(actor.as_str()));
+
+        // At 10/10 tokens, taking any gem is rejected, while reserving still works without exceeding 10
+        let next = m.state.current_player_id().unwrap().to_string();
+        m.state.players.get_mut(&next).unwrap().gems = [2, 2, 2, 2, 2]; // 10/10
+        assert!(
+            m.apply_action_sync(&next, &json!({"type": "take_gems", "colors": ["w"]}))
+                .is_err()
+        );
+        let gold_before = m.state.bank_gold;
+        m.apply_action_sync(&next, &json!({"type": "reserve", "tier": 1, "slot": 1}))
+            .unwrap();
+        assert_eq!(m.state.phase, TurnPhase::Main);
+        assert_eq!(m.state.players[&next].total_tokens(), 10);
+        assert_eq!(m.state.bank_gold, gold_before); // No gold granted at 10/10 cap
     }
 
     #[test]

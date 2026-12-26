@@ -556,20 +556,24 @@ pub fn legal_action_mask_with_perm(
         }
     }
 
-    // 4. Take 2 identical gems (30..35)
-    for c in 0..NUM_COLORS {
-        if state.bank_gems[c] >= 4 {
-            mask[ACTION_TAKE_2_SAME_START + perm[c]] = true;
-            any_legal = true;
+    // 4. Take 2 identical gems (30..35) — only when token cap leaves >= 2 slots
+    let cap_space = MAX_TOKENS.saturating_sub(player.total_tokens()) as usize;
+    if cap_space >= 2 {
+        for c in 0..NUM_COLORS {
+            if state.bank_gems[c] >= 4 {
+                mask[ACTION_TAKE_2_SAME_START + perm[c]] = true;
+                any_legal = true;
+            }
         }
     }
 
-    // 5. Take distinct gems (35..60)
+    // 5. Take distinct gems (35..60) — capped by both bank piles and remaining token space
     let avail: Vec<usize> = (0..NUM_COLORS)
         .filter(|&c| state.bank_gems[c] > 0)
         .collect();
-    match avail.len() {
-        3.. => {
+    let req_distinct = avail.len().min(3).min(cap_space);
+    match req_distinct {
+        3 => {
             for i in 0..avail.len() {
                 for j in (i + 1)..avail.len() {
                     for k in (j + 1)..avail.len() {
@@ -581,13 +585,19 @@ pub fn legal_action_mask_with_perm(
             }
         }
         2 => {
-            let off = pair_to_offset(perm[avail[0]], perm[avail[1]]);
-            mask[ACTION_TAKE_2_DIFF_START + off] = true;
-            any_legal = true;
+            for i in 0..avail.len() {
+                for j in (i + 1)..avail.len() {
+                    let off = pair_to_offset(perm[avail[i]], perm[avail[j]]);
+                    mask[ACTION_TAKE_2_DIFF_START + off] = true;
+                    any_legal = true;
+                }
+            }
         }
         1 => {
-            mask[ACTION_TAKE_1_START + perm[avail[0]]] = true;
-            any_legal = true;
+            for &c in &avail {
+                mask[ACTION_TAKE_1_START + perm[c]] = true;
+                any_legal = true;
+            }
         }
         _ => {}
     }
@@ -859,8 +869,9 @@ pub fn apply_action_id(state: &mut SplendorState, action_id: usize) -> Result<()
             }
             {
                 let p = state.players.get_mut(&actor).unwrap();
+                let at_cap = p.total_tokens() >= MAX_TOKENS;
                 p.reserved.push(ReservedCard { card, blind: false });
-                if state.bank_gold > 0 {
+                if state.bank_gold > 0 && !at_cap {
                     state.bank_gold -= 1;
                     p.gold += 1;
                 }
@@ -877,8 +888,9 @@ pub fn apply_action_id(state: &mut SplendorState, action_id: usize) -> Result<()
                 .ok_or_else(|| RuleError::new("Deck is empty"))?;
             {
                 let p = state.players.get_mut(&actor).unwrap();
+                let at_cap = p.total_tokens() >= MAX_TOKENS;
                 p.reserved.push(ReservedCard { card, blind: true });
-                if state.bank_gold > 0 {
+                if state.bank_gold > 0 && !at_cap {
                     state.bank_gold -= 1;
                     p.gold += 1;
                 }
@@ -886,6 +898,10 @@ pub fn apply_action_id(state: &mut SplendorState, action_id: usize) -> Result<()
             check_tokens_or_finish_fast(state, &actor);
         }
         30..=34 => {
+            let held = state.players[&actor].total_tokens();
+            if held + 2 > MAX_TOKENS {
+                return Err(RuleError::new("Cannot exceed 10 tokens"));
+            }
             let c = action_id - ACTION_TAKE_2_SAME_START;
             if state.bank_gems[c] < 4 {
                 return Err(RuleError::new("Need at least 4 gems to take 2 identical"));
@@ -895,6 +911,10 @@ pub fn apply_action_id(state: &mut SplendorState, action_id: usize) -> Result<()
             check_tokens_or_finish_fast(state, &actor);
         }
         35..=44 => {
+            let held = state.players[&actor].total_tokens();
+            if held + 3 > MAX_TOKENS {
+                return Err(RuleError::new("Cannot exceed 10 tokens"));
+            }
             let (a, b, c) = TRIPLES[action_id - ACTION_TAKE_3_DIFF_START];
             if state.bank_gems[a] == 0 || state.bank_gems[b] == 0 || state.bank_gems[c] == 0 {
                 return Err(RuleError::new("Gem pile empty"));
@@ -909,9 +929,13 @@ pub fn apply_action_id(state: &mut SplendorState, action_id: usize) -> Result<()
             check_tokens_or_finish_fast(state, &actor);
         }
         45..=54 => {
+            let held = state.players[&actor].total_tokens();
+            let cap_space = MAX_TOKENS.saturating_sub(held) as usize;
             let avail = state.bank_gems.iter().filter(|&&cnt| cnt > 0).count();
-            if avail != 2 {
-                return Err(RuleError::new("Take-2-distinct requires exactly 2 available piles"));
+            if avail.min(3).min(cap_space) != 2 {
+                return Err(RuleError::new(
+                    "Take-2-distinct requires exactly 2 allowed distinct gems",
+                ));
             }
             let (a, b) = PAIRS[action_id - ACTION_TAKE_2_DIFF_START];
             if state.bank_gems[a] == 0 || state.bank_gems[b] == 0 {
@@ -925,9 +949,13 @@ pub fn apply_action_id(state: &mut SplendorState, action_id: usize) -> Result<()
             check_tokens_or_finish_fast(state, &actor);
         }
         55..=59 => {
+            let held = state.players[&actor].total_tokens();
+            let cap_space = MAX_TOKENS.saturating_sub(held) as usize;
             let avail = state.bank_gems.iter().filter(|&&cnt| cnt > 0).count();
-            if avail != 1 {
-                return Err(RuleError::new("Take-1 requires exactly 1 available pile"));
+            if avail.min(3).min(cap_space) != 1 {
+                return Err(RuleError::new(
+                    "Take-1 requires exactly 1 allowed distinct gem",
+                ));
             }
             let c = action_id - ACTION_TAKE_1_START;
             if state.bank_gems[c] == 0 {
@@ -2041,10 +2069,10 @@ mod tests {
     }
 
     #[test]
-    fn test_determinized_mcts_handles_normal_and_discard_phases() {
+    fn test_determinized_mcts_respects_hard_token_cap() {
         let mut m = make_match(2026, 2);
         let actor = m.state.current_player_id().unwrap().to_string();
-        // Push actor to 9 gems so taking 3 gems enters DiscardGems same-player continuation
+        // At 9/10 tokens, take-3 and take-2 are masked out while take-1 / buy / reserve remain legal
         m.state.players.get_mut(&actor).unwrap().gems = [2, 2, 2, 2, 1];
 
         let mut rng = StdRng::seed_from_u64(11);
@@ -2054,11 +2082,15 @@ mod tests {
             ..MctsConfig::default()
         };
         let mask = legal_action_mask(&m.state, &actor);
+        assert!((ACTION_TAKE_2_SAME_START..ACTION_TAKE_1_START).all(|a| !mask[a]));
+        assert!((ACTION_TAKE_1_START..ACTION_PASS).any(|a| mask[a]));
         let chosen = run_determinized_mcts(&m.state, &actor, &cfg, &mut rng, |_obs, _mask| {
             ([0.0f32; ACTION_DIM], 0.0)
         });
         assert!(mask[chosen]);
         apply_action_id(&mut m.state, chosen).unwrap();
+        assert!(m.state.players[&actor].total_tokens() <= MAX_TOKENS);
+        assert_eq!(m.state.phase, TurnPhase::Main);
     }
 
     #[test]
