@@ -14,6 +14,7 @@ from client.net import NetworkClient, ServerError
 from client.renderers import (
     CommandParseError,
     RENDERER_REGISTRY,
+    render_bot_list,
     render_lobby_overview,
     render_room_detail,
 )
@@ -104,7 +105,8 @@ class _MCPGameBridge:
             "YOUR TURN (MAIN): valid commands include "
             "'take <c1> <c2> <c3>', 'take <c> <c>' (bank>=4), "
             "'buy <tier 1-3> <slot 1-4>', 'reserve <tier 1-3> [slot 1-4]', "
-            "'redeem <1-3>', 'pass'. Colors: w, u, g, r, b (y=gold)."
+            "'redeem <1-3>', 'pass'. Colors: w, u, g, r, b (y=gold). "
+            "Note: total tokens are hard-capped at 10 (at 8/10 take at most 2, at 9/10 take 1, at 10/10 buy/reserve/pass)."
         )
 
     async def connect_and_login(self, name: str, host: str, port: int) -> str:
@@ -160,7 +162,13 @@ class _MCPGameBridge:
 
         # Brief yield so immediate game.started / game.state push events are captured
         await asyncio.sleep(0.05)
-        parts = [_strip_ansi(render_room_detail(room))]
+        return self._format_room_or_board(room)
+
+    def _format_room_or_board(self, room: Dict[str, Any], prefix: Optional[str] = None) -> str:
+        parts: List[str] = []
+        if prefix:
+            parts.append(prefix)
+        parts.append(_strip_ansi(render_room_detail(room)))
         logs = self._drain_logs()
         if logs:
             parts.append("Events:\n" + "\n".join(logs))
@@ -168,6 +176,61 @@ class _MCPGameBridge:
             parts.append(self._format_board())
             parts.append(self._turn_hint())
         return "\n\n".join(parts)
+
+    async def select_seat(self, seat: Optional[int], ready: bool = False) -> str:
+        net = self._require_net()
+        if self.current_room_id is None:
+            return "Error: Not in a room. Call join_or_create_room(...) first."
+        seat_val: Optional[int] = seat if (seat is not None and 1 <= seat <= 4) else None
+        res = await net.request("room.seat", {"seat": seat_val})
+        room = res["room"]
+
+        if ready:
+            already_ready = any(
+                p.get("name") == self.username and bool(p.get("ready"))
+                for p in (room.get("players") or [])
+                if isinstance(p, dict)
+            )
+            if not already_ready:
+                ready_res = await net.request("room.ready")
+                room = ready_res["room"]
+
+        await asyncio.sleep(0.05)
+        action_msg = (
+            f"Seated at Seat #{seat_val}."
+            if seat_val is not None
+            else "Moved to the spectator area."
+        )
+        return self._format_room_or_board(room, prefix=action_msg)
+
+    async def list_bots(self) -> str:
+        net = self._require_net()
+        data = await net.request("bot.list")
+        return _strip_ansi(render_bot_list(data))
+
+    async def add_bot(self, target: str) -> str:
+        net = self._require_net()
+        if self.current_room_id is None:
+            return "Error: Not in a room. Call join_or_create_room(...) first."
+        res = await net.request("room.bot_add", {"target": str(target).strip()})
+        room = res["room"]
+        bot_name = res.get("bot_name", "bot")
+        model = res.get("model", target)
+        await asyncio.sleep(0.05)
+        return self._format_room_or_board(
+            room, prefix=f"Added bot '{bot_name}' ({model})."
+        )
+
+    async def remove_bot(self, name: Optional[str]) -> str:
+        net = self._require_net()
+        if self.current_room_id is None:
+            return "Error: Not in a room. Call join_or_create_room(...) first."
+        payload: Dict[str, Any] = {"name": name.strip()} if name and name.strip() else {}
+        res = await net.request("room.bot_remove", payload)
+        room = res["room"]
+        removed = res.get("removed", "bot")
+        await asyncio.sleep(0.05)
+        return self._format_room_or_board(room, prefix=f"Removed bot '{removed}'.")
 
     async def wait_for_turn(self, timeout_sec: int) -> str:
         self._require_net()
@@ -280,8 +343,51 @@ async def join_or_create_room(
     ready: bool = True,
     seat: Optional[int] = None,
 ) -> str:
-    """Join a room by ID (or create one if room_id is null), optionally pick a seat (1-4) and mark ready."""
+    """Join a room by ID (or create one if room_id is null).
+
+    Args:
+        room_id: Room ID to join, or null to create a new room.
+        game: Game name when creating a room (default: 'Splendor').
+        ready: If True, also mark ready after seating (auto-picks an open seat if seat is null).
+        seat: Seat number (1-4) to sit in, or null to enter as spectator (unless ready=True).
+    """
     return await bridge.join_or_create_room(room_id=room_id, game=game, ready=ready, seat=seat)
+
+
+@mcp.tool()
+async def select_seat(
+    seat: Optional[int] = None,
+    ready: bool = False,
+) -> str:
+    """Sit in a numbered seat (1-4) inside the current waiting room, or stand up to spectate (seat=null or 0).
+
+    Args:
+        seat: Seat number 1-4 to sit/switch seats, or null/0 to return to spectators.
+        ready: If True, mark yourself ready after sitting (or start an all-bot match if spectating).
+    """
+    return await bridge.select_seat(seat=seat, ready=ready)
+
+
+@mcp.tool()
+async def list_bots() -> str:
+    """List all server-available bots (<id, bot_name, description>) such as heuristic, ONNX+MCTS models, and Ollama LLMs."""
+    return await bridge.list_bots()
+
+
+@mcp.tool()
+async def add_bot(target: str) -> str:
+    """Add a server-hosted bot to the current waiting room (auto-ready).
+
+    Args:
+        target: Bot ID (e.g. '0', '1') or bot name (e.g. 'heuristic', 'splendor_ppo_2', 'qwen3:8b') from list_bots().
+    """
+    return await bridge.add_bot(target=target)
+
+
+@mcp.tool()
+async def remove_bot(name: Optional[str] = None) -> str:
+    """Remove a bot from the current waiting room (omit name to remove the last added bot)."""
+    return await bridge.remove_bot(name=name)
 
 
 @mcp.tool()

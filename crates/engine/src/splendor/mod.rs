@@ -720,6 +720,7 @@ impl SplendorMatch {
         self.state.bank_gold += paid_gold;
         p.bonuses[card.bonus] += 1;
         p.score += card.points;
+        p.purchased.push(card.clone());
         p.purchased_count += 1;
     }
 
@@ -1447,6 +1448,8 @@ impl GameMatch for SplendorMatch {
                         }
                     })
                     .collect();
+                let purchased_view: Vec<Value> =
+                    p.purchased.iter().map(Card::to_json).collect();
                 json!({
                     "name": p.name,
                     "score": p.score,
@@ -1455,6 +1458,7 @@ impl GameMatch for SplendorMatch {
                     "total_tokens": p.total_tokens(),
                     "bonuses": p.bonuses,
                     "purchased_count": p.purchased_count,
+                    "purchased": purchased_view,
                     "nobles_count": p.nobles.len(),
                     "reserved": reserved_view,
                 })

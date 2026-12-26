@@ -67,18 +67,8 @@ def export_to_onnx(
     onnx.checker.check_model(model_proto)
 
     eval_info = ckpt.get("eval", {})
-    num_opps = num_players - 1
     if description is None:
-        if "vs_heuristic_win_rate" in eval_info:
-            wr_h = eval_info["vs_heuristic_win_rate"] * 100.0
-            wr_s = eval_info.get("vs_strong_win_rate", 0.0) * 100.0
-            opp_prefix = f"{num_opps}x " if num_opps > 1 else ""
-            description = (
-                f"Splendor {num_players}P Neural+MCTS · Maskable PPO "
-                f"({wr_h:.0f}% vs {opp_prefix}Heuristic, {wr_s:.0f}% vs {opp_prefix}1-ply)"
-            )
-        else:
-            description = f"Splendor {num_players}P Neural+MCTS · Maskable PPO"
+        description = f"Splendor {num_players}P Neural+MCTS · Maskable PPO"
 
     meta = {
         "game": "Splendor",

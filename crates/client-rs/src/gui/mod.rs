@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use futures::SinkExt;
 use iced::widget::{
-    Column, Row, Space, button, column, container, horizontal_rule, row, scrollable, text,
-    text_input,
+    Column, Row, Space, button, column, container, horizontal_rule, mouse_area, opaque, row,
+    scrollable, stack, text, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
 use serde_json::{Value, json};
@@ -20,10 +20,12 @@ use crate::net::NetworkClient;
 use crate::render::format_room_config;
 use theme::{
     BG_CARD, BG_OBSIDIAN, BORDER_SUBTLE, CYAN, DANGER, EMERALD, EMERALD_BG, GEM_CODES, GOLD,
-    GOLD_BRIGHT, GOLD_DARK, TEXT_DARK, TEXT_MUTED, TEXT_PRIMARY, app_theme, danger_button_style,
-    dark_input_style, dev_card_style, emerald_button_style, gem_bank_button_style, gem_color,
-    gem_dot_style, gem_text_color, gold_button_style, header_style, noble_card_style, panel_style,
-    pill_style, player_card_style, secondary_button_style,
+    GOLD_BRIGHT, GOLD_DARK, TEXT_DARK, TEXT_MUTED, TEXT_PRIMARY, app_theme, backdrop_style,
+    bonus_card_badge_style, danger_button_style, dark_input_style, dev_card_style,
+    emerald_button_style, gem_bank_button_style, gem_color, gem_dot_style, gem_text_color,
+    gem_token_chip_style, gold_button_style, header_style, noble_card_style, panel_style,
+    pill_style, player_card_style, popover_card_style, reserved_mini_card_style,
+    secondary_button_style, status_zone_button_style,
 };
 
 type EventRx = Arc<Mutex<Option<mpsc::UnboundedReceiver<(String, Value)>>>>;
@@ -72,6 +74,7 @@ struct App {
     game_over_summary: Option<String>,
     turn_timeout_sec: u64,
     selected_gems: Vec<usize>,
+    inspected_player: Option<String>,
     // Sidebar feed & chat
     logs: Vec<String>,
     chat_input: String,
@@ -125,6 +128,8 @@ enum Message {
     DelegateTo(String),
     StopDelegate,
     DelegateUpdated(Result<Value, String>),
+    ToggleInspectPlayer(String),
+    CloseInspectPlayer,
     ReturnToRoomAfterGame,
     // Chat
     ChatInputChanged(String),
@@ -163,6 +168,7 @@ impl App {
             game_over_summary: None,
             turn_timeout_sec: 0,
             selected_gems: Vec::new(),
+            inspected_player: None,
             logs: Vec::new(),
             chat_input: String::new(),
         };
@@ -465,6 +471,7 @@ impl App {
                         self.game_view = None;
                         self.game_over_summary = None;
                         self.selected_gems.clear();
+                        self.inspected_player = None;
                         self.lobby = Some(data["lobby"].clone());
                         self.screen = Screen::Lobby;
                         self.status_error = None;
@@ -796,11 +803,24 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ToggleInspectPlayer(name) => {
+                if self.inspected_player.as_deref() == Some(name.as_str()) {
+                    self.inspected_player = None;
+                } else {
+                    self.inspected_player = Some(name);
+                }
+                Task::none()
+            }
+            Message::CloseInspectPlayer => {
+                self.inspected_player = None;
+                Task::none()
+            }
             Message::ReturnToRoomAfterGame => {
                 self.active_game = None;
                 self.game_view = None;
                 self.game_over_summary = None;
                 self.selected_gems.clear();
+                self.inspected_player = None;
                 self.screen = Screen::Room;
                 Task::none()
             }
@@ -864,6 +884,7 @@ impl App {
                 self.game_over_summary = None;
                 self.delegated_model = None;
                 self.selected_gems.clear();
+                self.inspected_player = None;
                 self.screen = Screen::Game;
                 self.push_log(format!("=== {gname} Match Started ==="));
                 if self.available_bots.is_empty() {
@@ -921,6 +942,7 @@ impl App {
                     .unwrap_or("Disconnected from server")
                     .to_string();
                 self.net = None;
+                self.inspected_player = None;
                 self.screen = Screen::Login;
                 self.status_error = Some(reason.clone());
                 self.push_log(format!("[Disconnected] {reason}"));
@@ -2187,88 +2209,156 @@ impl App {
                 (false, false, None) => pname.to_string(),
             };
 
-            // Gem+Bonus badges row (`gem+card` directly below color tag)
-            let mut gem_row = Row::new().spacing(6);
+            // Row 1: Gems & Gold tokens (circles showing count only; omit 0s)
+            let mut token_row = Row::new().spacing(5).align_y(Alignment::Center);
+            token_row = token_row.push(
+                text("Gems")
+                    .size(10)
+                    .color(TEXT_MUTED)
+                    .width(Length::Fixed(34.0)),
+            );
+            let mut any_token = false;
             for c in 0..5usize {
                 let g = p["gems"][c].as_u64().unwrap_or(0);
-                let b = p["bonuses"][c].as_u64().unwrap_or(0);
-                gem_row = gem_row.push(
-                    column![
-                        container(text(GEM_CODES[c]).size(10).color(gem_text_color(c)))
-                            .padding([2, 6])
-                            .style(gem_dot_style(c)),
-                        text(format!("{g}+{b}")).size(11).color(if b > 0 || g > 0 {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_MUTED
-                        }),
-                    ]
-                    .spacing(2)
-                    .align_x(Alignment::Center),
+                if g > 0 {
+                    any_token = true;
+                    token_row = token_row.push(
+                        container(text(format!("{g}")).size(11).color(gem_text_color(c)))
+                            .width(Length::Fixed(22.0))
+                            .height(Length::Fixed(22.0))
+                            .center_x(Length::Fixed(22.0))
+                            .center_y(Length::Fixed(22.0))
+                            .style(gem_token_chip_style(c, false)),
+                    );
+                }
+            }
+            if gold > 0 {
+                if any_token {
+                    token_row = token_row.push(Space::with_width(Length::Fixed(3.0)));
+                }
+                any_token = true;
+                token_row = token_row.push(
+                    container(text(format!("{gold}")).size(11).color(gem_text_color(5)))
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0))
+                        .center_x(Length::Fixed(22.0))
+                        .center_y(Length::Fixed(22.0))
+                        .style(gem_token_chip_style(5, false)),
                 );
             }
-            gem_row = gem_row.push(
-                column![
-                    container(text("Y").size(10).color(gem_text_color(5)))
-                        .padding([2, 6])
-                        .style(gem_dot_style(5)),
-                    text(format!("{gold}")).size(11).color(if gold > 0 {
-                        GOLD_BRIGHT
-                    } else {
-                        TEXT_MUTED
-                    }),
-                ]
-                .spacing(2)
-                .align_x(Alignment::Center),
-            );
+            if !any_token {
+                token_row = token_row.push(text("-").size(11).color(TEXT_MUTED));
+            }
 
-            // Reserved cards row
-            let mut rsv_row = Row::new().spacing(6);
-            if let Some(rsv_arr) = p["reserved"].as_array() {
-                for (r_idx, rc) in rsv_arr.iter().enumerate() {
-                    let r_num = (r_idx + 1) as u64;
-                    if rc["hidden"].as_bool().unwrap_or(false) {
+            // Row 2: Permanent bonus cards (rounded squares; omit 0s) + visual Reserved mini-cards
+            let mut card_row = Row::new().spacing(5).align_y(Alignment::Center);
+            card_row = card_row.push(
+                text("Cards")
+                    .size(10)
+                    .color(TEXT_MUTED)
+                    .width(Length::Fixed(34.0)),
+            );
+            let mut any_bonus = false;
+            for c in 0..5usize {
+                let b = p["bonuses"][c].as_u64().unwrap_or(0);
+                if b > 0 {
+                    any_bonus = true;
+                    card_row = card_row.push(
+                        container(text(format!("{b}")).size(11).color(gem_text_color(c)))
+                            .width(Length::Fixed(20.0))
+                            .height(Length::Fixed(24.0))
+                            .center_x(Length::Fixed(20.0))
+                            .center_y(Length::Fixed(24.0))
+                            .style(bonus_card_badge_style(c, false)),
+                    );
+                }
+            }
+            let rsv_slice = p["reserved"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if !any_bonus && rsv_slice.is_empty() {
+                card_row = card_row.push(text("-").size(11).color(TEXT_MUTED));
+            }
+            if !rsv_slice.is_empty() {
+                if any_bonus {
+                    card_row = card_row.push(
+                        container(Space::with_width(Length::Fixed(1.0)))
+                            .height(Length::Fixed(18.0))
+                            .style(|_| container::Style {
+                                background: Some(iced::Background::Color(BORDER_SUBTLE)),
+                                ..Default::default()
+                            }),
+                    );
+                }
+                for rc in rsv_slice {
+                    let is_hidden = rc["hidden"].as_bool().unwrap_or(false);
+                    if is_hidden {
                         let t = rc["tier"].as_u64().unwrap_or(1);
-                        rsv_row = rsv_row.push(
-                            container(text(format!("R{r_num}: Blind T{t}")).size(10).color(TEXT_MUTED))
-                                .padding([3, 7])
-                                .style(pill_style(BG_OBSIDIAN, TEXT_MUTED, BORDER_SUBTLE)),
+                        card_row = card_row.push(
+                            container(
+                                column![
+                                    text(format!("T{t}")).size(8).color(GOLD),
+                                    text("?").size(10).color(GOLD_BRIGHT),
+                                ]
+                                .align_x(Alignment::Center)
+                                .spacing(0),
+                            )
+                            .width(Length::Fixed(22.0))
+                            .height(Length::Fixed(26.0))
+                            .center_x(Length::Fixed(22.0))
+                            .center_y(Length::Fixed(26.0))
+                            .style(reserved_mini_card_style(None, false)),
                         );
                     } else {
-                        let t = rc["tier"].as_u64().unwrap_or(1);
                         let b = rc["bonus"].as_u64().unwrap_or(0) as usize;
                         let pts = rc["points"].as_u64().unwrap_or(0);
-                        let cost_str = brief_cost_text(&rc["cost"]);
                         let can_redeem = is_me
                             && my_turn
                             && phase == "MAIN"
                             && me_opt.map(|m| can_afford_card(m, rc)).unwrap_or(false);
-
-                        let chip_text = format!(
-                            "R{r_num}: T{t} {} {pts}pt ({cost_str})",
-                            GEM_CODES[b.min(4)]
-                        );
-                        if is_me {
-                            rsv_row = rsv_row.push(
-                                button(text(chip_text).size(10))
-                                    .padding([3, 7])
-                                    .style(if can_redeem {
-                                        emerald_button_style
-                                    } else {
-                                        secondary_button_style
-                                    })
-                                    .on_press_maybe(can_redeem.then_some(Message::RedeemReserved(r_num))),
-                            );
+                        let bonus_pip = container(Space::new(Length::Fixed(8.0), Length::Fixed(5.0)))
+                            .style(bonus_card_badge_style(b.min(4), false));
+                        let pts_label = if pts > 0 {
+                            format!("{pts}")
                         } else {
-                            rsv_row = rsv_row.push(
-                                container(text(chip_text).size(10).color(TEXT_PRIMARY))
-                                    .padding([3, 7])
-                                    .style(pill_style(BG_OBSIDIAN, TEXT_PRIMARY, gem_color(b))),
-                            );
-                        }
+                            "0".to_string()
+                        };
+                        card_row = card_row.push(
+                            container(
+                                column![
+                                    bonus_pip,
+                                    text(pts_label).size(10).color(if can_redeem {
+                                        EMERALD
+                                    } else {
+                                        GOLD_BRIGHT
+                                    }),
+                                ]
+                                .align_x(Alignment::Center)
+                                .spacing(1),
+                            )
+                            .width(Length::Fixed(22.0))
+                            .height(Length::Fixed(26.0))
+                            .center_x(Length::Fixed(22.0))
+                            .center_y(Length::Fixed(26.0))
+                            .style(reserved_mini_card_style(Some(b.min(4)), can_redeem)),
+                        );
                     }
                 }
             }
+
+            let is_inspected = self.inspected_player.as_deref() == Some(pname);
+            let status_zone = button(
+                row![
+                    column![token_row, card_row].spacing(5).width(Length::Fill),
+                    text(if is_inspected { "v" } else { ">" })
+                        .size(11)
+                        .color(if is_inspected { GOLD_BRIGHT } else { TEXT_MUTED }),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(4),
+            )
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(status_zone_button_style(is_inspected))
+            .on_press(Message::ToggleInspectPlayer(pname.to_string()));
 
             let mut p_card_col = column![
                 row![
@@ -2288,14 +2378,37 @@ impl App {
                     }),
                 ]
                 .align_y(Alignment::Center),
-                gem_row,
+                status_zone,
             ]
             .spacing(6);
 
-            if !p["reserved"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
-                p_card_col = p_card_col.push(scrollable(rsv_row).direction(
-                    scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)),
-                ));
+            // Quick one-click Redeem strip for my own affordable reserved cards on my turn
+            if is_me && my_turn && phase == "MAIN" && !rsv_slice.is_empty() {
+                let mut quick_redeem_row = Row::new().spacing(6);
+                let mut has_redeemable = false;
+                for (r_idx, rc) in rsv_slice.iter().enumerate() {
+                    if !rc["hidden"].as_bool().unwrap_or(false)
+                        && me_opt.map(|m| can_afford_card(m, rc)).unwrap_or(false)
+                    {
+                        has_redeemable = true;
+                        let r_num = (r_idx + 1) as u64;
+                        let t = rc["tier"].as_u64().unwrap_or(1);
+                        let pts = rc["points"].as_u64().unwrap_or(0);
+                        quick_redeem_row = quick_redeem_row.push(
+                            button(text(format!("Redeem R{r_num} (T{t} {pts}pt)")).size(10))
+                                .padding([3, 8])
+                                .style(emerald_button_style)
+                                .on_press(Message::RedeemReserved(r_num)),
+                        );
+                    }
+                }
+                if has_redeemable {
+                    p_card_col = p_card_col.push(scrollable(quick_redeem_row).direction(
+                        scrollable::Direction::Horizontal(
+                            scrollable::Scrollbar::new().width(3).scroller_width(3),
+                        ),
+                    ));
+                }
             }
 
             players_col = players_col.push(
@@ -2325,7 +2438,12 @@ impl App {
             .unwrap_or_default();
 
         let mut players_panel_col = column![
-            text("PLAYERS").size(12).color(TEXT_MUTED),
+            row![
+                text("PLAYERS").size(12).color(TEXT_MUTED),
+                Space::with_width(Length::Fill),
+                text("Click status for details").size(10).color(TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
             scrollable(players_col).height(Length::FillPortion(5)),
         ]
         .spacing(6);
@@ -2366,7 +2484,417 @@ impl App {
             .padding(12)
             .height(Length::Fill),
         );
-        root.into()
+        let base_view: Element<'_, Message> = root.into();
+        if let Some(target_name) = self.inspected_player.as_deref()
+            && let Some(target_p) = view["players"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|p| p["name"].as_str() == Some(target_name)))
+        {
+            let popover = self.view_player_detail_popover(
+                target_p,
+                curr,
+                is_over,
+                my_turn,
+                phase,
+                me_opt,
+            );
+            let overlay = mouse_area(
+                container(opaque(popover))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Start)
+                    .padding(Padding {
+                        top: 62.0,
+                        right: 24.0,
+                        bottom: 20.0,
+                        left: 20.0,
+                    })
+                    .style(backdrop_style),
+            )
+            .on_press(Message::CloseInspectPlayer);
+            return stack![base_view, overlay].into();
+        }
+        base_view
+    }
+
+    fn view_player_detail_popover<'a>(
+        &self,
+        p: &'a Value,
+        curr: &str,
+        is_over: bool,
+        my_turn: bool,
+        phase: &str,
+        me_opt: Option<&'a Value>,
+    ) -> Element<'a, Message> {
+        let pname = p["name"].as_str().unwrap_or("?");
+        let is_me = pname == self.username;
+        let is_turn = !is_over && pname == curr;
+        let score = p["score"].as_u64().unwrap_or(0);
+        let pcards = p["purchased_count"].as_u64().unwrap_or(0);
+        let tokens = p["total_tokens"].as_u64().unwrap_or(0);
+        let gold = p["gold"].as_u64().unwrap_or(0);
+        let rsv_slice = p["reserved"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+
+        let seat_opt = self
+            .current_room
+            .as_ref()
+            .and_then(|r| r["players"].as_array())
+            .and_then(|arr| arr.iter().find(|s| s["name"].as_str() == Some(pname)));
+        let is_bot_seat = seat_opt
+            .and_then(|s| s["is_bot"].as_bool())
+            .unwrap_or(false);
+        let del_model = seat_opt.and_then(|s| s["delegate_model"].as_str());
+
+        let title_name = match (is_me, is_bot_seat, del_model) {
+            (true, _, Some(dm)) => format!("{pname} (YOU) · AUTO: {dm}"),
+            (true, _, None) => format!("{pname} (YOU)"),
+            (false, true, _) => format!("{pname} · BOT"),
+            (false, false, Some(dm)) => format!("{pname} · AUTO: {dm}"),
+            (false, false, None) => pname.to_string(),
+        };
+
+        let header = row![
+            column![
+                text(title_name).size(15).color(if is_turn {
+                    GOLD_BRIGHT
+                } else if is_me {
+                    CYAN
+                } else {
+                    TEXT_PRIMARY
+                }),
+                text(format!(
+                    "{score} pt  ·  {pcards} purchased  ·  {tokens}/10 tokens  ·  {}/3 reserved",
+                    rsv_slice.len()
+                ))
+                .size(11)
+                .color(TEXT_MUTED),
+            ]
+            .spacing(2),
+            Space::with_width(Length::Fill),
+            button(text("Close").size(11))
+                .padding([4, 10])
+                .style(secondary_button_style)
+                .on_press(Message::CloseInspectPlayer),
+        ]
+        .align_y(Alignment::Center);
+
+        // Full 6-color breakdown table: Tokens (circle), Bonus Cards (rounded square), Power (sum)
+        const COLOR_NAMES: [&str; 6] = ["White", "Blue", "Green", "Red", "Black", "Gold"];
+        let mut grid_cols = Row::new().spacing(8).align_y(Alignment::Start);
+
+        // Row labels column
+        grid_cols = grid_cols.push(
+            column![
+                Space::with_height(Length::Fixed(16.0)),
+                container(text("Tokens").size(11).color(TEXT_MUTED))
+                    .height(Length::Fixed(24.0))
+                    .center_y(Length::Fixed(24.0)),
+                container(text("Cards").size(11).color(TEXT_MUTED))
+                    .height(Length::Fixed(26.0))
+                    .center_y(Length::Fixed(26.0)),
+                container(text("Power").size(11).color(GOLD))
+                    .height(Length::Fixed(18.0))
+                    .center_y(Length::Fixed(18.0)),
+            ]
+            .spacing(6)
+            .width(Length::Fixed(46.0)),
+        );
+
+        for c in 0..6usize {
+            let g = if c < 5 {
+                p["gems"][c].as_u64().unwrap_or(0)
+            } else {
+                gold
+            };
+            let b = if c < 5 {
+                p["bonuses"][c].as_u64().unwrap_or(0)
+            } else {
+                0
+            };
+            let total_power = g + b;
+
+            let token_badge = container(text(format!("{g}")).size(12))
+                .width(Length::Fixed(24.0))
+                .height(Length::Fixed(24.0))
+                .center_x(Length::Fixed(24.0))
+                .center_y(Length::Fixed(24.0))
+                .style(gem_token_chip_style(c, g == 0));
+
+            let card_badge: Element<'_, Message> = if c < 5 {
+                container(text(format!("{b}")).size(12))
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(26.0))
+                    .center_x(Length::Fixed(22.0))
+                    .center_y(Length::Fixed(26.0))
+                    .style(bonus_card_badge_style(c, b == 0))
+                    .into()
+            } else {
+                container(text("-").size(11).color(TEXT_MUTED))
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(26.0))
+                    .center_x(Length::Fixed(22.0))
+                    .center_y(Length::Fixed(26.0))
+                    .into()
+            };
+
+            let power_txt = container(text(format!("{total_power}")).size(12).color(
+                if total_power > 0 {
+                    if c == 5 { GOLD_BRIGHT } else { TEXT_PRIMARY }
+                } else {
+                    TEXT_MUTED
+                },
+            ))
+            .height(Length::Fixed(18.0))
+            .center_y(Length::Fixed(18.0));
+
+            grid_cols = grid_cols.push(
+                column![
+                    text(COLOR_NAMES[c]).size(10).color(TEXT_MUTED),
+                    token_badge,
+                    card_badge,
+                    power_txt,
+                ]
+                .spacing(6)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
+        }
+
+        // Owned (purchased) cards grid — 2 cards per row, styled identically to board cards
+        let owned_slice = p["purchased"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let owned_total = if owned_slice.is_empty() {
+            pcards as usize
+        } else {
+            owned_slice.len()
+        };
+        let mut owned_section = Column::new().spacing(6);
+        owned_section = owned_section.push(
+            text(format!("OWNED CARDS ({owned_total})"))
+                .size(11)
+                .color(TEXT_MUTED),
+        );
+        if owned_slice.is_empty() {
+            owned_section = owned_section.push(
+                text(if pcards > 0 {
+                    "Purchased cards unavailable from server."
+                } else {
+                    "No owned cards yet."
+                })
+                .size(11)
+                .color(TEXT_MUTED),
+            );
+        } else {
+            for pair in owned_slice.chunks(2) {
+                let mut pair_row = Row::new().spacing(8).width(Length::Fill);
+                for card in pair {
+                    let bonus = card["bonus"].as_u64().unwrap_or(0) as usize;
+                    let pts = card["points"].as_u64().unwrap_or(0);
+
+                    let bonus_badge = container(
+                        text(GEM_CODES[bonus.min(4)])
+                            .size(11)
+                            .color(gem_text_color(bonus)),
+                    )
+                    .padding([2, 7])
+                    .style(gem_dot_style(bonus));
+
+                    let mut cost_pills = Row::new().spacing(4).align_y(Alignment::Center);
+                    let mut has_cost = false;
+                    if let Some(costs) = card["cost"].as_array() {
+                        for (c, v) in costs.iter().enumerate() {
+                            let amt = v.as_u64().unwrap_or(0);
+                            if amt > 0 && c < 5 {
+                                has_cost = true;
+                                cost_pills = cost_pills.push(
+                                    container(
+                                        text(format!("{amt}")).size(10).color(gem_text_color(c)),
+                                    )
+                                    .padding([2, 6])
+                                    .style(gem_dot_style(c)),
+                                );
+                            }
+                        }
+                    }
+                    if !has_cost {
+                        cost_pills = cost_pills.push(text("FREE").size(10).color(EMERALD));
+                    }
+
+                    let mini_board_card = container(
+                        column![
+                            row![
+                                text(format!("{pts}")).size(18).color(if pts > 0 {
+                                    GOLD_BRIGHT
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                                Space::with_width(Length::Fill),
+                                bonus_badge,
+                            ]
+                            .align_y(Alignment::Center),
+                            Space::with_height(Length::Fill),
+                            cost_pills,
+                        ]
+                        .spacing(6)
+                        .height(Length::Fill),
+                    )
+                    .padding([7, 9])
+                    .width(Length::Fill)
+                    .height(Length::Fixed(78.0))
+                    .style(dev_card_style(bonus, false));
+
+                    pair_row = pair_row.push(mini_board_card);
+                }
+                if pair.len() == 1 {
+                    pair_row = pair_row.push(Space::with_width(Length::Fill));
+                }
+                owned_section = owned_section.push(pair_row);
+            }
+        }
+
+        // Reserved cards detailed list
+        let mut rsv_section = Column::new().spacing(6);
+        rsv_section = rsv_section.push(
+            text(format!("RESERVED CARDS ({}/3)", rsv_slice.len()))
+                .size(11)
+                .color(TEXT_MUTED),
+        );
+
+        if rsv_slice.is_empty() {
+            rsv_section = rsv_section.push(
+                text("No reserved cards.").size(11).color(TEXT_MUTED),
+            );
+        } else {
+            for (r_idx, rc) in rsv_slice.iter().enumerate() {
+                let r_num = (r_idx + 1) as u64;
+                if rc["hidden"].as_bool().unwrap_or(false) {
+                    let t = rc["tier"].as_u64().unwrap_or(1);
+                    rsv_section = rsv_section.push(
+                        container(
+                            row![
+                                container(text("?").size(11).color(GOLD_BRIGHT))
+                                    .width(Length::Fixed(22.0))
+                                    .height(Length::Fixed(24.0))
+                                    .center_x(Length::Fixed(22.0))
+                                    .center_y(Length::Fixed(24.0))
+                                    .style(reserved_mini_card_style(None, false)),
+                                text(format!("R{r_num} · Blind Tier {t} (hidden)"))
+                                    .size(12)
+                                    .color(TEXT_MUTED),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([7, 10])
+                        .width(Length::Fill)
+                        .style(reserved_mini_card_style(None, false)),
+                    );
+                } else {
+                    let t = rc["tier"].as_u64().unwrap_or(1);
+                    let b = rc["bonus"].as_u64().unwrap_or(0) as usize;
+                    let pts = rc["points"].as_u64().unwrap_or(0);
+                    let can_redeem = is_me
+                        && my_turn
+                        && phase == "MAIN"
+                        && me_opt.map(|m| can_afford_card(m, rc)).unwrap_or(false);
+
+                    let mut cost_dots = Row::new().spacing(4).align_y(Alignment::Center);
+                    let mut has_cost = false;
+                    for c in 0..5usize {
+                        let need = rc["cost"][c].as_u64().unwrap_or(0);
+                        if need > 0 {
+                            has_cost = true;
+                            cost_dots = cost_dots.push(
+                                container(text(format!("{need}")).size(10).color(gem_text_color(c)))
+                                    .width(Length::Fixed(19.0))
+                                    .height(Length::Fixed(19.0))
+                                    .center_x(Length::Fixed(19.0))
+                                    .center_y(Length::Fixed(19.0))
+                                    .style(gem_token_chip_style(c, false)),
+                            );
+                        }
+                    }
+                    if !has_cost {
+                        cost_dots = cost_dots.push(text("FREE").size(10).color(EMERALD));
+                    }
+
+                    let mut card_row = row![
+                        container(text(GEM_CODES[b.min(4)]).size(10).color(gem_text_color(b.min(4))))
+                            .width(Length::Fixed(22.0))
+                            .height(Length::Fixed(26.0))
+                            .center_x(Length::Fixed(22.0))
+                            .center_y(Length::Fixed(26.0))
+                            .style(bonus_card_badge_style(b.min(4), false)),
+                        column![
+                            row![
+                                text(format!("R{r_num} · T{t}")).size(11).color(TEXT_MUTED),
+                                text(format!("  {pts} pt")).size(12).color(GOLD_BRIGHT),
+                            ]
+                            .align_y(Alignment::Center),
+                            cost_dots,
+                        ]
+                        .spacing(3),
+                        Space::with_width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+
+                    if is_me {
+                        card_row = card_row.push(
+                            button(text("Redeem").size(11))
+                                .padding([5, 10])
+                                .style(if can_redeem {
+                                    emerald_button_style
+                                } else {
+                                    secondary_button_style
+                                })
+                                .on_press_maybe(can_redeem.then_some(Message::RedeemReserved(r_num))),
+                        );
+                    }
+
+                    rsv_section = rsv_section.push(
+                        container(card_row)
+                            .padding([7, 10])
+                            .width(Length::Fill)
+                            .style(dev_card_style(b.min(4), can_redeem)),
+                    );
+                }
+            }
+        }
+
+        let scroll_body = scrollable(
+            column![
+                grid_cols,
+                horizontal_rule(1),
+                owned_section,
+                horizontal_rule(1),
+                rsv_section,
+            ]
+            .spacing(10)
+            .padding(Padding {
+                top: 0.0,
+                right: 6.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        )
+        .height(Length::Shrink);
+
+        container(
+            column![
+                header,
+                horizontal_rule(1),
+                container(scroll_body).max_height(620.0),
+                text("Tip: Click outside this box or press Close to dismiss.")
+                    .size(10)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(10),
+        )
+        .padding(14)
+        .width(Length::Fixed(404.0))
+        .style(popover_card_style)
+        .into()
     }
 
     fn view_chat_panel(&self) -> Element<'_, Message> {
@@ -2456,27 +2984,4 @@ fn can_afford_card(me: &Value, card: &Value) -> bool {
         }
     }
     gold_needed <= me["gold"].as_u64().unwrap_or(0)
-}
-
-fn brief_cost_text(cost: &Value) -> String {
-    let Some(arr) = cost.as_array() else {
-        return "0".to_string();
-    };
-    let parts: Vec<String> = arr
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| {
-            let n = v.as_u64().unwrap_or(0);
-            if n > 0 && i < 5 {
-                Some(format!("{n}{}", GEM_CODES[i]))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if parts.is_empty() {
-        "FREE".to_string()
-    } else {
-        parts.join(" ")
-    }
 }

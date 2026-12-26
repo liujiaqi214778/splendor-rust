@@ -192,6 +192,187 @@ pub fn gem_dot_style(gem_idx: usize) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Circular token chip for player gem/gold counts (radius matches 22-24px circle).
+pub fn gem_token_chip_style(
+    gem_idx: usize,
+    dimmed: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let base = gem_color(gem_idx);
+        let bg = if dimmed {
+            Color::from_rgba(base.r, base.g, base.b, 0.16)
+        } else {
+            base
+        };
+        let border_col = if dimmed {
+            Color::from_rgba(base.r, base.g, base.b, 0.30)
+        } else if gem_idx == 5 {
+            GOLD_BRIGHT
+        } else if gem_idx == 4 {
+            Color::from_rgba(0.75, 0.80, 0.90, 0.55)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.38)
+        };
+        container::Style {
+            text_color: Some(if dimmed {
+                TEXT_MUTED
+            } else {
+                gem_text_color(gem_idx)
+            }),
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_col,
+                width: if gem_idx == 5 && !dimmed { 1.8 } else { 1.2 },
+                radius: 12.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Rounded-square mini card badge for permanent bonus cards.
+pub fn bonus_card_badge_style(
+    gem_idx: usize,
+    dimmed: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let base = gem_color(gem_idx);
+        let bg = if dimmed {
+            Color::from_rgba(base.r, base.g, base.b, 0.14)
+        } else {
+            base
+        };
+        let border_col = if dimmed {
+            Color::from_rgba(base.r, base.g, base.b, 0.28)
+        } else if gem_idx == 4 {
+            Color::from_rgba(0.76, 0.82, 0.92, 0.62)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.42)
+        };
+        container::Style {
+            text_color: Some(if dimmed {
+                TEXT_MUTED
+            } else {
+                gem_text_color(gem_idx)
+            }),
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_col,
+                width: 1.2,
+                radius: 4.5.into(),
+            },
+            shadow: if dimmed {
+                Shadow::default()
+            } else {
+                Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                    offset: Vector::new(0.0, 1.0),
+                    blur_radius: 3.0,
+                }
+            },
+        }
+    }
+}
+
+/// Miniature golden-bordered card slot representing a reserved (held) card.
+pub fn reserved_mini_card_style(
+    bonus_idx: Option<usize>,
+    can_redeem: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let bg = match bonus_idx {
+            Some(b) => card_tint_bg(b),
+            None => Color::from_rgb(0.09, 0.11, 0.17),
+        };
+        let border_col = if can_redeem {
+            EMERALD
+        } else if bonus_idx.is_some() {
+            GOLD_BRIGHT
+        } else {
+            GOLD
+        };
+        container::Style {
+            text_color: Some(TEXT_PRIMARY),
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_col,
+                width: if can_redeem { 1.8 } else { 1.3 },
+                radius: 4.5.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.30),
+                offset: Vector::new(0.0, 1.0),
+                blur_radius: 3.0,
+            },
+        }
+    }
+}
+
+/// Clickable token/card status zone inside a player card (opens detail popover).
+pub fn status_zone_button_style(
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, border_c) = match status {
+            button::Status::Hovered => (
+                Color::from_rgba(0.16, 0.21, 0.32, 0.85),
+                if selected { GOLD_BRIGHT } else { GOLD },
+            ),
+            button::Status::Pressed => (Color::from_rgba(0.12, 0.16, 0.25, 0.90), GOLD_BRIGHT),
+            _ => (
+                if selected {
+                    Color::from_rgba(0.15, 0.19, 0.29, 0.85)
+                } else {
+                    Color::from_rgba(0.05, 0.07, 0.12, 0.55)
+                },
+                if selected {
+                    GOLD_BRIGHT
+                } else {
+                    Color::from_rgba(0.24, 0.31, 0.44, 0.55)
+                },
+            ),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: border_c,
+                width: if selected { 1.4 } else { 1.0 },
+                radius: 7.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Elevated floating detail popover box for inspecting a player's full status.
+pub fn popover_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(TEXT_PRIMARY),
+        background: Some(Background::Color(Color::from_rgb(0.102, 0.133, 0.204))),
+        border: Border {
+            color: GOLD,
+            width: 1.5,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.60),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 20.0,
+        },
+    }
+}
+
+/// Semi-transparent backdrop scrim behind popovers.
+pub fn backdrop_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        text_color: None,
+        background: Some(Background::Color(Color::from_rgba(0.02, 0.03, 0.06, 0.42))),
+        border: Border::default(),
+        shadow: Shadow::default(),
+    }
+}
+
 pub fn gold_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let (bg, border_c) = match status {
         button::Status::Hovered => (GOLD_BRIGHT, GOLD_BRIGHT),

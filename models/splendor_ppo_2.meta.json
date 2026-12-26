@@ -1,17 +1,20 @@
 {
   "game": "Splendor",
+  "num_players": 2,
   "obs_dim": 541,
   "action_dim": 72,
-  "parameters": 799601,
+  "value_dim": 4,
+  "parameters": 824756,
   "stage": "ppo_selfplay",
-  "total_hero_steps": 1310720,
-  "description": "Splendor Neural+MCTS \u00b7 Maskable PPO (83% vs Heuristic, 74% vs 1-ply)",
+  "total_hero_steps": 1228800,
+  "description": "Splendor 2P Neural+MCTS \u00b7 Maskable PPO",
   "eval": {
-    "vs_heuristic_win_rate": 0.83,
+    "num_players": 2,
+    "vs_heuristic_win_rate": 0.78,
     "vs_heuristic_draw_rate": 0.0,
-    "vs_heuristic_avg_rounds": 26.67,
-    "vs_strong_win_rate": 0.74,
-    "vs_strong_draw_rate": 0.01,
-    "vs_strong_avg_rounds": 28.39
+    "vs_heuristic_avg_rounds": 26.89,
+    "vs_strong_win_rate": 0.685,
+    "vs_strong_draw_rate": 0.0,
+    "vs_strong_avg_rounds": 28.25
   }
 }
