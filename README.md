@@ -1,94 +1,102 @@
-# Splendor Rust — 多语言联机桌游框架（Rust 服务端 + Rust/Python 双客户端 + 本地 Ollama / MCP Bot）
+**English** | [简体中文](README.zh-CN.md)
 
-基于 **Rust（Tokio + Rayon + Serde）** 重构的高并发联机桌游服务端与游戏引擎框架，内置完整官方规则的 **《璀璨宝石（Splendor）》**，支持服务端托管的内置/本地 Ollama 大模型 Bot，并为未来重计算游戏（如 MCTS + ONNX）预留独立线程池卸载 API（`ComputePool`）。
+# Splendor Rust — Polyglot Online Board Game Framework
 
-客户端提供两种完全互通的版本（共享 v2.0 TCP/JSON 协议）：
-- **Rust CLI 客户端（`crates/client-rs`）**：零依赖单二进制纯命令行客户端；
-- **Python 瘦客户端（`client-py/`）**：独立复用的 Python 客户端，支持默认命令模式（`--mode cli`）、可交互全屏 **Textual TUI** 模式（`--tui`），以及标准 **MCP Server**（`boardgame-mcp`）。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](Cargo.toml)
+[![Python](https://img.shields.io/badge/Python-3.14%2B-3776AB.svg)](client-py/pyproject.toml)
+[![Protocol](https://img.shields.io/badge/Protocol-TCP%2FJSON%20v2.0-green.svg)](PROTOCOL.md)
+[![MCP](https://img.shields.io/badge/AI%20Agent-MCP%20%2B%20Ollama-purple.svg)](client-py/MCP_README.md)
 
-> 架构设计、Bot 托管原理与重计算线程池见 **[ARCHITECTURE.md](ARCHITECTURE.md)**；通信协议见 **[PROTOCOL.md](PROTOCOL.md)**；扩展新游戏开发指南见 **[ADDING_A_GAME.md](ADDING_A_GAME.md)**。
+A high-concurrency online board game server and pure game engine framework built with **Rust (Tokio + Rayon + Serde)**, featuring the complete official rules of **Splendor**, server-hosted built-in & local Ollama LLM bots, and a dedicated CPU thread-pool offload API (`ComputePool`) for compute-heavy games (such as future MCTS + ONNX bots).
+
+Two fully interoperable clients share the same v2.0 TCP/JSON wire protocol:
+- **Rust CLI Client (`crates/client-rs`)**: zero-dependency, single-binary pure command-line client;
+- **Python Thin Client (`client-py/`)**: standalone reusable Python client supporting CLI mode (`--mode cli`), interactive full-screen **Textual TUI** mode (`--tui`), and a standard **MCP Server** (`boardgame-mcp`).
+
+> See **[ARCHITECTURE.md](ARCHITECTURE.md)** for architecture, bot hosting, and `ComputePool` design; **[PROTOCOL.md](PROTOCOL.md)** for the wire protocol; **[ADDING_A_GAME.md](ADDING_A_GAME.md)** for adding new board games; **[CONTRIBUTING.md](CONTRIBUTING.md)** for contribution guidelines; and **[CHANGELOG.md](CHANGELOG.md)** for release history.
 
 ---
 
-## 快速开始
+## Quick Start
 
-### 1. 服务端启动 Ollama（可选：用于房间内直接添加本地大模型 Bot）
+### 1. Start Ollama on the Server (Optional: for Local LLM Bots)
 
-若只需内置启发式 Bot（`id = 0`）或纯真人联机，可跳过此步。若想在房间里用 `bot add` 添加本地大模型 Bot，请先启动 Ollama 并拉取至少一个模型（详细安装命令见 [LLM/Ollama/README.md](LLM/Ollama/README.md)）：
+Skip this step if you only need the built-in heuristic bot (`id = 0`) or human-vs-human play. To enable local LLM bots via `bot add`, start Ollama and pull at least one model (see [LLM/Ollama/README.md](LLM/Ollama/README.md) for full setup instructions):
 
 ```bash
-# 终端 A：启动本地 Ollama 服务（默认监听 http://127.0.0.1:11434）
+# Terminal A: start local Ollama server (listens on http://127.0.0.1:11434 by default)
 OLLAMA_FLASH_ATTENTION="1" OLLAMA_KV_CACHE_TYPE="q8_0" ollama serve
 
-# 拉取一个本地模型（16 GB 统一内存推荐 qwen3:8b 或 qwen2.5:7b）
+# Pull a local model (qwen3:8b or qwen2.5:7b recommended for 16 GB unified memory)
 ollama pull qwen3:8b
 ```
 
-### 2. 编译与启动 Rust 服务端
+### 2. Build & Start the Rust Server
 
 ```bash
-# 编译整个 Rust Workspace（同时产出 boardgame-server 与 boardgame-client）
+# Build the entire Rust workspace (produces both boardgame-server and boardgame-client)
 cargo build --release
 
-# 启动服务端（默认监听 127.0.0.1:26104，自动扫描本机 http://127.0.0.1:11434 已部署的 Ollama 模型）
+# Start the server (listens on 127.0.0.1:26104, auto-discovers models from http://127.0.0.1:11434)
 cargo run -p boardgame-server -- --host 127.0.0.1 --port 26104
-# 或直接运行单文件二进制：
+# Or run the standalone binary directly:
 ./target/release/boardgame-server --host 127.0.0.1 --port 26104 --rooms 4
 ```
 
-可选参数：
-- `--host` / `--port`：监听地址与端口（默认 `127.0.0.1:26104`，局域网联机用 `0.0.0.0`）
-- `--rooms`：启动时预创建的默认房间数（默认 `4`）
-- `--turn-timeout`：全局覆盖默认回合时限（秒，默认 `0` 无限制）
-- `--cpu-threads`：指定给重计算游戏使用的独立 `ComputePool` 线程数
-- `--ollama-url`：Ollama HTTP 服务地址（默认 `http://127.0.0.1:11434`，所有服务端模型发现与推理请求均走该地址）
-- `--ollama-timeout`：Ollama Bot 单步推理超时时间（秒，默认 `30`，超时自动降级启发式选招）
+Optional flags:
+- `--host` / `--port`: bind address & port (default `127.0.0.1:26104`; use `0.0.0.0` for LAN play)
+- `--rooms`: number of pre-created rooms on startup (default `4`)
+- `--turn-timeout`: global default turn timeout in seconds (default `0` = unlimited)
+- `--cpu-threads`: worker thread count for `ComputePool`
+- `--ollama-url`: Ollama HTTP server URL (default `http://127.0.0.1:11434`; all server-side model discovery and inference go through this URL)
+- `--ollama-timeout`: per-move Ollama inference timeout in seconds (default `30`; falls back to heuristic on timeout)
 
-服务端启动后，可在当前终端直接使用管理员命令（无需另开终端）：
-- `report` / `report -h`：查看 `report` 子命令帮助
-  - `report p` / `report player`：查看在线玩家与连接统计
-  - `report b` / `report bot`：查看 Ollama 后端在线状态与已发现的 Bot 模型列表
-  - `report r` / `report room`：查看所有房间状态、座位（含 `[BOT:model]`）与对局信息
-  - `report a` / `report all`：输出完整综合报告
-- `ollama <list|ps|pull <model>|rm <model>|show <model>>`：直接管理模型（自动绑定 `--ollama-url`）
+Interactive Server Admin Console commands (run directly in the server terminal):
+- `report` / `report -h`: show `report` subcommand help
+  - `report p` / `report player`: online players & connection stats
+  - `report b` / `report bot`: Ollama backend status & discovered bot models
+  - `report r` / `report room`: room statuses, seats (with `[BOT:model]`), and active games
+  - `report a` / `report all`: full combined server report
+- `ollama <list|ps|pull <model>|rm <model>|show <model>>`: manage models directly (auto-bound to `--ollama-url`)
 - `lock` / `unlock` / `kick <user...>` / `kickall` / `quit`
 
-### 3. 启动客户端（Rust CLI 与 Python CLI/TUI 可混合同房联机）
+### 3. Start a Client (Rust CLI & Python CLI/TUI Can Play in the Same Room)
 
-**方式 A：Rust 纯命令行客户端（单文件免环境）**
+**Option A: Rust Pure CLI Client (single binary, zero runtime dependencies)**
 ```bash
 cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
-# 或直接运行：./target/release/boardgame-client --host 127.0.0.1 --port 26104 --name alice
+# Or directly: ./target/release/boardgame-client --host 127.0.0.1 --port 26104 --name alice
 ```
 
-**方式 B：Python 瘦客户端（支持 Textual 可交互 TUI）**
+**Option B: Python Thin Client (CLI + Interactive Textual TUI)**
 ```bash
 cd client-py
 uv sync
-# 纯命令模式：
+# Pure CLI mode:
 uv run client.py --host 127.0.0.1 --port 26104 --name bob
-# 可交互 Textual TUI 模式：
+# Interactive Textual TUI mode:
 uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
 ```
 
-### 4. 在房间内直接添加 Bot 陪玩（无需关心后端类型）
+### 4. Add Server-Hosted Bots in Any Waiting Room
 
-进房前或进房后，随时查看服务端当前可用的全部 Bot（包含内置 `0: heuristic` 与自动发现的本地 Ollama 模型 `1..N`）：
+List available server models (built-in `0: heuristic` + auto-discovered models `1..N`) and add them by ID or name:
 
 ```text
-[Lobby | alice] > bot list          # 查看服务端可用模型列表 (<ID, BOT NAME, DESCRIPTION>)
-[Lobby | alice] > cd 0              # 进入 0 号房
-[Room #0 | alice (WAITING)] > bot add 1       # 按 ID 加入模型 Bot（也可写 bot add qwen3:8b 或 bot add 0）
-[Room #0 | alice (WAITING)] > ready           # Bot 默认已准备，人类点 ready 立刻开局！
+[Lobby | alice] > bot list                    # View available models (<ID, BOT NAME, DESCRIPTION>)
+[Lobby | alice] > cd 0                        # Enter Room #0
+[Room #0 | alice (WAITING)] > bot add 1       # Add bot by ID (or `bot add qwen3:8b`, `bot add 0`)
+[Room #0 | alice (WAITING)] > ready           # Bots are auto-ready; match starts immediately!
 ```
 
-> 在 Textual TUI 模式（`--tui`）的等待房间面板里，也可以直接点击 **`List Bots`** / **`+ Add Bot`** / **`- Rm Bot`** 按钮操作。
+> In Textual TUI mode (`--tui`), you can also use the **`List Bots`**, **`+ Add Bot`**, and **`- Rm Bot`** buttons directly in the waiting room pane.
 
-### 5. 用桌面 AI Agent（MCP）陪玩
+### 5. Play Against a Desktop AI Agent (MCP)
 
-无需手动启动 MCP Server（由桌面 AI 客户端按配置自动拉起）。
+No need to launch the MCP server manually—your desktop AI client spawns it automatically over stdio (see [client-py/MCP_README.md](client-py/MCP_README.md) for details):
 
-1. **配置 MCP（仅需配置一次）**：在桌面 AI 客户端（Antigravity `~/.gemini/config/mcp_config.json`、Claude Desktop 或 Cursor）的 MCP 配置中添加：
+1. **Configure MCP (one-time setup)** in your desktop AI client (Antigravity `~/.gemini/config/mcp_config.json`, Claude Desktop, or Cursor):
    ```json
    {
      "mcpServers": {
@@ -99,50 +107,50 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
      }
    }
    ```
-   刷新 MCP Servers 列表（若未显示则重启客户端）。
-2. **启动游戏服务端，你自己进 0 号房并准备**。
-3. **在桌面 AI 客户端新开一个对话，直接发送指令开打**：
-   > 调用 `splendor-boardgame` 工具连接 `127.0.0.1:26104`，以 `AI_Bot` 加入 `0` 号房并准备，然后循环调用 `wait_for_turn` 和 `submit_move` 陪我下完一整局《璀璨宝石》（可偶尔用 `send_chat` 互动），结束后调用 `leave_and_disconnect`。
+   Refresh your MCP Servers list (or restart the client).
+2. **Start the Rust server, join Room #0, and mark yourself ready**.
+3. **Send a prompt to your desktop AI client**:
+   > Use the `splendor-boardgame` MCP tools to connect to `127.0.0.1:26104` as `AI_Bot`, join Room #0, and ready up. Loop `wait_for_turn` and `submit_move` to play a full game of Splendor with me (chat occasionally with `send_chat`), and call `leave_and_disconnect` when finished.
 
 ---
 
-## 常用命令（Rust CLI 与 Python CLI 完全一致）
+## Common Commands (Identical in Rust CLI & Python CLI)
 
-> 提示：**任意命令都支持 `<cmd> -h`**（如 `bot -h`、`set -h`、`take -h`、`cd -h`）查看该命令的详细用法与示例。
+> Tip: **Every command supports `<cmd> -h`** (e.g. `bot -h`, `set -h`, `take -h`, `cd -h`) for detailed usage and examples.
 
-- **大厅 / 房间**：
-  - `refresh` / `ls` — 刷新在线玩家与房间列表
-  - `create [game]` — 创建并加入新房间（默认 `Splendor`）
-  - `join` / `cd <room_id>` — 加入等待中的房间（`cd ..` 返回大厅）
-  - `info [room_id]` — 查看房间座位、Bot、设置与准备状态
-  - `set [timeout 60 | timeout off | target_score 15]` — 查看或修改开局前房间参数
-  - `bot list` — 查看服务端自动发现的可用 Bot 列表（`<id, bot_name>`）
-  - `bot add <id|name>` — 向当前等待房间添加 Bot（自动准备）
-  - `bot rm [bot_name]` — 移除指定 Bot（省略名字则移除最后一个 Bot）
-  - `ready` — 切换准备状态
-  - `leave` / `quit` — 离开当前房间或退出对局
-  - `chat <msg>` / `send <user> <msg>` — 房间/大厅聊天与私聊
-  - `help` / `exit` — 查看命令总览 / 断开退出
-- **《璀璨宝石》对局**：
-  - `take/t <colors>`、`buy/b <tier> <slot>`、`reserve/u <tier> [slot]`、`redeem/r [1-3]`、`discard/d <colors>`、`noble/n <idx>`、`pass/p`、`board`、`leave/quit`
+- **Lobby / Room**:
+  - `refresh` / `ls` — refresh online players and room list
+  - `create [game]` — create and join a new room (default `Splendor`)
+  - `join` / `cd <room_id>` — join a waiting room (`cd ..` returns to lobby)
+  - `info [room_id]` — show room seats, bots, settings, and ready states
+  - `set [timeout 60 | timeout off | target_score 15]` — inspect or update pre-game room settings
+  - `bot list` — list available bot models (`<id, bot_name, description>`)
+  - `bot add <id|name>` — add a bot to the current waiting room (auto-ready)
+  - `bot rm [bot_name]` — remove a bot (omitting name removes the last bot)
+  - `ready` — toggle ready state
+  - `leave` / `quit` — leave the current room or forfeit the active match
+  - `chat <msg>` / `send <user> <msg>` — room/lobby chat and private whisper
+  - `help` / `exit` — command overview / disconnect and quit
+- **Splendor Gameplay**:
+  - `take/t <colors>`, `buy/b <tier> <slot>`, `reserve/u <tier> [slot]`, `redeem/r [1-3]`, `discard/d <colors>`, `noble/n <idx>`, `pass/p`, `board`, `leave/quit`
 
 ---
 
-## 运行测试
+## Running Tests
 
 ```bash
-# 1. 运行全部 Rust 单元测试与异步服务端集成测试（含 Mock Ollama HTTP 发现/重试/微上下文测试）
+# 1. Run all Rust unit & async server integration tests (including mock Ollama discovery/retry/micro-context)
 cargo test
 
-# 2. 运行 Python Textual TUI / CLI / MCP <-> Rust Server 跨语言端到端联机测试
+# 2. Run Python Textual TUI / CLI / MCP <-> Rust Server cross-language E2E tests
 cargo build -p boardgame-server
 cd client-py && uv run pytest -v
 ```
 
 ---
 
-## License & 免责声明
+## License & Disclaimer
 
-本项目代码基于 **[MIT License](LICENSE)** 开源。
+This project is licensed under the **[MIT License](LICENSE)**.
 
-> **免责声明**：本项目为非官方实现，仅用于个人技术学习与联机桌游框架演示。*Splendor（璀璨宝石）* 商标、规则与原始游戏设计版权归其原版权方（Space Cowboys / Asmodee）所有。
+> **Disclaimer**: This is an unofficial open-source implementation created for personal learning and multiplayer board game framework demonstration. *Splendor* trademarks, rules, and original game design belong to Space Cowboys / Asmodee.

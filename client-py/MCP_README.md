@@ -1,19 +1,19 @@
-# 使用 MCP Server 让桌面 AI 客户端陪你打《璀璨宝石》
+# Play Splendor with Desktop AI Clients via MCP Server
 
-`client/mcp_server.py` 将 `NetworkClient` 包装成了标准 **MCP（stdio）Server**，提供 7 个工具：
-- `connect_and_login(name, host, port)` — 连接游戏服务端并登录
-- `list_lobby()` — 查看大厅玩家与房间
-- `join_or_create_room(room_id, game, ready)` — 加入/创建房间并自动准备
-- `wait_for_turn(timeout_sec)` — 阻塞等待轮到 AI 行动（或对局结束），返回纯文本棋盘、近期事件与合法指令提示
-- `submit_move(command)` — 提交桌游指令（如 `take r u g`、`buy 1 2`、`reserve 2`、`redeem 1`、`discard r`、`noble 1`、`pass`）
-- `send_chat(message, to)` — 房间聊天或私聊
-- `leave_and_disconnect()` — 退房并断开连接
+`client/mcp_server.py` wraps `NetworkClient` into a standard **MCP (stdio) Server** exposing 7 tools:
+- `connect_and_login(name, host, port)` — connect to the game server and log in
+- `list_lobby()` — inspect online players and rooms
+- `join_or_create_room(room_id, game, ready)` — join/create a room and optionally mark ready
+- `wait_for_turn(timeout_sec)` — block until it is the AI's turn (or the match ends), returning a clean plain-text board, recent events, and valid command hints
+- `submit_move(command)` — submit a move command (`take r u g`, `buy 1 2`, `reserve 2`, `redeem 1`, `discard r`, `noble 1`, `pass`)
+- `send_chat(message, to)` — send room/lobby chat or whisper a player
+- `leave_and_disconnect()` — leave the room and disconnect cleanly
 
 ---
 
-## 第一步：在桌面 AI 客户端中注册该 MCP Server
+## Step 1: Register the MCP Server in Your Desktop AI Client
 
-把下面的配置加入你正在使用的桌面 AI 客户端的 MCP 配置文件（**Claude Desktop** 的 `claude_desktop_config.json`、**Cursor** 的 `.cursor/mcp.json`、或 **Antigravity** 的 MCP 设置中）：
+Add the following entry to your desktop AI client's MCP configuration (**Claude Desktop** `claude_desktop_config.json`, **Cursor** `.cursor/mcp.json`, or **Antigravity** MCP settings):
 
 ```json
 {
@@ -31,28 +31,27 @@
 }
 ```
 
-> 或直接指向虚拟环境内的可执行文件（启动更快）：`"command": "<path/to/splendor-rust>/client-py/.venv/bin/boardgame-mcp", "args": []`。
-> 保存配置后重启（或刷新）桌面 AI 客户端，确认工具列表里出现了 `splendor-boardgame` 的 7 个工具即可。
+> Or point directly to the virtualenv binary for faster startup: `"command": "<path/to/splendor-rust>/client-py/.venv/bin/boardgame-mcp", "args": []`.
+> Save and refresh (or restart) your desktop AI client to verify the 7 `splendor-boardgame` tools appear.
 
 ---
 
-## 第二步：你如何启动服务端、自己进房、并让桌面 AI 加入陪你玩？
+## Step 2: Start the Server, Join a Room, and Invite Your AI
 
-1. **终端 1 — 启动 Rust 服务端**：
+1. **Terminal 1 — Start the Rust server**:
    ```bash
    cd <path/to/splendor-rust>
    cargo run -p boardgame-server -- --host 127.0.0.1 --port 26104
    ```
-2. **终端 2 — 你自己启动客户端进 0 号房并准备**（Rust CLI 或 Python TUI 任选）：
+2. **Terminal 2 — Join Room #0 yourself and mark ready** (Rust CLI or Python TUI):
    ```bash
    cd <path/to/splendor-rust>/client-py
    uv run client.py --host 127.0.0.1 --port 26104 --name alice --tui
-   # 进入 0 号房后点 Ready（或命令行版输入 cd 0 -> ready）
+   # Enter Room #0 and click Ready (or in CLI: cd 0 -> ready)
    ```
-3. **在桌面 AI 客户端聊天框里，直接给 AI 发一句指令**：
-   > “请调用 `splendor-boardgame` MCP 工具：以 `AI_Bot` 名字连接 `127.0.0.1:26104`，加入 `0` 号房并准备。开局后循环调用 `wait_for_turn` 和 `submit_move` 认真跟我下完一整局《璀璨宝石》（每步可以先思考策略，顺便偶尔用 `send_chat` 跟我互动），直到游戏结束再调用 `leave_and_disconnect`。”
+3. **Send this prompt in your desktop AI client**:
+   > Use the `splendor-boardgame` MCP tools to connect to `127.0.0.1:26104` as `AI_Bot`, join Room #0, and ready up. Once the game starts, loop `wait_for_turn` and `submit_move` to play a full game of Splendor with me (chat occasionally with `send_chat`), and call `leave_and_disconnect` after the match ends.
 
-4. **开始对战**：
-   - AI 会自动调用 `connect_and_login` → `join_or_create_room(0, ready=True)`，游戏立刻自动开局！
-   - 轮到你时，你在自己的终端 / Textual TUI 里正常操作；同时 AI 处于 `wait_for_turn(60)` 等待状态；
-   - 你一落子，AI 的 `wait_for_turn` 立刻返回最新棋盘，AI 看完盘面后调用 `submit_move(...)` 落子，然后再次 `wait_for_turn` 等你下一手，直到分出胜负！
+4. **Play**:
+   - The AI calls `connect_and_login` → `join_or_create_room(0, ready=True)` and the match starts immediately.
+   - While it is your turn, the AI waits in `wait_for_turn(60)`. As soon as you move, `wait_for_turn` returns the updated board and the AI responds via `submit_move(...)` until the game concludes.
