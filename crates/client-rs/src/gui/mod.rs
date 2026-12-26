@@ -61,6 +61,7 @@ struct App {
     // Room state
     current_room: Option<Value>,
     ready: bool,
+    delegated_model: Option<String>,
     timeout_input: String,
     target_score_input: String,
     available_bots: Vec<Value>,
@@ -118,6 +119,9 @@ enum Message {
     ChooseNoble(u64),
     PassTurn,
     ActionResult(Result<Value, String>),
+    DelegateTo(String),
+    StopDelegate,
+    DelegateUpdated(Result<Value, String>),
     ReturnToRoomAfterGame,
     // Chat
     ChatInputChanged(String),
@@ -146,6 +150,7 @@ impl App {
             lobby: None,
             current_room: None,
             ready: false,
+            delegated_model: None,
             timeout_input: "0".to_string(),
             target_score_input: "15".to_string(),
             available_bots: Vec::new(),
@@ -220,10 +225,12 @@ impl App {
             }
         }
         self.ready = false;
+        self.delegated_model = None;
         if let Some(players) = room["players"].as_array() {
             for p in players {
                 if p["name"].as_str() == Some(self.username.as_str()) {
                     self.ready = p["ready"].as_bool().unwrap_or(false);
+                    self.delegated_model = p["delegate_model"].as_str().map(|s| s.to_string());
                 }
             }
         }
@@ -332,6 +339,7 @@ impl App {
                 self.screen = Screen::Login;
                 self.lobby = None;
                 self.current_room = None;
+                self.delegated_model = None;
                 self.active_game = None;
                 self.game_view = None;
                 self.game_over_summary = None;
@@ -429,6 +437,7 @@ impl App {
                     Ok(data) => {
                         self.current_room = None;
                         self.ready = false;
+                        self.delegated_model = None;
                         self.active_game = None;
                         self.game_view = None;
                         self.game_over_summary = None;
@@ -692,6 +701,48 @@ impl App {
                 }
                 Task::none()
             }
+            Message::DelegateTo(target) => {
+                let Some(net) = self.net.clone() else {
+                    return Task::none();
+                };
+                self.selected_gems.clear();
+                Task::perform(
+                    async move {
+                        net.request("game.delegate", json!({ "target": target }))
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::DelegateUpdated,
+                )
+            }
+            Message::StopDelegate => {
+                let Some(net) = self.net.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        net.request("game.delegate", json!({ "off": true }))
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::DelegateUpdated,
+                )
+            }
+            Message::DelegateUpdated(res) => {
+                match res {
+                    Ok(data) => {
+                        if let Some(r) = data.get("room") {
+                            self.sync_room_state(r.clone());
+                        }
+                        self.status_error = None;
+                    }
+                    Err(e) => {
+                        self.status_error = Some(e.clone());
+                        self.push_log(format!("[Rejected] {e}"));
+                    }
+                }
+                Task::none()
+            }
             Message::ReturnToRoomAfterGame => {
                 self.active_game = None;
                 self.game_view = None;
@@ -758,9 +809,13 @@ impl App {
                 self.active_game = Some(gname.clone());
                 self.turn_timeout_sec = data["turn_timeout_sec"].as_u64().unwrap_or(0);
                 self.game_over_summary = None;
+                self.delegated_model = None;
                 self.selected_gems.clear();
                 self.screen = Screen::Game;
                 self.push_log(format!("=== {gname} Match Started ==="));
+                if self.available_bots.is_empty() {
+                    return self.update(Message::FetchBots);
+                }
             }
             "game.state" => {
                 if let Some(evts) = data["events"].as_array() {
@@ -799,6 +854,7 @@ impl App {
                 self.push_log(format!("=== {summary} ==="));
                 self.game_over_summary = Some(summary);
                 self.ready = false;
+                self.delegated_model = None;
             }
             "chat.message" => {
                 let scope = data["scope"].as_str().unwrap_or("chat");
@@ -1391,7 +1447,8 @@ impl App {
         let curr = view["current_player"].as_str().unwrap_or("-");
         let is_over = view["is_over"].as_bool().unwrap_or(false) || self.game_over_summary.is_some();
         let final_round = view["final_round"].as_bool().unwrap_or(false);
-        let my_turn = !is_over && curr == self.username;
+        let is_delegated = self.delegated_model.is_some();
+        let my_turn = !is_over && !is_delegated && curr == self.username;
 
         let me_opt = view["players"]
             .as_array()
@@ -1400,6 +1457,8 @@ impl App {
         // 1. Top Header Bar (matching concept art)
         let turn_text = if is_over {
             "MATCH FINISHED".to_string()
+        } else if let Some(model) = &self.delegated_model {
+            format!("AUTO-PLAY: {model}  (Turn: {curr})")
         } else if my_turn {
             format!("YOUR TURN ({phase})")
         } else {
@@ -1410,6 +1469,8 @@ impl App {
             .style(pill_style(
                 if is_over {
                     EMERALD_BG
+                } else if is_delegated {
+                    Color::from_rgb(0.08, 0.21, 0.29)
                 } else if my_turn {
                     GOLD
                 } else {
@@ -1417,12 +1478,20 @@ impl App {
                 },
                 if is_over {
                     EMERALD
+                } else if is_delegated {
+                    CYAN
                 } else if my_turn {
                     TEXT_DARK
                 } else {
                     TEXT_PRIMARY
                 },
-                if my_turn { GOLD_BRIGHT } else { BORDER_SUBTLE },
+                if is_delegated {
+                    CYAN
+                } else if my_turn {
+                    GOLD_BRIGHT
+                } else {
+                    BORDER_SUBTLE
+                },
             ));
 
         let timer_badge = if self.turn_timeout_sec > 0 {
@@ -1673,8 +1742,58 @@ impl App {
             tiers_col = tiers_col.push(tier_row);
         }
 
+        // Auto-Play / Delegation bar (live toggle during match)
+        let mut auto_row = Row::new().spacing(8).align_y(Alignment::Center);
+        if !is_over {
+            if let Some(model) = &self.delegated_model {
+                auto_row = auto_row
+                    .push(
+                        text(format!(
+                            "Auto-Play active: delegated to '{model}' — watching live moves..."
+                        ))
+                        .size(12)
+                        .color(CYAN),
+                    )
+                    .push(Space::with_width(Length::Fill))
+                    .push(
+                        button(text("Stop Auto-Play").size(12))
+                            .padding([5, 12])
+                            .style(danger_button_style)
+                            .on_press(Message::StopDelegate),
+                    );
+            } else {
+                auto_row = auto_row.push(text("Auto-Play (Delegate):").size(12).color(TEXT_MUTED));
+                for b in &self.available_bots {
+                    let bid = b["id"].as_u64().unwrap_or(0);
+                    let bname = b["name"].as_str().unwrap_or("bot");
+                    auto_row = auto_row.push(
+                        button(text(format!("#{bid} {bname}")).size(11))
+                            .padding([4, 10])
+                            .style(secondary_button_style)
+                            .on_press(Message::DelegateTo(bid.to_string())),
+                    );
+                }
+                auto_row = auto_row
+                    .push(Space::with_width(Length::Fill))
+                    .push(
+                        button(text("Refresh Bots").size(11))
+                            .padding([4, 9])
+                            .style(secondary_button_style)
+                            .on_press(Message::FetchBots),
+                    );
+            }
+        }
+
         // 4. Optional Sub-Phase Banner (DISCARD_GEMS or CHOOSE_NOBLE or Game Over)
         let mut board_col = column![nobles_strip, tiers_col].spacing(10);
+        if !is_over {
+            board_col = board_col.push(
+                container(auto_row)
+                    .padding([6, 12])
+                    .width(Length::Fill)
+                    .style(panel_style),
+            );
+        }
 
         if let Some(summary) = &self.game_over_summary {
             board_col = board_col.push(
@@ -1840,20 +1959,22 @@ impl App {
             let tokens = p["total_tokens"].as_u64().unwrap_or(0);
             let gold = p["gold"].as_u64().unwrap_or(0);
 
-            let is_bot_seat = self
+            let seat_opt = self
                 .current_room
                 .as_ref()
                 .and_then(|r| r["players"].as_array())
-                .and_then(|arr| arr.iter().find(|s| s["name"].as_str() == Some(pname)))
+                .and_then(|arr| arr.iter().find(|s| s["name"].as_str() == Some(pname)));
+            let is_bot_seat = seat_opt
                 .and_then(|s| s["is_bot"].as_bool())
                 .unwrap_or(false);
+            let del_model = seat_opt.and_then(|s| s["delegate_model"].as_str());
 
-            let display_name = if is_me {
-                format!("{pname} (YOU)")
-            } else if is_bot_seat {
-                format!("{pname} [BOT]")
-            } else {
-                pname.to_string()
+            let display_name = match (is_me, is_bot_seat, del_model) {
+                (true, _, Some(dm)) => format!("{pname} (YOU) [AUTO: {dm}]"),
+                (true, _, None) => format!("{pname} (YOU)"),
+                (false, true, _) => format!("{pname} [BOT]"),
+                (false, false, Some(dm)) => format!("{pname} [AUTO: {dm}]"),
+                (false, false, None) => pname.to_string(),
             };
 
             // Gem+Bonus badges row (`gem+card` directly below color tag)

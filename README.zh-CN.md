@@ -137,7 +137,7 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
   - `chat <msg>` / `send <user> <msg>` — 房间/大厅聊天与私聊
   - `help` / `exit` — 查看命令总览 / 断开退出
 - **《璀璨宝石》对局**（完整规则、棋盘图解与命令手册见 [Splendor 玩法说明](crates/engine/src/splendor/README.zh-CN.md)）：
-  - `take/t <colors>`、`buy/b <tier> <slot>`、`reserve/u <tier> [slot]`、`redeem/r [1-3]`、`discard/d <colors>`、`noble/n <idx>`、`pass/p`、`board`、`leave/quit`
+  - `take/t <colors>`、`buy/b <tier> <slot>`、`reserve/u <tier> [slot]`、`redeem/r [1-3]`、`discard/d <colors>`、`noble/n <idx>`、`pass/p`、`auto <id|name|off>`（对局中实时托管/取消托管）、`board`、`leave/quit`
 
 ---
 

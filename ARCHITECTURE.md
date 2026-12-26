@@ -123,6 +123,10 @@
   [重新持 Room 锁]     校验 bot_gen 未过期且仍在 Playing -> apply_action -> 广播 -> 递归检测下一行动者
   ```
 - **生命周期管理**：Bot 入房即 `ready = true`（复赛保持准备）；当房间内**最后一位人类玩家离开或断线**时，自动取消在途 Bot 任务并清空房间内所有 Bot。
+- **对局中实时托管模式（`game.delegate` / `auto <id|name|off>`）**：
+  - 人类座位 `RoomSeat` 在保留 `SeatKind::Human(ClientHandle)` 的同时，增加可选字段 `delegate: Option<DelegatedBot>`。
+  - 开启托管后，人类仍实时接收全部 `game.state` 与事件推送（可围观自己的 Bot 与对手实时出招），同时 `maybe_trigger_bot_locked` 通过 `seat.active_bot_agent()` 统一调度该玩家的回合，且禁止手动落子与在途 Bot 竞态；
+  - 随时执行 `auto off`（或点击 GUI 的 `Stop Auto-Play`）立即清除 `delegate`、中止在途 Bot 任务并恢复手动控制；对局结束自动清零 `delegate`。
 
 ---
 

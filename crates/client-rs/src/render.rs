@@ -533,6 +533,7 @@ pub fn splendor_help() -> &'static str {
   discard <c1> [c2...]  (or 'd') Discard excess tokens down to 10\n\
   noble <index>         (or 'n') Pick a noble when qualifying for more than one\n\
   pass                  (or 'p') Pass your turn\n\
+  auto <id|name|off>             Delegate your turns to a bot ('auto list', 'auto 0', 'auto off')\n\
   board                          Re-display the current game board\n\
   chat <msg>                     Send chat message to room\n\
   leave / quit                   Forfeit and leave the current game"
@@ -574,6 +575,9 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
         ),
         "bot" => Some(
             "Usage:\n  bot list              List all server-supported bots (<id, bot_name>)\n  bot add <id|name>     Add a bot to the current waiting room (auto-ready)\n  bot rm [bot_name]     Remove a bot by name (or remove the last added bot)",
+        ),
+        "auto" | "delegate" => Some(
+            "Usage (during an active match):\n  auto list             List available bots (<id, bot_name>)\n  auto <id|name>        Delegate your turns to a bot (e.g. 'auto 0', 'auto 1', 'auto qwen3:8b')\n  auto off              Stop auto-play and resume manual control",
         ),
         "ready" => Some(
             "Usage: ready\n  Toggle READY / WAITING status in your current room. Match starts when all seated players are ready.",

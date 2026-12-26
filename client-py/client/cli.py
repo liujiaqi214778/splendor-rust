@@ -29,6 +29,8 @@ _COMMAND_HELP: Dict[str, str] = {
     "set": "Usage: set [key value] | set <k1>=<v1> ...\n  View or modify pre-game room settings.\n  Examples: 'set', 'set timeout 60', 'set timeout off', 'set target_score 20'.",
     "config": "Usage: set [key value] | set <k1>=<v1> ...\n  View or modify pre-game room settings.",
     "bot": "Usage:\n  bot list              List all server-supported bots (<id, bot_name>)\n  bot add <id|name>     Add a bot to the current waiting room (auto-ready)\n  bot rm [bot_name]     Remove a bot by name (or remove the last added bot)",
+    "auto": "Usage (during an active match):\n  auto list             List available bots (<id, bot_name>)\n  auto <id|name>        Delegate your turns to a bot (e.g. 'auto 0', 'auto 1', 'auto qwen3:8b')\n  auto off              Stop auto-play and resume manual control",
+    "delegate": "Usage (during an active match):\n  auto list | auto <id|name> | auto off",
     "ready": "Usage: ready\n  Toggle READY / WAITING status in your current room. Match starts when all seated players are ready.",
     "leave": "Usage: leave | quit\n  Leave the current room back to lobby (in-game: forfeits match and returns to lobby).",
     "quit": "Usage: leave | quit\n  Leave the current room back to lobby (in-game: forfeits match and returns to lobby).",
@@ -231,6 +233,36 @@ class BoardGameCLI:
         if cmd in ("board", "show"):
             if self.current_view is not None:
                 print(self.renderer.render_board(self.current_view, self.username))
+            return
+        if cmd in ("auto", "delegate"):
+            if not args:
+                print(_COMMAND_HELP["auto"])
+                return
+            sub = args[0].lower()
+            if sub in ("list", "ls"):
+                data = await self.net.request("bot.list")
+                print(render_bot_list(data))
+            elif sub in ("off", "stop", "none"):
+                res = await self.net.request("game.delegate", {"off": True})
+                if res.get("room"):
+                    self._sync_room(res["room"])
+                print("Auto-play disabled. You are back in manual control.")
+            else:
+                target = " ".join(args)
+                res = await self.net.request("game.delegate", {"target": target})
+                if res.get("room"):
+                    self._sync_room(res["room"])
+                model = res.get("model") or "bot"
+                print(
+                    f"Auto-play enabled: delegated to '{model}'. Type 'auto off' to take back control."
+                )
+            return
+        if cmd == "bot":
+            if args and args[0].lower() == "list":
+                data = await self.net.request("bot.list")
+                print(render_bot_list(data))
+            else:
+                print("In-game: use 'auto list' / 'auto <id|name>' / 'auto off' for bot delegation.")
             return
         if cmd in ("leave", "quit"):
             res = await self.net.request("room.leave")

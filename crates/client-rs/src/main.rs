@@ -42,6 +42,7 @@ struct CliState {
     username: String,
     current_room: Option<Value>,
     ready: bool,
+    delegated_model: Option<String>,
     active_game: Option<String>,
     current_view: Option<Value>,
 }
@@ -51,6 +52,11 @@ impl CliState {
         if let (Some(game), Some(view)) = (&self.active_game, &self.current_view) {
             let turn = view["current_player"].as_str().unwrap_or("-");
             let is_over = view["is_over"].as_bool().unwrap_or(false);
+            if !is_over {
+                if let Some(model) = &self.delegated_model {
+                    return format!("[{game} | \x1b[36;1mAUTO: {model}\x1b[0m | turn: {turn}] > ");
+                }
+            }
             if turn == self.username && !is_over {
                 let phase = view["phase"].as_str().unwrap_or("MAIN");
                 let suffix = if phase != "MAIN" {
@@ -71,10 +77,12 @@ impl CliState {
     }
 
     fn sync_room(&mut self, room: Value) {
+        self.delegated_model = None;
         if let Some(arr) = room["players"].as_array() {
             for p in arr {
                 if p["name"].as_str() == Some(self.username.as_str()) {
                     self.ready = p["ready"].as_bool().unwrap_or(false);
+                    self.delegated_model = p["delegate_model"].as_str().map(|s| s.to_string());
                 }
             }
         }
@@ -84,6 +92,7 @@ impl CliState {
     fn clear_room_and_game(&mut self) {
         self.current_room = None;
         self.ready = false;
+        self.delegated_model = None;
         self.active_game = None;
         self.current_view = None;
     }
@@ -173,6 +182,7 @@ async fn run_cli(args: Args) {
         username: username.clone(),
         current_room: None,
         ready: false,
+        delegated_model: None,
         active_game: None,
         current_view: None,
     };
@@ -302,6 +312,7 @@ fn handle_server_event(state: &mut CliState, event: &str, data: Value) -> bool {
             state.active_game = None;
             state.current_view = None;
             state.ready = false;
+            state.delegated_model = None;
             state.emit_async(&format!("\x1b[33;1m[Match Ended] {summary}\x1b[0m"), true);
             false
         }
@@ -397,6 +408,58 @@ async fn handle_user_line(net: &NetworkClient, state: &mut CliState, line: &str)
             "board" | "show" => {
                 if let Some(view) = &state.current_view {
                     println!("{}", render_splendor_board(view, &state.username));
+                }
+            }
+            "auto" | "delegate" => {
+                if args.is_empty() {
+                    if let Some(h) = command_help("auto") {
+                        println!("{h}");
+                    }
+                    return false;
+                }
+                let sub = args[0].to_lowercase();
+                if sub == "list" || sub == "ls" {
+                    match net.request("bot.list", json!({})).await {
+                        Ok(data) => println!("{}", render_bot_list(&data)),
+                        Err(e) => println!("[Rejected] {e}"),
+                    }
+                } else if matches!(sub.as_str(), "off" | "stop" | "none") {
+                    match net.request("game.delegate", json!({ "off": true })).await {
+                        Ok(res) => {
+                            if let Some(r) = res.get("room") {
+                                state.sync_room(r.clone());
+                            }
+                            println!("Auto-play disabled. You are back in manual control.");
+                        }
+                        Err(e) => println!("[Rejected] {e}"),
+                    }
+                } else {
+                    let target = args.join(" ");
+                    match net
+                        .request("game.delegate", json!({ "target": target }))
+                        .await
+                    {
+                        Ok(res) => {
+                            if let Some(r) = res.get("room") {
+                                state.sync_room(r.clone());
+                            }
+                            let model = res["model"].as_str().unwrap_or("bot");
+                            println!(
+                                "Auto-play enabled: delegated to '{model}'. Type 'auto off' to take back control."
+                            );
+                        }
+                        Err(e) => println!("[Rejected] {e}"),
+                    }
+                }
+            }
+            "bot" => {
+                if args.first().map(|s| s.to_lowercase()).as_deref() == Some("list") {
+                    match net.request("bot.list", json!({})).await {
+                        Ok(data) => println!("{}", render_bot_list(&data)),
+                        Err(e) => println!("[Rejected] {e}"),
+                    }
+                } else {
+                    println!("In-game: use 'auto list' / 'auto <id|name>' / 'auto off' for bot delegation.");
                 }
             }
             "leave" | "quit" => match net.request("room.leave", json!({})).await {

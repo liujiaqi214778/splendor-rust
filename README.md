@@ -137,7 +137,7 @@ No need to launch the MCP server manually—your desktop AI client spawns it aut
   - `chat <msg>` / `send <user> <msg>` — room/lobby chat and private whisper
   - `help` / `exit` — command overview / disconnect and quit
 - **Splendor Gameplay** (see [full rules, board diagram & commands](crates/engine/src/splendor/README.md)):
-  - `take/t <colors>`, `buy/b <tier> <slot>`, `reserve/u <tier> [slot]`, `redeem/r [1-3]`, `discard/d <colors>`, `noble/n <idx>`, `pass/p`, `board`, `leave/quit`
+  - `take/t <colors>`, `buy/b <tier> <slot>`, `reserve/u <tier> [slot]`, `redeem/r [1-3]`, `discard/d <colors>`, `noble/n <idx>`, `pass/p`, `auto <id|name|off>` (live bot delegation / auto-play), `board`, `leave/quit`
 
 ---
 

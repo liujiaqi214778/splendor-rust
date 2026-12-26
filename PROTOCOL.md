@@ -16,7 +16,7 @@ This contract is shared between the **Rust Server** (`crates/server`), **Rust CL
   `{"kind": "evt", "event": "<event_name>", "data": {...}}`
 
 ## 3. Actions & Events
-- Actions: `auth.login`, `auth.logout`, `ping`, `lobby.state`, `room.create`, `room.join`, `room.leave`, `room.info`, `room.config`, `room.ready`, `bot.list`, `room.bot_add`, `room.bot_remove`, `game.action`, `chat.send`
+- Actions: `auth.login`, `auth.logout`, `ping`, `lobby.state`, `room.create`, `room.join`, `room.leave`, `room.info`, `room.config`, `room.ready`, `bot.list`, `room.bot_add`, `room.bot_remove`, `game.action`, `game.delegate`, `chat.send`
 - Events: `room.updated`, `game.started`, `game.state`, `game.timer_warning`, `game.ended`, `chat.message`, `server.closed`
 - Protocol Version: `"2.0"`
 
@@ -24,3 +24,4 @@ This contract is shared between the **Rust Server** (`crates/server`), **Rust CL
 - `bot.list` (`{}`) -> `{"bots": [{"id": 0, "name": "heuristic", "description": "..."}, ...]}` *(server-side backend/Ollama status is intentionally hidden from clients)*
 - `room.bot_add` (`{"target": "<id_or_name>"}`) -> `{"bot_name": "...", "model": "...", "room": {...}}`
 - `room.bot_remove` (`{"name": "<optional_bot_name>"}`) -> `{"removed": "...", "room": {...}}`
+- `game.delegate` (`{"target": "<id_or_name>"}` or `{"off": true}`) -> `{"delegated": true|false, "model": "...|null", "room": {...}}` *(live in-match auto-play delegation for a human seat)*

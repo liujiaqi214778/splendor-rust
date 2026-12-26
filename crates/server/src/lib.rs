@@ -528,6 +528,90 @@ mod tests {
         assert!(chat_calls.load(Ordering::SeqCst) >= 3); // 1 out-of-range + 1 retry + 2nd turn
         assert!(saw_prev_plan.load(Ordering::SeqCst));
 
+        // 2b. Live in-match auto-play delegation (`game.delegate`):
+        //     Alice delegates herself to heuristic (0), watches her own bot move live,
+        //     gets manual action rejected while delegated, then turns auto-play off.
+        alice
+            .send(&Envelope::request_with_id(
+                "del_on",
+                "game.delegate",
+                json!({"target": "0"}),
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, data, .. } = alice.recv().await.unwrap().unwrap() {
+                if id == "del_on" {
+                    assert!(ok);
+                    assert_eq!(data["delegated"], json!(true));
+                    assert_eq!(data["model"], json!("heuristic"));
+                    break;
+                }
+            }
+        }
+
+        // Manual move must be rejected while delegated
+        alice
+            .send(&Envelope::request_with_id(
+                "man_rej",
+                "game.action",
+                json!({"action": {"type": "pass"}}),
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, .. } = alice.recv().await.unwrap().unwrap() {
+                if id == "man_rej" {
+                    assert!(!ok);
+                    break;
+                }
+            }
+        }
+
+        // Observe Alice's delegated bot make at least 1 live move
+        let mut saw_alice_auto_move = false;
+        for _ in 0..20 {
+            let env = tokio::time::timeout(std::time::Duration::from_secs(5), alice.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Envelope::Event { event, data } = env {
+                if event == "game.state" {
+                    if let Some(evts) = data["events"].as_array() {
+                        if evts.iter().any(|e| {
+                            e["message"]
+                                .as_str()
+                                .map(|m| m.starts_with("alice "))
+                                .unwrap_or(false)
+                        }) {
+                            saw_alice_auto_move = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_alice_auto_move);
+
+        alice
+            .send(&Envelope::request_with_id(
+                "del_off",
+                "game.delegate",
+                json!({"off": true}),
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, data, .. } = alice.recv().await.unwrap().unwrap() {
+                if id == "del_off" {
+                    assert!(ok);
+                    assert_eq!(data["delegated"], json!(false));
+                    break;
+                }
+            }
+        }
+
         // 3. Last human leaves -> room auto-clears all bots!
         alice
             .send(&Envelope::request_with_id("lv", "room.leave", json!({})))

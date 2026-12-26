@@ -205,6 +205,7 @@ impl LobbyManager {
             "room.bot_add" => self.handle_room_bot_add(&name, handle, req_id, obj).await,
             "room.bot_remove" => self.handle_room_bot_remove(&name, handle, req_id, obj).await,
             "game.action" => self.handle_game_action(&name, handle, req_id, obj).await,
+            "game.delegate" => self.handle_game_delegate(&name, handle, req_id, obj).await,
             "chat.send" => self.handle_chat(&name, handle, req_id, obj).await,
             _ => {
                 handle.reply_error(req_id, ERR_INVALID_REQ, format!("Unknown action '{action}'"));
@@ -662,6 +663,69 @@ impl LobbyManager {
         match room.apply_player_action(name, action).await {
             Ok(events) => {
                 handle.reply(req_id, json!({ "events": events }));
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_game_delegate(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let Some(room) = self.current_room_of(name).await else {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "You are not in an active game");
+            return;
+        };
+
+        let disable = data
+            .get("off")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || matches!(data.get("target"), Some(Value::Null));
+
+        let resolved = if disable {
+            None
+        } else {
+            let target = match data.get("target") {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => {
+                    handle.reply_error(
+                        req_id,
+                        ERR_INVALID_REQ,
+                        "Specify 'target' (bot id or name) or 'off': true",
+                    );
+                    return;
+                }
+            };
+            if matches!(target.to_lowercase().as_str(), "off" | "none" | "stop") {
+                None
+            } else {
+                match self.bot_catalog.create_bot(&target).await {
+                    Ok((entry, agent)) => Some((entry.name, agent)),
+                    Err(msg) => {
+                        handle.reply_error(req_id, ERR_NOT_FOUND, msg);
+                        return;
+                    }
+                }
+            }
+        };
+
+        match room.set_delegate(name, resolved).await {
+            Ok((model, summary)) => {
+                handle.reply(
+                    req_id,
+                    json!({
+                        "delegated": model.is_some(),
+                        "model": model,
+                        "room": summary,
+                    }),
+                );
             }
             Err((code, msg)) => {
                 handle.reply_error(req_id, code, msg);

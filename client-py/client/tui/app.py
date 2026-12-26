@@ -452,6 +452,24 @@ class BoardGameTUIApp(App[int]):
                 await self.net.request("chat.send", {"to": parts[1], "message": parts[2]})
                 return
 
+            if text.startswith("/auto"):
+                parts = text.split(maxsplit=1)
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                if not arg or arg.lower() == "list":
+                    data = await self.net.request("bot.list")
+                    self._log("[bold cyan]=== Available Bots for /auto ===[/]")
+                    for b in data.get("bots") or []:
+                        self._log(f"  [bold]{b['id']}[/]: {escape(str(b['name']))}")
+                elif arg.lower() in ("off", "stop", "none"):
+                    await self.net.request("game.delegate", {"off": True})
+                    self._log("[yellow]Auto-play disabled (manual control resumed).[/]")
+                else:
+                    res = await self.net.request("game.delegate", {"target": arg})
+                    self._log(
+                        f"[cyan]Auto-play enabled: delegated to {escape(str(res.get('model')))}.[/]"
+                    )
+                return
+
             if text.startswith("/cmd ") and self.active_game:
                 tokens = text[5:].split()
                 renderer = RENDERER_REGISTRY.get(self.active_game)

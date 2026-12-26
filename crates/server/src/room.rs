@@ -32,6 +32,12 @@ impl RoomStatus {
 }
 
 #[derive(Clone)]
+pub struct DelegatedBot {
+    pub agent: Arc<dyn BotAgent>,
+    pub model: String,
+}
+
+#[derive(Clone)]
 pub enum SeatKind {
     Human(ClientHandle),
     Bot {
@@ -46,6 +52,8 @@ pub struct RoomSeat {
     pub kind: SeatKind,
     pub ready: bool,
     pub in_game: bool,
+    /// Optional in-match auto-play delegation for human seats.
+    pub delegate: Option<DelegatedBot>,
 }
 
 impl RoomSeat {
@@ -55,6 +63,13 @@ impl RoomSeat {
 
     pub fn is_bot(&self) -> bool {
         matches!(self.kind, SeatKind::Bot { .. })
+    }
+
+    pub fn active_bot_agent(&self) -> Option<Arc<dyn BotAgent>> {
+        match &self.kind {
+            SeatKind::Bot { agent, .. } => Some(agent.clone()),
+            SeatKind::Human(_) => self.delegate.as_ref().map(|d| d.agent.clone()),
+        }
     }
 
     pub fn to_summary(&self, room_id: u32) -> Value {
@@ -69,6 +84,7 @@ impl RoomSeat {
             SeatKind::Bot { model, .. } => Some(model.clone()),
             SeatKind::Human(_) => None,
         };
+        let delegate_model = self.delegate.as_ref().map(|d| d.model.clone());
         json!({
             "name": self.name,
             "status": status,
@@ -76,6 +92,7 @@ impl RoomSeat {
             "ready": self.ready,
             "is_bot": self.is_bot(),
             "bot_model": bot_model,
+            "delegate_model": delegate_model,
         })
     }
 }
@@ -171,6 +188,7 @@ impl Room {
             kind: SeatKind::Human(handle),
             ready: false,
             in_game: false,
+            delegate: None,
         });
 
         let summary = build_room_summary(&guard);
@@ -223,6 +241,7 @@ impl Room {
             },
             ready: true,
             in_game: false,
+            delegate: None,
         });
 
         let summary = build_room_summary(&guard);
@@ -474,6 +493,21 @@ impl Room {
             ));
         }
 
+        if let Some(d) = guard
+            .seats
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.delegate.as_ref())
+        {
+            return Err((
+                boardgame_protocol::ERR_ROOM_STATE,
+                format!(
+                    "Auto-play is active (delegated to '{}'). Run 'auto off' to resume manual control.",
+                    d.model
+                ),
+            ));
+        }
+
         let events = {
             let game = guard.active_match.as_mut().ok_or_else(|| {
                 (
@@ -501,6 +535,77 @@ impl Room {
         }
 
         Ok(events)
+    }
+
+    /// Enable or disable live in-match bot delegation (auto-play) for a human player.
+    pub async fn set_delegate(
+        self: &Arc<Self>,
+        player_name: &str,
+        target: Option<(String, Arc<dyn BotAgent>)>,
+    ) -> Result<(Option<String>, Value), (&'static str, String)> {
+        let mut guard = self.inner.lock().await;
+        if guard.status != RoomStatus::Playing {
+            return Err((
+                boardgame_protocol::ERR_ROOM_STATE,
+                "Auto-play delegation can only be toggled during an active match".to_string(),
+            ));
+        }
+
+        let Some(seat) = guard
+            .seats
+            .iter_mut()
+            .find(|s| s.is_human() && s.name == player_name)
+        else {
+            return Err((
+                boardgame_protocol::ERR_NOT_FOUND,
+                "You are not seated in this room".to_string(),
+            ));
+        };
+
+        let (model_opt, notice) = match target {
+            Some((model, agent)) => {
+                seat.delegate = Some(DelegatedBot {
+                    agent,
+                    model: model.clone(),
+                });
+                let n = format!("{player_name} enabled auto-play (delegated to {model}).");
+                (Some(model), n)
+            }
+            None => {
+                seat.delegate = None;
+                let n = format!("{player_name} disabled auto-play (manual control resumed).");
+                (None, n)
+            }
+        };
+
+        let summary = build_room_summary(&guard);
+        broadcast_seats(
+            &guard.seats,
+            None,
+            "room.updated",
+            json!({
+                "room": summary,
+                "notice": notice,
+            }),
+        );
+
+        let is_my_turn = guard
+            .active_match
+            .as_ref()
+            .and_then(|g| g.current_actors().into_iter().next())
+            .map(|actor| actor == player_name)
+            .unwrap_or(false);
+
+        if is_my_turn {
+            if model_opt.is_some() {
+                maybe_trigger_bot_locked(Arc::downgrade(self), &self.compute, &mut guard);
+            } else {
+                cancel_bot_task_locked(&mut guard);
+                arm_turn_timer_locked(Arc::downgrade(self), &mut guard);
+            }
+        }
+
+        Ok((model_opt, summary))
     }
 
     /// Phase 3 of lock-free bot scheduling: re-lock room, verify generation, commit action.
@@ -823,6 +928,7 @@ fn finish_game_locked(inner: &mut RoomInner, events: Vec<DomainEvent>) {
     inner.recent_events.clear();
     for seat in &mut inner.seats {
         seat.in_game = false;
+        seat.delegate = None;
         // Bots remain automatically ready for quick rematches; humans reset to unready
         seat.ready = seat.is_bot();
     }
@@ -871,13 +977,12 @@ fn maybe_trigger_bot_locked(weak_room: Weak<Room>, compute: &ComputePool, inner:
 
     let Some(agent) = inner.seats.iter().find_map(|s| {
         if s.name == actor {
-            if let SeatKind::Bot { agent, .. } = &s.kind {
-                return Some(agent.clone());
-            }
+            s.active_bot_agent()
+        } else {
+            None
         }
-        None
     }) else {
-        return; // Current actor is a human player
+        return; // Current actor is a non-delegated human player
     };
 
     let legal_actions = game.legal_actions(&actor);
