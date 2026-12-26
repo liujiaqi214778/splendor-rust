@@ -382,8 +382,7 @@ class BoardGameTUIApp(App[int]):
                     self._log(
                         f"  [bold]{b['id']}[/]: {escape(str(b['name']))} — {escape(str(b.get('description', '')))}"
                     )
-                if data.get("notice"):
-                    self._log(f"[yellow]{escape(str(data['notice']))}[/]")
+                self._log("[dim]Enter an ID or name and click '+ Add Bot'.[/]")
             except (ServerError, ConnectionError) as exc:
                 self._log(f"[red]{escape(str(exc))}[/]")
             return

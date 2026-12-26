@@ -1,5 +1,6 @@
-//! Unified BotAgent abstraction, auto-discovering BotCatalog (Ollama /api/tags),
-//! Built-in HeuristicBot, and stateless+micro-context OllamaBot with JSON Schema constraints.
+//! Game-agnostic BotAgent abstraction, auto-discovering BotCatalog (Ollama /api/tags),
+//! Built-in HeuristicBot (delegating to `GameMatch::heuristic_pick`), and stateless+micro-context
+//! OllamaBot with native JSON Schema constraints.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,30 +12,62 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing::warn;
 
-const CODES: [&str; 5] = ["W", "U", "G", "R", "B"];
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotCatalogEntry {
     pub id: usize,
     pub name: String,
+    #[serde(skip_serializing)]
     pub kind: String,
     pub description: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct BotCatalogSnapshot {
     pub bots: Vec<BotCatalogEntry>,
     pub ollama_online: bool,
     pub ollama_url: String,
-    pub notice: Option<String>,
+    pub ollama_model_count: usize,
+    pub admin_notice: Option<String>,
 }
 
+impl BotCatalogSnapshot {
+    /// Client-facing payload: hides all backend/Ollama infrastructure details.
+    pub fn to_client_json(&self) -> Value {
+        json!({
+            "bots": self.bots,
+        })
+    }
+
+    /// Server-admin-only status line for `report`.
+    pub fn format_admin_status(&self) -> String {
+        if self.ollama_online {
+            let suffix = match &self.admin_notice {
+                Some(n) => format!(" ({n})"),
+                None => String::new(),
+            };
+            format!(
+                "ONLINE ({}, {} model(s)){suffix}",
+                self.ollama_url, self.ollama_model_count
+            )
+        } else {
+            let reason = self
+                .admin_notice
+                .as_deref()
+                .unwrap_or("unreachable");
+            format!("OFFLINE ({}, {reason})", self.ollama_url)
+        }
+    }
+}
+
+/// Game-agnostic per-turn decision context built by `Room` from `GameMatch` hooks.
 #[derive(Debug, Clone)]
 pub struct BotTurnContext {
     pub bot_name: String,
     pub game_name: String,
-    pub view: Value,
+    pub rules_prompt: String,
+    pub board_summary: String,
     pub legal_actions: Vec<LegalAction>,
+    pub heuristic_choice: usize,
     pub recent_events: Vec<String>,
 }
 
@@ -57,167 +90,23 @@ pub trait BotAgent: Send + Sync {
 }
 
 // ======================================================================
-// 1. Built-in HeuristicBot (also serves as automatic fallback)
+// 1. Game-Agnostic HeuristicBot (delegates to GameMatch::heuristic_pick)
 // ======================================================================
 
 pub struct HeuristicBot;
 
 impl HeuristicBot {
-    /// Score every legal action deterministically for Splendor (or generic fallback).
+    /// Pick the game-provided heuristic action (or fallback safely to the first legal action).
     pub fn pick_best(ctx: &BotTurnContext) -> Value {
         if ctx.legal_actions.is_empty() {
             return json!({"type": "pass"});
         }
-        if ctx.legal_actions.len() == 1 {
-            return ctx.legal_actions[0].action.clone();
-        }
-
-        let view = &ctx.view;
-        let phase = view["phase"].as_str().unwrap_or("MAIN");
-        if phase == "CHOOSE_NOBLE" {
-            return ctx.legal_actions[0].action.clone();
-        }
-
-        let me = view["players"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|p| p["name"].as_str() == Some(ctx.bot_name.as_str())));
-
-        if phase == "DISCARD_GEMS" {
-            // Drop regular gem color we hold the most of; keep gold last
-            let mut best_idx = 0usize;
-            let mut best_score = i64::MIN;
-            for (idx, la) in ctx.legal_actions.iter().enumerate() {
-                let col = la.action["colors"]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("y");
-                let score = if col == "y" {
-                    -1000
-                } else {
-                    let c_idx = color_code_to_idx(col).unwrap_or(0);
-                    me.and_then(|m| m["gems"][c_idx].as_i64()).unwrap_or(0)
-                };
-                if score > best_score {
-                    best_score = score;
-                    best_idx = idx;
-                }
-            }
-            return ctx.legal_actions[best_idx].action.clone();
-        }
-
-        // MAIN phase scoring
-        let mut noble_weights = [0i64; 5];
-        if let (Some(nobles), Some(m)) = (view["nobles"].as_array(), me) {
-            for n in nobles {
-                for c in 0..5 {
-                    let req = n["cost"][c].as_i64().unwrap_or(0);
-                    let have = m["bonuses"][c].as_i64().unwrap_or(0);
-                    if req > have {
-                        noble_weights[c] += 1;
-                    }
-                }
-            }
-        }
-
-        // Compute nearest board card shortfall to guide gem taking
-        let mut target_shortfall = [0i64; 5];
-        if let Some(m) = me {
-            let mut best_card_metric = f64::MAX;
-            for tier in ["1", "2", "3"] {
-                if let Some(cards) = view["board"][tier].as_array() {
-                    for card in cards {
-                        let mut sf = [0i64; 5];
-                        let mut dist = 0i64;
-                        for c in 0..5 {
-                            let cost = card["cost"][c].as_i64().unwrap_or(0);
-                            let bonus = m["bonuses"][c].as_i64().unwrap_or(0);
-                            let gems = m["gems"][c].as_i64().unwrap_or(0);
-                            let need = (cost - bonus).max(0);
-                            let short = (need - gems).max(0);
-                            sf[c] = short;
-                            dist += short;
-                        }
-                        if dist > 0 {
-                            let pts = card["points"].as_f64().unwrap_or(0.0);
-                            let b_idx = card["bonus"].as_u64().unwrap_or(0) as usize;
-                            let nw = noble_weights.get(b_idx).copied().unwrap_or(0) as f64;
-                            let metric = (dist as f64) - pts * 0.65 - nw * 0.3;
-                            if metric < best_card_metric {
-                                best_card_metric = metric;
-                                target_shortfall = sf;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let my_tokens = me.and_then(|m| m["total_tokens"].as_i64()).unwrap_or(0);
-        let mut best_idx = 0usize;
-        let mut best_val = i64::MIN;
-
-        for (idx, la) in ctx.legal_actions.iter().enumerate() {
-            let atype = la.action["type"].as_str().unwrap_or("");
-            let val = match atype {
-                "buy_reserved" => {
-                    let r_i = la.action["index"].as_u64().unwrap_or(1) as usize - 1;
-                    let card = me.and_then(|m| m["reserved"][r_i].as_object());
-                    let pts = card
-                        .and_then(|c| c.get("points"))
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let bonus = card
-                        .and_then(|c| c.get("bonus"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
-                    1000 + pts * 120 + noble_weights.get(bonus).copied().unwrap_or(0) * 35 + 15
-                }
-                "buy_board" => {
-                    let tier = la.action["tier"].as_u64().unwrap_or(1);
-                    let slot = la.action["slot"].as_u64().unwrap_or(1) as usize - 1;
-                    let card = &view["board"][tier.to_string()][slot];
-                    let pts = card["points"].as_i64().unwrap_or(0);
-                    let bonus = card["bonus"].as_u64().unwrap_or(0) as usize;
-                    1000 + pts * 120
-                        + noble_weights.get(bonus).copied().unwrap_or(0) * 35
-                        + (tier as i64) * 12
-                }
-                "take_gems" => {
-                    let cols = la.action["colors"].as_array().cloned().unwrap_or_default();
-                    let mut s = 300i64 + (cols.len() as i64) * 20;
-                    for cv in &cols {
-                        if let Some(c_idx) = cv.as_str().and_then(color_code_to_idx) {
-                            if target_shortfall[c_idx] > 0 {
-                                s += 80;
-                            }
-                            s += noble_weights[c_idx] * 8;
-                        }
-                    }
-                    // Penalize overshooting 10 tokens slightly
-                    if my_tokens + (cols.len() as i64) > 10 {
-                        s -= 90;
-                    }
-                    s
-                }
-                "reserve" => {
-                    let is_blind = la.action["slot"].is_null();
-                    let gold_avail = view["bank"]["gold"].as_i64().unwrap_or(0) > 0;
-                    let mut s = if is_blind { 60 } else { 110 };
-                    if gold_avail && my_tokens < 10 {
-                        s += 40;
-                    }
-                    s
-                }
-                _ => 0,
-            };
-            if val > best_val {
-                best_val = val;
-                best_idx = idx;
-            }
-        }
-
-        ctx.legal_actions[best_idx].action.clone()
+        let idx = if ctx.heuristic_choice < ctx.legal_actions.len() {
+            ctx.heuristic_choice
+        } else {
+            0
+        };
+        ctx.legal_actions[idx].action.clone()
     }
 }
 
@@ -242,7 +131,7 @@ impl BotAgent for HeuristicBot {
 }
 
 // ======================================================================
-// 2. Local OllamaBot (JSON Schema constrained + 1-line plan micro-context)
+// 2. Game-Agnostic OllamaBot (JSON Schema constrained + 1-line plan memo)
 // ======================================================================
 
 #[derive(Deserialize)]
@@ -318,17 +207,17 @@ impl OllamaBot {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("HTTP {status}: {text}"));
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("HTTP {status}: {}", truncate_str(&txt, 160)));
         }
 
-        let envelope: OllamaChatEnvelope = resp
+        let env: OllamaChatEnvelope = resp
             .json()
             .await
-            .map_err(|e| format!("Invalid Ollama envelope JSON: {e}"))?;
+            .map_err(|e| format!("Invalid response envelope: {e}"))?;
 
-        serde_json::from_str::<LlmMovePayload>(&envelope.message.content)
-            .map_err(|e| format!("Invalid structured move JSON: {e}"))
+        serde_json::from_str::<LlmMovePayload>(&env.message.content)
+            .map_err(|e| format!("Invalid JSON decision payload: {e}"))
     }
 }
 
@@ -350,7 +239,6 @@ impl BotAgent for OllamaBot {
                     fallback_notice: None,
                 };
             }
-            // Fast-path when only 1 legal action exists
             if ctx.legal_actions.len() == 1 {
                 return BotDecision {
                     action: ctx.legal_actions[0].action.clone(),
@@ -360,81 +248,83 @@ impl BotAgent for OllamaBot {
             }
 
             let prev_plan = self.last_plan.lock().await.clone();
-            let system_prompt = format!(
-                "You are '{bot}', an expert {game} board game player.\n\
-                 Rules summary: Reach the target score first (tie-breaker: fewest purchased cards). \
-                 Permanent card bonuses discount future card costs and attract Nobles (+3pt). Max 10 tokens.\n\
-                 Choose the single best move by returning its integer `choice` index from the Legal Actions list.\n\
-                 Also write a 1-sentence `plan` summarizing your next 1-2 turn strategy, and optionally a brief \
-                 playful `chat` message (leave `chat` empty most turns).",
-                bot = ctx.bot_name,
-                game = ctx.game_name
-            );
+            let user_prompt = build_turn_prompt(&ctx, prev_plan.as_deref());
 
-            let user_prompt = build_compact_prompt(&ctx, prev_plan.as_deref());
             let mut messages = vec![
-                json!({"role": "system", "content": system_prompt}),
-                json!({"role": "user", "content": user_prompt}),
+                json!({
+                    "role": "system",
+                    "content": ctx.rules_prompt,
+                }),
+                json!({
+                    "role": "user",
+                    "content": user_prompt,
+                }),
             ];
 
-            let max_idx = ctx.legal_actions.len() - 1;
+            let max_idx = (ctx.legal_actions.len() - 1) as i64;
             let mut last_err = String::new();
 
-            // Try once + 1 self-correction retry if choice index is out of range
+            // Up to 2 attempts: initial query + 1 corrective retry if choice is out of range
             for attempt in 0..2 {
                 match self.query_ollama(&messages).await {
                     Ok(payload) => {
-                        if payload.choice >= 0 && (payload.choice as usize) < ctx.legal_actions.len()
-                        {
-                            let chosen = ctx.legal_actions[payload.choice as usize].action.clone();
-                            if let Some(p) = payload.plan.map(|s| s.trim().to_string()) {
-                                if !p.is_empty() {
-                                    *self.last_plan.lock().await = Some(truncate_str(&p, 160));
+                        if payload.choice >= 0 && payload.choice <= max_idx {
+                            if let Some(plan) = payload.plan {
+                                let trimmed = plan.trim();
+                                if !trimmed.is_empty() {
+                                    *self.last_plan.lock().await =
+                                        Some(truncate_str(trimmed, 180));
                                 }
                             }
-                            let chat = payload
-                                .chat
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .map(|s| truncate_str(&s, 120));
+                            let chat = payload.chat.and_then(|c| {
+                                let t = c.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(truncate_str(t, 120))
+                                }
+                            });
                             return BotDecision {
-                                action: chosen,
+                                action: ctx.legal_actions[payload.choice as usize].action.clone(),
                                 chat,
                                 fallback_notice: None,
                             };
                         }
                         last_err = format!(
-                            "Choice {} out of range (valid: 0..={max_idx})",
+                            "choice {} out of valid range 0..={max_idx}",
                             payload.choice
                         );
                         if attempt == 0 {
                             messages.push(json!({
                                 "role": "assistant",
-                                "content": json!({"choice": payload.choice}).to_string()
+                                "content": json!({"choice": payload.choice}).to_string(),
                             }));
                             messages.push(json!({
                                 "role": "user",
-                                "content": format!("{last_err}. Reply with an integer choice between 0 and {max_idx}.")
+                                "content": format!(
+                                    "Invalid choice {}. You MUST pick an integer between 0 and {max_idx}. Return JSON only.",
+                                    payload.choice
+                                ),
                             }));
                         }
                     }
-                    Err(e) => {
-                        last_err = e;
-                        break; // Network/HTTP/timeout error -> fall back immediately
+                    Err(err) => {
+                        last_err = err;
+                        break; // Network/timeout error: fall back immediately
                     }
                 }
             }
 
             warn!(
-                "OllamaBot '{}' (model={}) failed ({last_err}); falling back to HeuristicBot",
+                "Bot '{}' (model={}) failed ({last_err}); falling back to HeuristicBot",
                 ctx.bot_name, self.model
             );
             BotDecision {
                 action: HeuristicBot::pick_best(&ctx),
                 chat: None,
                 fallback_notice: Some(format!(
-                    "[Bot] {} ({}) fallback to heuristic: {last_err}",
-                    ctx.bot_name, self.model
+                    "{} timed out or errored; used fallback move.",
+                    ctx.bot_name
                 )),
             }
         })
@@ -442,7 +332,7 @@ impl BotAgent for OllamaBot {
 }
 
 // ======================================================================
-// 3. BotCatalog — dynamically discovers local Ollama models via /api/tags
+// 3. Auto-Discovering BotCatalog (scans Ollama /api/tags + built-in)
 // ======================================================================
 
 #[derive(Deserialize)]
@@ -456,6 +346,56 @@ struct OllamaTagItem {
     name: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    details: Option<OllamaModelDetails>,
+}
+
+#[derive(Deserialize)]
+struct OllamaModelDetails {
+    #[serde(default)]
+    family: Option<String>,
+    #[serde(default)]
+    parameter_size: Option<String>,
+    #[serde(default)]
+    quantization_level: Option<String>,
+}
+
+fn format_model_description(item: &OllamaTagItem) -> String {
+    let mut meta: Vec<String> = Vec::new();
+    if let Some(d) = &item.details {
+        if let Some(fam) = d.family.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta.push(fam.to_string());
+        }
+        if let Some(ps) = d
+            .parameter_size
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(ps.to_string());
+        }
+        if let Some(q) = d
+            .quantization_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(q.to_string());
+        }
+    }
+    let size_part = if item.size > 0 {
+        let gb = (item.size as f64) / 1_073_741_824.0;
+        Some(format!("{gb:.1} GB"))
+    } else {
+        None
+    };
+
+    match (meta.is_empty(), size_part) {
+        (false, Some(sz)) => format!("{} ({sz})", meta.join(" · ")),
+        (false, None) => meta.join(" · "),
+        (true, Some(sz)) => format!("LLM model ({sz})"),
+        (true, None) => "LLM model".to_string(),
+    }
 }
 
 #[derive(Clone)]
@@ -484,7 +424,7 @@ impl BotCatalog {
             id: 0,
             name: "heuristic".to_string(),
             kind: "builtin".to_string(),
-            description: "Built-in fast rule-based bot (zero dependencies)".to_string(),
+            description: "Built-in fast rule-based bot".to_string(),
         }];
 
         let url = format!("{}/api/tags", self.ollama_url);
@@ -500,13 +440,9 @@ impl BotCatalog {
                 Ok(parsed) => {
                     let mut models = parsed.models;
                     models.sort_by(|a, b| a.name.cmp(&b.name));
+                    let ollama_model_count = models.len();
                     for (idx, m) in models.into_iter().enumerate() {
-                        let size_gb = (m.size as f64) / 1_073_741_824.0;
-                        let desc = if m.size > 0 {
-                            format!("Local Ollama LLM ({size_gb:.1} GB)")
-                        } else {
-                            "Local Ollama LLM".to_string()
-                        };
+                        let desc = format_model_description(&m);
                         bots.push(BotCatalogEntry {
                             id: idx + 1,
                             name: m.name,
@@ -514,11 +450,8 @@ impl BotCatalog {
                             description: desc,
                         });
                     }
-                    let notice = if bots.len() == 1 {
-                        Some(
-                            "Ollama is online, but no models are pulled yet (run `ollama pull qwen3:8b`)."
-                                .to_string(),
-                        )
+                    let admin_notice = if ollama_model_count == 0 {
+                        Some("no models pulled yet".to_string())
                     } else {
                         None
                     };
@@ -526,34 +459,31 @@ impl BotCatalog {
                         bots,
                         ollama_online: true,
                         ollama_url: self.ollama_url.clone(),
-                        notice,
+                        ollama_model_count,
+                        admin_notice,
                     }
                 }
                 Err(e) => BotCatalogSnapshot {
                     bots,
                     ollama_online: false,
                     ollama_url: self.ollama_url.clone(),
-                    notice: Some(format!("Failed to parse Ollama /api/tags: {e}")),
+                    ollama_model_count: 0,
+                    admin_notice: Some(format!("failed to parse /api/tags: {e}")),
                 },
             },
             Ok(r) => BotCatalogSnapshot {
                 bots,
                 ollama_online: false,
                 ollama_url: self.ollama_url.clone(),
-                notice: Some(format!(
-                    "Ollama returned HTTP {} at {}",
-                    r.status(),
-                    self.ollama_url
-                )),
+                ollama_model_count: 0,
+                admin_notice: Some(format!("HTTP {}", r.status())),
             },
             Err(_) => BotCatalogSnapshot {
                 bots,
                 ollama_online: false,
                 ollama_url: self.ollama_url.clone(),
-                notice: Some(format!(
-                    "Ollama server not reachable at {} (start `ollama serve` to enable local LLM bots).",
-                    self.ollama_url
-                )),
+                ollama_model_count: 0,
+                admin_notice: Some("unreachable (start `ollama serve`)".to_string()),
             },
         }
     }
@@ -616,114 +546,14 @@ impl BotCatalog {
 }
 
 // ======================================================================
-// Prompt formatting & helper utilities
+// Game-agnostic prompt assembly & helpers
 // ======================================================================
 
-fn color_code_to_idx(code: &str) -> Option<usize> {
-    match code.trim().to_lowercase().as_str() {
-        "w" | "white" => Some(0),
-        "u" | "blue" => Some(1),
-        "g" | "green" => Some(2),
-        "r" | "red" => Some(3),
-        "b" | "black" => Some(4),
-        _ => None,
-    }
-}
-
-fn fmt_cost_vec(val: &Value) -> String {
-    let Some(arr) = val.as_array() else {
-        return "-".to_string();
-    };
-    let parts: Vec<String> = arr
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| {
-            let n = v.as_u64().unwrap_or(0);
-            if n > 0 && i < 5 {
-                Some(format!("{n}{}", CODES[i]))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if parts.is_empty() {
-        "0".to_string()
-    } else {
-        parts.join(" ")
-    }
-}
-
-fn build_compact_prompt(ctx: &BotTurnContext, prev_plan: Option<&str>) -> String {
-    let v = &ctx.view;
-    let round = v["round"].as_u64().unwrap_or(1);
-    let goal = v["winning_score"].as_u64().unwrap_or(15);
-    let phase = v["phase"].as_str().unwrap_or("MAIN");
-    let final_tag = if v["final_round"].as_bool().unwrap_or(false) {
-        " [FINAL ROUND]"
-    } else {
-        ""
-    };
-
+fn build_turn_prompt(ctx: &BotTurnContext, prev_plan: Option<&str>) -> String {
     let mut out = Vec::new();
-    out.push(format!(
-        "=== STATE: Round {round}{final_tag} | Goal: {goal}pt | Phase: {phase} ==="
-    ));
+    out.push(format!("Game: {} | You are: {}", ctx.game_name, ctx.bot_name));
+    out.push(ctx.board_summary.clone());
 
-    // Nobles
-    let nobles: Vec<String> = v["nobles"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .map(|(i, n)| format!("#{}({}pt: {})", i + 1, n["points"], fmt_cost_vec(&n["cost"])))
-        .collect();
-    out.push(format!("Nobles: {}", nobles.join(", ")));
-
-    // Bank
-    let bank_gems: Vec<String> = (0..5)
-        .map(|i| format!("{}:{}", CODES[i], v["bank"]["gems"][i].as_u64().unwrap_or(0)))
-        .collect();
-    out.push(format!(
-        "Bank: {} Y:{}",
-        bank_gems.join(" "),
-        v["bank"]["gold"].as_u64().unwrap_or(0)
-    ));
-
-    // Board cards
-    for tier in ["3", "2", "1"] {
-        let cards: Vec<String> = v["board"][tier]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let b = c["bonus"].as_u64().unwrap_or(0) as usize;
-                let pts = c["points"].as_u64().unwrap_or(0);
-                format!("#{}({} {}pt cost:{})", i + 1, CODES[b.min(4)], pts, fmt_cost_vec(&c["cost"]))
-            })
-            .collect();
-        out.push(format!("Tier-{tier}: {}", cards.join(" | ")));
-    }
-
-    // Players
-    out.push("Players:".to_string());
-    for p in v["players"].as_array().cloned().unwrap_or_default() {
-        let name = p["name"].as_str().unwrap_or("?");
-        let you = if name == ctx.bot_name { " (YOU)" } else { "" };
-        let sc = p["score"].as_u64().unwrap_or(0);
-        let pc = p["purchased_count"].as_u64().unwrap_or(0);
-        let tok = p["total_tokens"].as_u64().unwrap_or(0);
-        let g = fmt_cost_vec(&p["gems"]);
-        let y = p["gold"].as_u64().unwrap_or(0);
-        let b = fmt_cost_vec(&p["bonuses"]);
-        out.push(format!(
-            "  - {name}{you}: {sc}pt ({pc}c) tokens={tok}/10 gems=[{g} Y:{y}] bonuses=[{b}]"
-        ));
-    }
-
-    // Micro-context: recent events + 1-sentence previous plan
     if !ctx.recent_events.is_empty() {
         out.push("Recent Moves:".to_string());
         for ev in &ctx.recent_events {
@@ -734,7 +564,6 @@ fn build_compact_prompt(ctx: &BotTurnContext, prev_plan: Option<&str>) -> String
         out.push(format!("Your Previous Plan: {plan}"));
     }
 
-    // Numbered legal actions
     out.push(format!(
         "Legal Actions (pick ONE integer `choice` from 0..={}):",
         ctx.legal_actions.len().saturating_sub(1)

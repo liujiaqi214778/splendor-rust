@@ -21,6 +21,6 @@ This contract is shared between the **Rust Server** (`crates/server`), **Rust CL
 - Protocol Version: `"2.0"`
 
 ### Bot Management Payloads
-- `bot.list` (`{}`) -> `{"bots": [{"id": 0, "name": "heuristic", "kind": "builtin", "description": "..."}, ...], "ollama_online": true|false, "ollama_url": "...", "notice": "...|null"}`
-- `room.bot_add` (`{"target": "<id_or_name>"}`) -> `{"bot_name": "...", "model": "...", "kind": "...", "room": {...}}`
+- `bot.list` (`{}`) -> `{"bots": [{"id": 0, "name": "heuristic", "description": "..."}, ...]}` *(server-side backend/Ollama status is intentionally hidden from clients)*
+- `room.bot_add` (`{"target": "<id_or_name>"}`) -> `{"bot_name": "...", "model": "...", "room": {...}}`
 - `room.bot_remove` (`{"name": "<optional_bot_name>"}`) -> `{"removed": "...", "room": {...}}`

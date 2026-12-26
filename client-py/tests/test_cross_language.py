@@ -178,6 +178,7 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bot list", out)
         self.assertIn("Take 3 distinct gems", out)
         self.assertIn("heuristic", out)
+        self.assertNotIn("Ollama", out)
         self.assertIn("Added bot Bot_heuristic", out)
         self.assertIn("Removed bot Bot_heuristic", out)
 

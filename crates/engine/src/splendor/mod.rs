@@ -1019,6 +1019,215 @@ impl GameMatch for SplendorMatch {
         out
     }
 
+    fn bot_rules_prompt(&self) -> String {
+        "You are a strong Splendor AI player. Goal: reach the winning prestige points first (usually 15). \
+         Strategy: build permanent gem bonuses early, buy high-value cards efficiently, align with Nobles, \
+         and respect the 10-token cap. Respond ONLY with the requested JSON schema: \
+         `choice` (integer index from Legal Actions), `thought` (short reasoning), \
+         `plan` (1 concise sentence summarizing your next-turn goal), and optional `chat` (very short, only occasionally)."
+            .to_string()
+    }
+
+    fn bot_prompt_summary(&self, player_id: &str) -> String {
+        let s = &self.state;
+        let final_tag = if s.final_round { " [FINAL ROUND]" } else { "" };
+        let phase_str = match s.phase {
+            TurnPhase::Main => "MAIN",
+            TurnPhase::DiscardGems => "DISCARD_GEMS",
+            TurnPhase::ChooseNoble => "CHOOSE_NOBLE",
+        };
+        let mut out = Vec::new();
+        out.push(format!(
+            "=== STATE: Round {}{final_tag} | Goal: {}pt | Phase: {phase_str} ===",
+            s.round_num, s.winning_score
+        ));
+
+        // Nobles
+        let nobles: Vec<String> = s
+            .nobles
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("#{}({}pt: {})", i + 1, n.points, format_vec_brief(&n.cost)))
+            .collect();
+        out.push(format!("Nobles: {}", nobles.join(", ")));
+
+        // Bank
+        let bank_gems: Vec<String> = (0..NUM_COLORS)
+            .map(|c| format!("{}:{}", COLOR_CODES[c], s.bank_gems[c]))
+            .collect();
+        out.push(format!("Bank: {} Y:{}", bank_gems.join(" "), s.bank_gold));
+
+        // Board cards (Tier 3 -> 1)
+        for tier in (1usize..=3usize).rev() {
+            let cards: Vec<String> = s.board[tier - 1]
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    format!(
+                        "#{}({} {}pt cost:{})",
+                        i + 1,
+                        COLOR_CODES[c.bonus],
+                        c.points,
+                        format_vec_brief(&c.cost)
+                    )
+                })
+                .collect();
+            out.push(format!("Tier-{tier}: {}", cards.join(" | ")));
+        }
+
+        // Players
+        out.push("Players:".to_string());
+        for pid in &s.player_order {
+            if let Some(p) = s.players.get(pid) {
+                let you = if pid == player_id { " (YOU)" } else { "" };
+                out.push(format!(
+                    "  - {pid}{you}: {}pt ({}c) tokens={}/10 gems=[{} Y:{}] bonuses=[{}]",
+                    p.score,
+                    p.purchased_count,
+                    p.total_tokens(),
+                    format_vec_brief(&p.gems),
+                    p.gold,
+                    format_vec_brief(&p.bonuses)
+                ));
+            }
+        }
+
+        out.join("\n")
+    }
+
+    fn heuristic_pick(&self, player_id: &str, legal_actions: &[LegalAction]) -> usize {
+        if legal_actions.len() <= 1 {
+            return 0;
+        }
+        let Some(me) = self.state.players.get(player_id) else {
+            return 0;
+        };
+
+        match self.state.phase {
+            TurnPhase::ChooseNoble => 0,
+            TurnPhase::DiscardGems => {
+                // Drop regular gem color held the most; keep gold last
+                let mut best_idx = 0usize;
+                let mut best_score = i64::MIN;
+                for (idx, la) in legal_actions.iter().enumerate() {
+                    let col = la.action["colors"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("y");
+                    let score = if col == "y" {
+                        -1000
+                    } else if let Ok(c_idx) = parse_gem_color(col, false) {
+                        me.gems[c_idx] as i64
+                    } else {
+                        0
+                    };
+                    if score > best_score {
+                        best_score = score;
+                        best_idx = idx;
+                    }
+                }
+                best_idx
+            }
+            TurnPhase::Main => {
+                // Noble demand weights per color
+                let mut noble_weights = [0i64; NUM_COLORS];
+                for n in &self.state.nobles {
+                    for c in 0..NUM_COLORS {
+                        if n.cost[c] > me.bonuses[c] {
+                            noble_weights[c] += 1;
+                        }
+                    }
+                }
+
+                // Nearest attractive board card shortfall to guide gem collection
+                let mut target_shortfall = [0i64; NUM_COLORS];
+                let mut best_card_metric = f64::MAX;
+                for tier_cards in &self.state.board {
+                    for card in tier_cards {
+                        let mut sf = [0i64; NUM_COLORS];
+                        let mut dist = 0i64;
+                        for c in 0..NUM_COLORS {
+                            let need = card.cost[c].saturating_sub(me.bonuses[c]);
+                            let short = need.saturating_sub(me.gems[c]) as i64;
+                            sf[c] = short;
+                            dist += short;
+                        }
+                        if dist > 0 {
+                            let nw = noble_weights[card.bonus] as f64;
+                            let metric = (dist as f64) - (card.points as f64) * 0.65 - nw * 0.3;
+                            if metric < best_card_metric {
+                                best_card_metric = metric;
+                                target_shortfall = sf;
+                            }
+                        }
+                    }
+                }
+
+                let my_tokens = me.total_tokens() as i64;
+                let mut best_idx = 0usize;
+                let mut best_val = i64::MIN;
+
+                for (idx, la) in legal_actions.iter().enumerate() {
+                    let atype = la.action["type"].as_str().unwrap_or("");
+                    let val = match atype {
+                        "buy_reserved" => {
+                            let r_i = la.action["index"].as_u64().unwrap_or(1) as usize - 1;
+                            let (pts, bonus) = me
+                                .reserved
+                                .get(r_i)
+                                .map(|r| (r.card.points as i64, r.card.bonus))
+                                .unwrap_or((0, 0));
+                            1000 + pts * 120 + noble_weights[bonus] * 35 + 15
+                        }
+                        "buy_board" => {
+                            let tier = la.action["tier"].as_u64().unwrap_or(1) as usize;
+                            let slot = la.action["slot"].as_u64().unwrap_or(1) as usize - 1;
+                            let (pts, bonus) = self
+                                .state
+                                .board
+                                .get(tier.saturating_sub(1))
+                                .and_then(|row| row.get(slot))
+                                .map(|c| (c.points as i64, c.bonus))
+                                .unwrap_or((0, 0));
+                            1000 + pts * 120 + noble_weights[bonus] * 35 + (tier as i64) * 12
+                        }
+                        "take_gems" => {
+                            let cols = la.action["colors"].as_array().cloned().unwrap_or_default();
+                            let mut s = 300i64 + (cols.len() as i64) * 20;
+                            for cv in &cols {
+                                if let Some(c_idx) = cv.as_str().and_then(|s| parse_gem_color(s, false).ok()) {
+                                    if target_shortfall[c_idx] > 0 {
+                                        s += 80;
+                                    }
+                                    s += noble_weights[c_idx] * 8;
+                                }
+                            }
+                            if my_tokens + (cols.len() as i64) > MAX_TOKENS as i64 {
+                                s -= 90;
+                            }
+                            s
+                        }
+                        "reserve" => {
+                            let is_blind = la.action["slot"].is_null();
+                            let mut s = if is_blind { 60 } else { 110 };
+                            if self.state.bank_gold > 0 && my_tokens < MAX_TOKENS as i64 {
+                                s += 40;
+                            }
+                            s
+                        }
+                        _ => 0,
+                    };
+                    if val > best_val {
+                        best_val = val;
+                        best_idx = idx;
+                    }
+                }
+                best_idx
+            }
+        }
+    }
+
     fn apply_action<'a>(
         &'a mut self,
         player_id: &'a str,
@@ -1275,6 +1484,23 @@ fn format_payment_brief(paid_gems: &[u32; NUM_COLORS], paid_gold: u32) -> String
     }
     if parts.is_empty() {
         "FREE".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_vec_brief(vec: &[u32; NUM_COLORS]) -> String {
+    let parts: Vec<String> = (0..NUM_COLORS)
+        .filter_map(|c| {
+            if vec[c] > 0 {
+                Some(format!("{}{}", vec[c], COLOR_CODES[c]))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "0".to_string()
     } else {
         parts.join(" ")
     }

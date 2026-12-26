@@ -6,7 +6,7 @@
 - **Rust CLI 客户端（`crates/client-rs`）**：零依赖单二进制纯命令行客户端；
 - **Python 瘦客户端（`client-py/`）**：独立复用的 Python 客户端，支持默认命令模式（`--mode cli`）、可交互全屏 **Textual TUI** 模式（`--tui`），以及标准 **MCP Server**（`boardgame-mcp`）。
 
-> 架构设计、Bot 托管机制、重计算线程池 API 与协议细节请参阅 **[ARCHITECTURE.md](ARCHITECTURE.md)** 与 **[PROTOCOL.md](PROTOCOL.md)**。
+> 架构设计、Bot 托管原理与重计算线程池见 **[ARCHITECTURE.md](ARCHITECTURE.md)**；通信协议见 **[PROTOCOL.md](PROTOCOL.md)**；扩展新游戏开发指南见 **[ADDING_A_GAME.md](ADDING_A_GAME.md)**。
 
 ---
 
@@ -41,8 +41,13 @@ cargo run -p boardgame-server -- --host 127.0.0.1 --port 26104
 - `--rooms`：启动时预创建的默认房间数（默认 `4`）
 - `--turn-timeout`：全局覆盖默认回合时限（秒，默认 `0` 无限制）
 - `--cpu-threads`：指定给重计算游戏使用的独立 `ComputePool` 线程数
-- `--ollama-url`：Ollama HTTP 服务地址（默认 `http://127.0.0.1:11434`）
+- `--ollama-url`：Ollama HTTP 服务地址（默认 `http://127.0.0.1:11434`，所有服务端模型发现与推理请求均走该地址）
 - `--ollama-timeout`：Ollama Bot 单步推理超时时间（秒，默认 `30`，超时自动降级启发式选招）
+
+服务端启动后，可在当前终端直接使用管理员命令（无需另开终端）：
+- `report`：查看在线人数、房间状态与 **Ollama 在线状态 / 模型数量**
+- `ollama <list|ps|pull <model>|rm <model>|show <model>>`：直接管理模型（自动绑定 `--ollama-url`）
+- `lock` / `unlock` / `kick <user...>` / `kickall` / `quit`
 
 ### 3. 启动客户端（Rust CLI 与 Python CLI/TUI 可混合同房联机）
 
@@ -67,9 +72,9 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
 进房前或进房后，随时查看服务端当前可用的全部 Bot（包含内置 `0: heuristic` 与自动发现的本地 Ollama 模型 `1..N`）：
 
 ```text
-[Lobby | alice] > bot list          # 查看 <ID, BOT NAME> 列表及 Ollama 在线状态
+[Lobby | alice] > bot list          # 查看服务端可用模型列表 (<ID, BOT NAME, DESCRIPTION>)
 [Lobby | alice] > cd 0              # 进入 0 号房
-[Room #0 | alice (WAITING)] > bot add 1       # 按 ID 加入本地模型 Bot（也可写 bot add qwen3:8b 或 bot add 0）
+[Room #0 | alice (WAITING)] > bot add 1       # 按 ID 加入模型 Bot（也可写 bot add qwen3:8b 或 bot add 0）
 [Room #0 | alice (WAITING)] > ready           # Bot 默认已准备，人类点 ready 立刻开局！
 ```
 

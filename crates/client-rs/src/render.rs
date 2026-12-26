@@ -201,20 +201,10 @@ pub fn render_room_detail(room: &Value) -> String {
 pub fn render_bot_list(data: &Value) -> String {
     let w = 88;
     let bots = data["bots"].as_array().cloned().unwrap_or_default();
-    let online = data["ollama_online"].as_bool().unwrap_or(false);
-    let url = data["ollama_url"].as_str().unwrap_or("http://127.0.0.1:11434");
-    let status_badge = if online {
-        "\x1b[32;1mONLINE\x1b[0m"
-    } else {
-        "\x1b[33mOFFLINE\x1b[0m"
-    };
 
     let mut lines = vec![
         box_divider(w, '-'),
-        box_line(
-            &format!("Available Bots  |  Ollama ({url}): {status_badge}"),
-            w,
-        ),
+        box_line("Available Bots", w),
         box_divider(w, '-'),
         box_line(&format!("  {:<4} {:<24} {}", "ID", "BOT NAME", "DESCRIPTION"), w),
     ];
@@ -223,10 +213,6 @@ pub fn render_bot_list(data: &Value) -> String {
         let name = b["name"].as_str().unwrap_or("?");
         let desc = b["description"].as_str().unwrap_or("");
         lines.push(box_line(&format!("  {id:<4} {name:<24} {desc}"), w));
-    }
-    if let Some(notice) = data["notice"].as_str() {
-        lines.push(box_divider(w, '-'));
-        lines.push(box_line(&format!("Note: {notice}"), w));
     }
     lines.push(box_divider(w, '-'));
     lines.push(box_line(

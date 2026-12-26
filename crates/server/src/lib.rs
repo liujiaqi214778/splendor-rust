@@ -82,10 +82,11 @@ impl GameServer {
 
         match cmd.as_str() {
             "help" => {
-                "Admin commands: report | lock | unlock | kick <user...> | kickall | quit"
+                "Admin commands: report | ollama <args...> | lock | unlock | kick <user...> | kickall | quit"
                     .to_string()
             }
             "report" => self.lobby.format_report().await,
+            "ollama" => self.run_admin_ollama(args).await,
             "lock" => {
                 self.lobby.set_locked(true).await;
                 "Server locked (new logins rejected).".to_string()
@@ -121,6 +122,51 @@ impl GameServer {
                 "Shutting down server...".to_string()
             }
             _ => format!("Unknown admin command '{cmd}'. Type 'help' for commands."),
+        }
+    }
+
+    async fn run_admin_ollama(&self, args: &[&str]) -> String {
+        if args.is_empty() {
+            return "Usage: ollama <list|ps|show <model>|pull <model>|rm <model>|--version>".to_string();
+        }
+        let sub = args[0].to_lowercase();
+        if matches!(sub.as_str(), "serve" | "start" | "run") {
+            return format!(
+                "Interactive/long-running 'ollama {sub}' is blocked inside the admin console to avoid locking stdin. Run it in a separate terminal."
+            );
+        }
+        let ollama_host = self.lobby.ollama_url().to_string();
+        let output = tokio::process::Command::new("ollama")
+            .args(args)
+            .env("OLLAMA_HOST", &ollama_host)
+            .output()
+            .await;
+
+        match output {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut combined = String::new();
+                if !stdout.trim().is_empty() {
+                    combined.push_str(stdout.trim_end());
+                }
+                if !stderr.trim().is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(stderr.trim_end());
+                }
+                if combined.is_empty() {
+                    if out.status.success() {
+                        "(ok)".to_string()
+                    } else {
+                        format!("ollama exited with status {}", out.status)
+                    }
+                } else {
+                    combined
+                }
+            }
+            Err(e) => format!("Failed to execute 'ollama': {e} (is Ollama installed and on PATH?)"),
         }
     }
 }
@@ -321,7 +367,7 @@ mod tests {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let body = if req.starts_with("GET /api/tags") {
-                        r#"{"models":[{"name":"qwen3:8b","size":5368709120}]}"#.to_string()
+                        r#"{"models":[{"name":"qwen3:8b","size":5368709120,"details":{"family":"qwen3","parameter_size":"8.2B","quantization_level":"Q4_K_M"}}]}"#.to_string()
                     } else if req.starts_with("POST /api/chat") {
                         if req.contains("Your Previous Plan: Rush green cards") {
                             saw_plan.store(true, Ordering::SeqCst);
@@ -372,20 +418,35 @@ mod tests {
             .unwrap();
         let _ = alice.recv().await.unwrap().unwrap();
 
-        // 1. bot.list discovers both built-in heuristic (0) and mock Ollama qwen3:8b (1)
+        // 1. bot.list discovers both built-in heuristic (0) and mock model qwen3:8b (1)
+        //    and hides all Ollama backend infrastructure details from clients.
         alice
             .send(&Envelope::request_with_id("bl", "bot.list", json!({})))
             .await
             .unwrap();
         if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
             assert!(ok);
-            assert_eq!(data["ollama_online"], json!(true));
+            assert!(data.get("ollama_online").is_none());
+            assert!(data.get("ollama_url").is_none());
+            assert!(data.get("notice").is_none());
             assert_eq!(data["bots"][0]["name"], json!("heuristic"));
+            assert!(data["bots"][0].get("kind").is_none());
             assert_eq!(data["bots"][1]["id"], json!(1));
             assert_eq!(data["bots"][1]["name"], json!("qwen3:8b"));
+            assert_eq!(
+                data["bots"][1]["description"],
+                json!("qwen3 · 8.2B · Q4_K_M (5.0 GB)")
+            );
         } else {
             panic!("Expected bot.list response");
         }
+
+        // 1b. Admin `report` shows Ollama status; `ollama serve` / `ollama run` are safely blocked
+        let report = server.execute_admin_command("report").await;
+        assert!(report.contains("Ollama: ONLINE"));
+        assert!(report.contains("1 model(s)"));
+        let blocked = server.execute_admin_command("ollama serve").await;
+        assert!(blocked.contains("blocked"));
 
         // 2. Join Room #0, add bot by numeric ID "1" (qwen3:8b), and ready up -> starts match
         alice

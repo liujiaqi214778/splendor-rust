@@ -562,10 +562,7 @@ impl LobbyManager {
 
     async fn handle_bot_list(&self, handle: &ClientHandle, req_id: &str) {
         let snap = self.bot_catalog.list_available().await;
-        handle.reply(
-            req_id,
-            serde_json::to_value(snap).unwrap_or_else(|_| json!({"bots": []})),
-        );
+        handle.reply(req_id, snap.to_client_json());
     }
 
     async fn handle_room_bot_add(
@@ -610,7 +607,6 @@ impl LobbyManager {
                     json!({
                         "bot_name": bot_name,
                         "model": entry.name,
-                        "kind": entry.kind,
                         "room": summary,
                     }),
                 );
@@ -792,6 +788,10 @@ impl LobbyManager {
         self.kick_all("Server is shutting down").await;
     }
 
+    pub fn ollama_url(&self) -> &str {
+        self.bot_catalog.ollama_url()
+    }
+
     pub async fn format_report(&self) -> String {
         let uptime = self.started_at.elapsed().as_secs();
         let hours = uptime / 3600;
@@ -809,12 +809,14 @@ impl LobbyManager {
             )
         };
         let snap = self.lobby_snapshot().await;
+        let bot_snap = self.bot_catalog.list_available().await;
         let mut lines = vec![
             format!(
                 "Online players: {online}/{} | Locked: {locked} | CPU pool threads: {}",
                 self.max_players,
                 self.compute.num_threads()
             ),
+            format!("Ollama: {}", bot_snap.format_admin_status()),
             format!("Connections: {logins} logged in / {attempts} attempted"),
             format!("Uptime: {hours}h {mins}m {secs}s"),
             "Players:".to_string(),

@@ -72,6 +72,29 @@ pub trait GameMatch: Send + Sync {
     /// Used by LLM bots (structured multiple-choice), heuristic fallbacks, and future MCTS/DL policy masks.
     fn legal_actions(&self, player_id: &str) -> Vec<LegalAction>;
 
+    /// Concise system-level rules/strategy prompt for LLM bots.
+    /// New games inherit a sensible generic default and may override for sharper play.
+    fn bot_rules_prompt(&self) -> String {
+        format!(
+            "You are a strong board game AI playing {}. Analyze the state, choose the strongest move from the numbered Legal Actions, and respond ONLY with the required JSON schema.",
+            self.game_name()
+        )
+    }
+
+    /// Compact state summary sent to LLM bots on `player_id`'s turn.
+    /// Default fallback serializes `get_view(Some(player_id))` as JSON so new games work out of the box.
+    fn bot_prompt_summary(&self, player_id: &str) -> String {
+        let view = self.get_view(Some(player_id));
+        serde_json::to_string(&view).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Optional fast rule-based heuristic choosing an index into `legal_actions`.
+    /// Used by the built-in `heuristic` bot and as the automatic fallback when an LLM fails.
+    /// Default returns `0` (first legal action).
+    fn heuristic_pick(&self, _player_id: &str, _legal_actions: &[LegalAction]) -> usize {
+        0
+    }
+
     /// Validate and apply an action atomically.
     /// Games with CPU-heavy steps (e.g. AI Bot search) may offload via `compute.spawn_cpu`.
     fn apply_action<'a>(

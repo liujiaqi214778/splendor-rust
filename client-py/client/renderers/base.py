@@ -165,14 +165,11 @@ def render_room_detail(room: Dict[str, Any], width: int = 88) -> str:
 
 
 def render_bot_list(data: Dict[str, Any], width: int = 88) -> str:
-    """Render server-discovered bots (<id, bot_name>) and Ollama status."""
+    """Render server-hosted bot models (<id, bot_name, description>)."""
     bots = data.get("bots") or []
-    online = bool(data.get("ollama_online"))
-    url = data.get("ollama_url") or "http://127.0.0.1:11434"
-    status_badge = "\033[32;1mONLINE\033[0m" if online else "\033[33mOFFLINE\033[0m"
     lines = [
         box_divider(width, "-"),
-        box_line(f"Available Bots  |  Ollama ({url}): {status_badge}", width),
+        box_line("Available Bots", width),
         box_divider(width, "-"),
         box_line(f"  {'ID':<4} {'BOT NAME':<24} DESCRIPTION", width),
     ]
@@ -181,9 +178,6 @@ def render_bot_list(data: Dict[str, Any], width: int = 88) -> str:
         bname = b.get("name", "?")
         desc = b.get("description", "")
         lines.append(box_line(f"  {bid:<4} {bname:<24} {desc}", width))
-    if data.get("notice"):
-        lines.append(box_divider(width, "-"))
-        lines.append(box_line(f"Note: {data['notice']}", width))
     lines.append(box_divider(width, "-"))
     lines.append(
         box_line(

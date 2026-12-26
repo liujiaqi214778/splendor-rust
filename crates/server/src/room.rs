@@ -869,11 +869,15 @@ fn maybe_trigger_bot_locked(weak_room: Weak<Room>, compute: &ComputePool, inner:
         return; // Current actor is a human player
     };
 
+    let legal_actions = game.legal_actions(&actor);
+    let heuristic_choice = game.heuristic_pick(&actor, &legal_actions);
     let ctx = BotTurnContext {
         bot_name: actor.clone(),
         game_name: inner.factory.name().to_string(),
-        view: game.get_view(Some(&actor)),
-        legal_actions: game.legal_actions(&actor),
+        rules_prompt: game.bot_rules_prompt(),
+        board_summary: game.bot_prompt_summary(&actor),
+        legal_actions,
+        heuristic_choice,
         recent_events: inner.recent_events.iter().cloned().collect(),
     };
     let expected_gen = inner.bot_gen;
