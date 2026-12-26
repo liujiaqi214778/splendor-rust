@@ -1,5 +1,6 @@
 //! Tokio multi-threaded async TCP server library.
 
+pub mod bot;
 pub mod lobby;
 pub mod room;
 pub mod session;
@@ -185,7 +186,11 @@ mod tests {
     #[tokio::test]
     async fn test_server_room_config_blind_view_and_timeout() {
         let pool = ComputePool::new(2).unwrap();
-        let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool);
+        let catalog = crate::bot::BotCatalog::new(
+            "http://127.0.0.1:1",
+            std::time::Duration::from_secs(2),
+        );
+        let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
         let server = Arc::new(GameServer::new(lobby.clone()));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -287,6 +292,179 @@ mod tests {
         };
         assert_ne!(first_turn, next_turn);
 
+        server.shutdown_handle().notify_waiters();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_bot_catalog_mock_ollama_retry_plan_memo_and_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a minimal mock Ollama HTTP server on 127.0.0.1:0
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let saw_prev_plan = Arc::new(AtomicBool::new(false));
+        let calls_c = chat_calls.clone();
+        let plan_c = saw_prev_plan.clone();
+
+        let mock_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                let calls = calls_c.clone();
+                let saw_plan = plan_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.starts_with("GET /api/tags") {
+                        r#"{"models":[{"name":"qwen3:8b","size":5368709120}]}"#.to_string()
+                    } else if req.starts_with("POST /api/chat") {
+                        if req.contains("Your Previous Plan: Rush green cards") {
+                            saw_plan.store(true, Ordering::SeqCst);
+                        }
+                        let call_no = calls.fetch_add(1, Ordering::SeqCst);
+                        if call_no == 0 {
+                            // First call returns out-of-range index to verify 1-shot retry
+                            r#"{"message":{"content":"{\"choice\":999}"}}"#.to_string()
+                        } else {
+                            r#"{"message":{"content":"{\"choice\":0,\"plan\":\"Rush green cards\",\"chat\":\"Let's play!\"}"}}"#.to_string()
+                        }
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = ComputePool::new(2).unwrap();
+        let catalog = crate::bot::BotCatalog::new(
+            format!("http://{mock_addr}"),
+            std::time::Duration::from_secs(5),
+        );
+        let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+        let server = Arc::new(GameServer::new(lobby.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = server.clone();
+        let srv_task = tokio::spawn(async move {
+            srv.serve_listener(listener).await.unwrap();
+        });
+
+        let mut alice = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+        alice
+            .send(&Envelope::request_with_id(
+                "l1",
+                "auth.login",
+                json!({"version": PROTOCOL_VERSION, "name": "alice"}),
+            ))
+            .await
+            .unwrap();
+        let _ = alice.recv().await.unwrap().unwrap();
+
+        // 1. bot.list discovers both built-in heuristic (0) and mock Ollama qwen3:8b (1)
+        alice
+            .send(&Envelope::request_with_id("bl", "bot.list", json!({})))
+            .await
+            .unwrap();
+        if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
+            assert!(ok);
+            assert_eq!(data["ollama_online"], json!(true));
+            assert_eq!(data["bots"][0]["name"], json!("heuristic"));
+            assert_eq!(data["bots"][1]["id"], json!(1));
+            assert_eq!(data["bots"][1]["name"], json!("qwen3:8b"));
+        } else {
+            panic!("Expected bot.list response");
+        }
+
+        // 2. Join Room #0, add bot by numeric ID "1" (qwen3:8b), and ready up -> starts match
+        alice
+            .send(&Envelope::request_with_id("j1", "room.join", json!({"room_id": 0})))
+            .await
+            .unwrap();
+        let _ = alice.recv().await.unwrap().unwrap();
+
+        alice
+            .send(&Envelope::request_with_id("ba", "room.bot_add", json!({"target": "1"})))
+            .await
+            .unwrap();
+        if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
+            assert!(ok);
+            assert_eq!(data["model"], json!("qwen3:8b"));
+        } else {
+            panic!("Expected room.bot_add response");
+        }
+
+        alice
+            .send(&Envelope::request_with_id("r1", "room.ready", json!({})))
+            .await
+            .unwrap();
+
+        // Play until the Ollama bot has taken at least 2 turns (verifying retry + plan memo!)
+        let mut bot_turns_seen = 0usize;
+        while bot_turns_seen < 2 {
+            let env = tokio::time::timeout(std::time::Duration::from_secs(5), alice.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Envelope::Event { event, data } = env {
+                if event == "game.state" {
+                    let curr = data["view"]["current_player"].as_str().unwrap_or("");
+                    if curr == "alice" {
+                        // Alice passes to let Bot take another turn
+                        alice
+                            .send(&Envelope::request(
+                                "game.action",
+                                json!({"action": {"type": "pass"}}),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                    if let Some(evts) = data["events"].as_array() {
+                        if evts.iter().any(|e| {
+                            e["message"]
+                                .as_str()
+                                .map(|m| m.starts_with("Bot_qwen3"))
+                                .unwrap_or(false)
+                        }) {
+                            bot_turns_seen += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(chat_calls.load(Ordering::SeqCst) >= 3); // 1 out-of-range + 1 retry + 2nd turn
+        assert!(saw_prev_plan.load(Ordering::SeqCst));
+
+        // 3. Last human leaves -> room auto-clears all bots!
+        alice
+            .send(&Envelope::request_with_id("lv", "room.leave", json!({})))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, .. } = alice.recv().await.unwrap().unwrap() {
+                if id == "lv" {
+                    assert!(ok);
+                    break;
+                }
+            }
+        }
+        let snap = lobby.lobby_snapshot().await;
+        assert_eq!(snap["rooms"][0]["player_count"], json!(0));
+
+        mock_task.abort();
         server.shutdown_handle().notify_waiters();
         srv_task.await.unwrap();
     }

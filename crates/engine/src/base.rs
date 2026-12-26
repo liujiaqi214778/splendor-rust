@@ -54,11 +54,23 @@ impl DomainEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LegalAction {
+    /// Exact JSON action payload accepted by `GameMatch::apply_action`.
+    pub action: Value,
+    /// Human/LLM-readable concise description of the move (e.g. "buy Tier-2 #1 (W +2pt, pay 4R)").
+    pub label: String,
+}
+
 /// Active match instance holding concrete game state behind a type-safe trait.
 pub trait GameMatch: Send + Sync {
     fn game_name(&self) -> &'static str;
     fn player_order(&self) -> Vec<String>;
     fn current_actors(&self) -> Vec<String>;
+
+    /// Enumerate all legal actions available to `player_id` in the current phase.
+    /// Used by LLM bots (structured multiple-choice), heuristic fallbacks, and future MCTS/DL policy masks.
+    fn legal_actions(&self, player_id: &str) -> Vec<LegalAction>;
 
     /// Validate and apply an action atomically.
     /// Games with CPU-heavy steps (e.g. AI Bot search) may offload via `compute.spawn_cpu`.

@@ -1,9 +1,7 @@
-//! Per-room isolated async state machine with its own Tokio Mutex and turn timer.
-//!
-//! Locking a Room never blocks the Lobby or any other Room — even when a heavy
-//! game offloads CPU work via `ComputePool::spawn_cpu`.
+//! Per-room isolated async state machine with its own Tokio Mutex,
+//! lock-free BotAgent turn scheduling, and generation-guarded turn timers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -13,7 +11,10 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::info;
 
+use crate::bot::{BotAgent, BotCatalogEntry, BotDecision, BotTurnContext, make_bot_seat_name};
 use crate::session::ClientHandle;
+
+const MAX_RECENT_EVENTS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomStatus {
@@ -31,14 +32,31 @@ impl RoomStatus {
 }
 
 #[derive(Clone)]
+pub enum SeatKind {
+    Human(ClientHandle),
+    Bot {
+        agent: Arc<dyn BotAgent>,
+        model: String,
+    },
+}
+
+#[derive(Clone)]
 pub struct RoomSeat {
     pub name: String,
-    pub handle: ClientHandle,
+    pub kind: SeatKind,
     pub ready: bool,
     pub in_game: bool,
 }
 
 impl RoomSeat {
+    pub fn is_human(&self) -> bool {
+        matches!(self.kind, SeatKind::Human(_))
+    }
+
+    pub fn is_bot(&self) -> bool {
+        matches!(self.kind, SeatKind::Bot { .. })
+    }
+
     pub fn to_summary(&self, room_id: u32) -> Value {
         let status = if self.in_game {
             "PLAYING"
@@ -47,11 +65,17 @@ impl RoomSeat {
         } else {
             "IN_ROOM"
         };
+        let bot_model = match &self.kind {
+            SeatKind::Bot { model, .. } => Some(model.clone()),
+            SeatKind::Human(_) => None,
+        };
         json!({
             "name": self.name,
             "status": status,
             "room_id": room_id,
             "ready": self.ready,
+            "is_bot": self.is_bot(),
+            "bot_model": bot_model,
         })
     }
 }
@@ -63,8 +87,11 @@ pub struct RoomInner {
     pub status: RoomStatus,
     pub seats: Vec<RoomSeat>,
     pub active_match: Option<Box<dyn GameMatch>>,
+    pub recent_events: VecDeque<String>,
     pub timer_gen: u64,
     pub timer_task: Option<JoinHandle<()>>,
+    pub bot_gen: u64,
+    pub bot_task: Option<JoinHandle<()>>,
 }
 
 pub struct Room {
@@ -96,8 +123,11 @@ impl Room {
                 status: RoomStatus::Waiting,
                 seats: Vec::new(),
                 active_match: None,
+                recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
                 timer_gen: 0,
                 timer_task: None,
+                bot_gen: 0,
+                bot_task: None,
             }),
         })
     }
@@ -111,17 +141,7 @@ impl Room {
         self.inner.lock().await.status == RoomStatus::Playing
     }
 
-    pub async fn player_status(&self, name: &str) -> Option<(bool, bool)> {
-        let guard = self.inner.lock().await;
-        guard
-            .seats
-            .iter()
-            .find(|s| s.name == name)
-            .map(|s| (s.ready, s.in_game))
-    }
-
-    /// Add a player to a waiting room. Broadcasts `room.updated` to existing peers only
-    /// (excluding the joining player to avoid duplicate output).
+    /// Add a human player to a waiting room (excludes joiner from push broadcast).
     pub async fn add_player(
         self: &Arc<Self>,
         name: String,
@@ -148,7 +168,7 @@ impl Room {
         let notice = format!("{name} joined Room #{}.", guard.room_id);
         guard.seats.push(RoomSeat {
             name,
-            handle,
+            kind: SeatKind::Human(handle),
             ready: false,
             in_game: false,
         });
@@ -166,7 +186,121 @@ impl Room {
         Ok(summary)
     }
 
-    /// Remove a player from the room (either waiting or mid-game forfeit).
+    /// Add an AI bot seat into a waiting room. Bots are automatically READY.
+    pub async fn add_bot(
+        self: &Arc<Self>,
+        requester_name: &str,
+        requester_conn: u64,
+        entry: BotCatalogEntry,
+        agent: Arc<dyn BotAgent>,
+    ) -> Result<(String, Value), (&'static str, String)> {
+        let mut guard = self.inner.lock().await;
+        if guard.status != RoomStatus::Waiting {
+            return Err((
+                boardgame_protocol::ERR_ROOM_STATE,
+                "Bots can only be added before the game starts".to_string(),
+            ));
+        }
+        if guard.seats.len() >= guard.factory.max_players() {
+            return Err((
+                boardgame_protocol::ERR_FULL,
+                format!("Room #{} is full", guard.room_id),
+            ));
+        }
+
+        let existing: Vec<String> = guard.seats.iter().map(|s| s.name.clone()).collect();
+        let bot_name = make_bot_seat_name(&entry.name, &existing);
+        let notice = format!(
+            "{requester_name} added bot {bot_name} ({}) to Room #{}.",
+            entry.name, guard.room_id
+        );
+
+        guard.seats.push(RoomSeat {
+            name: bot_name.clone(),
+            kind: SeatKind::Bot {
+                agent,
+                model: entry.name,
+            },
+            ready: true,
+            in_game: false,
+        });
+
+        let summary = build_room_summary(&guard);
+        broadcast_seats(
+            &guard.seats,
+            Some(requester_conn),
+            "room.updated",
+            json!({
+                "room": summary,
+                "notice": notice,
+            }),
+        );
+
+        maybe_auto_start_locked(Arc::downgrade(self), &self.compute, &mut guard);
+        let latest = build_room_summary(&guard);
+        Ok((bot_name, latest))
+    }
+
+    /// Remove a bot seat from a waiting room (by exact name, or last bot if omitted).
+    pub async fn remove_bot(
+        self: &Arc<Self>,
+        requester_name: &str,
+        requester_conn: u64,
+        target_name: Option<&str>,
+    ) -> Result<(String, Value), (&'static str, String)> {
+        let mut guard = self.inner.lock().await;
+        if guard.status != RoomStatus::Waiting {
+            return Err((
+                boardgame_protocol::ERR_ROOM_STATE,
+                "Bots can only be removed before the game starts".to_string(),
+            ));
+        }
+
+        let pos = match target_name {
+            Some(raw) if !raw.trim().is_empty() => {
+                let q = raw.trim().to_lowercase();
+                guard
+                    .seats
+                    .iter()
+                    .position(|s| s.is_bot() && s.name.to_lowercase() == q)
+                    .ok_or_else(|| {
+                        (
+                            boardgame_protocol::ERR_NOT_FOUND,
+                            format!("No bot named '{raw}' in Room #{}", guard.room_id),
+                        )
+                    })?
+            }
+            _ => guard
+                .seats
+                .iter()
+                .rposition(RoomSeat::is_bot)
+                .ok_or_else(|| {
+                    (
+                        boardgame_protocol::ERR_NOT_FOUND,
+                        format!("No bots in Room #{}", guard.room_id),
+                    )
+                })?,
+        };
+
+        let removed = guard.seats.remove(pos);
+        let notice = format!(
+            "{requester_name} removed bot {} from Room #{}.",
+            removed.name, guard.room_id
+        );
+        let summary = build_room_summary(&guard);
+        broadcast_seats(
+            &guard.seats,
+            Some(requester_conn),
+            "room.updated",
+            json!({
+                "room": summary,
+                "notice": notice,
+            }),
+        );
+        Ok((removed.name, summary))
+    }
+
+    /// Remove a human player (waiting or mid-game). Cleans up all bots if no humans remain.
     pub async fn remove_player(self: &Arc<Self>, name: &str, reason: &str) {
         let mut guard = self.inner.lock().await;
         let Some(pos) = guard.seats.iter().position(|s| s.name == name) else {
@@ -174,14 +308,33 @@ impl Room {
         };
         guard.seats.remove(pos);
 
+        // If no human players remain, clean up bots and reset room so bots never spin idle
+        let has_human = guard.seats.iter().any(RoomSeat::is_human);
+        if !has_human {
+            cancel_timer_locked(&mut guard);
+            cancel_bot_task_locked(&mut guard);
+            guard.status = RoomStatus::Waiting;
+            guard.active_match = None;
+            guard.recent_events.clear();
+            guard.seats.clear();
+            return;
+        }
+
         if guard.status == RoomStatus::Playing {
-            if let Some(game) = guard.active_match.as_mut() {
+            cancel_bot_task_locked(&mut guard);
+            let outcome = guard.active_match.as_mut().map(|game| {
                 let events = game.remove_player(name);
-                if game.is_over() {
+                let is_over = game.is_over();
+                (events, is_over)
+            });
+            if let Some((events, is_over)) = outcome {
+                record_events_locked(&mut guard.recent_events, &events);
+                if is_over {
                     finish_game_locked(&mut guard, events);
                 } else {
                     broadcast_game_views_locked(&guard, &events);
                     arm_turn_timer_locked(Arc::downgrade(self), &mut guard);
+                    maybe_trigger_bot_locked(Arc::downgrade(self), &self.compute, &mut guard);
                 }
             }
         } else {
@@ -196,7 +349,7 @@ impl Room {
                     "notice": notice,
                 }),
             );
-            maybe_auto_start_locked(Arc::downgrade(self), &mut guard);
+            maybe_auto_start_locked(Arc::downgrade(self), &self.compute, &mut guard);
         }
     }
 
@@ -265,7 +418,7 @@ impl Room {
         Ok((normalized, summary))
     }
 
-    /// Toggle ready status for a seated player; auto-starts when min_players reached & all ready.
+    /// Toggle ready status for a seated human player; auto-starts when ready.
     pub async fn toggle_ready(
         self: &Arc<Self>,
         name: &str,
@@ -302,13 +455,12 @@ impl Room {
             }),
         );
 
-        maybe_auto_start_locked(Arc::downgrade(self), &mut guard);
+        maybe_auto_start_locked(Arc::downgrade(self), &self.compute, &mut guard);
         let latest = build_room_summary(&guard);
         Ok((is_ready, latest))
     }
 
-    /// Apply a player's game action while holding ONLY this room's Mutex.
-    /// Heavy compute steps inside `apply_action` run on `self.compute` without blocking other rooms.
+    /// Apply a human player's game action while holding ONLY this room's Mutex.
     pub async fn apply_player_action(
         self: &Arc<Self>,
         name: &str,
@@ -333,6 +485,7 @@ impl Room {
                 .await
                 .map_err(|e| (boardgame_protocol::ERR_RULE, e.0))?
         };
+        record_events_locked(&mut guard.recent_events, &events);
 
         let over = guard
             .active_match
@@ -344,9 +497,84 @@ impl Room {
         } else {
             broadcast_game_views_locked(&guard, &events);
             arm_turn_timer_locked(Arc::downgrade(self), &mut guard);
+            maybe_trigger_bot_locked(Arc::downgrade(self), &self.compute, &mut guard);
         }
 
         Ok(events)
+    }
+
+    /// Phase 3 of lock-free bot scheduling: re-lock room, verify generation, commit action.
+    async fn commit_bot_decision(
+        self: &Arc<Self>,
+        expected_gen: u64,
+        bot_name: String,
+        decision: BotDecision,
+    ) {
+        let mut guard = self.inner.lock().await;
+        if guard.bot_gen != expected_gen || guard.status != RoomStatus::Playing {
+            return;
+        }
+
+        if let Some(notice) = decision.fallback_notice {
+            broadcast_seats(
+                &guard.seats,
+                None,
+                "chat.message",
+                json!({
+                    "scope": format!("room#{}", guard.room_id),
+                    "from": "SERVER",
+                    "message": notice,
+                }),
+            );
+        }
+
+        let events = {
+            let Some(game) = guard.active_match.as_mut() else {
+                return;
+            };
+            match game.apply_action(&bot_name, decision.action, &self.compute).await {
+                Ok(evts) => evts,
+                Err(_) => {
+                    // Safety fallback: pick first legal action if rule check somehow failed
+                    let fallback = game
+                        .legal_actions(&bot_name)
+                        .into_iter()
+                        .next()
+                        .map(|la| la.action)
+                        .unwrap_or_else(|| json!({"type": "pass"}));
+                    game.apply_action(&bot_name, fallback, &self.compute)
+                        .await
+                        .unwrap_or_default()
+                }
+            }
+        };
+        record_events_locked(&mut guard.recent_events, &events);
+
+        if let Some(chat_msg) = decision.chat {
+            broadcast_seats(
+                &guard.seats,
+                None,
+                "chat.message",
+                json!({
+                    "scope": format!("room#{}", guard.room_id),
+                    "from": bot_name,
+                    "message": chat_msg,
+                }),
+            );
+        }
+
+        let over = guard
+            .active_match
+            .as_ref()
+            .map(|g| g.is_over())
+            .unwrap_or(false);
+        if over {
+            finish_game_locked(&mut guard, events);
+        } else {
+            broadcast_game_views_locked(&guard, &events);
+            arm_turn_timer_locked(Arc::downgrade(self), &mut guard);
+            maybe_trigger_bot_locked(Arc::downgrade(self), &self.compute, &mut guard);
+        }
     }
 
     pub async fn broadcast_chat(&self, from: &str, message: &str) {
@@ -366,9 +594,11 @@ impl Room {
     pub async fn shutdown(&self) {
         let mut guard = self.inner.lock().await;
         cancel_timer_locked(&mut guard);
+        cancel_bot_task_locked(&mut guard);
         guard.active_match = None;
         guard.status = RoomStatus::Waiting;
         guard.seats.clear();
+        guard.recent_events.clear();
     }
 
     async fn on_turn_timeout(self: &Arc<Self>, expected_gen: u64, actor: String) {
@@ -376,22 +606,40 @@ impl Room {
         if guard.timer_gen != expected_gen || guard.status != RoomStatus::Playing {
             return;
         }
-        let Some(game) = guard.active_match.as_mut() else {
+        cancel_bot_task_locked(&mut guard);
+        let outcome = guard.active_match.as_mut().map(|game| {
+            let events = game.handle_timeout(&actor);
+            let is_over = game.is_over();
+            (events, is_over)
+        });
+        let Some((events, is_over)) = outcome else {
             return;
         };
-        let events = game.handle_timeout(&actor);
-        if game.is_over() {
+        record_events_locked(&mut guard.recent_events, &events);
+        if is_over {
             finish_game_locked(&mut guard, events);
         } else {
             broadcast_game_views_locked(&guard, &events);
             arm_turn_timer_locked(Arc::downgrade(self), &mut guard);
+            maybe_trigger_bot_locked(Arc::downgrade(self), &self.compute, &mut guard);
         }
     }
 }
 
 // ----------------------------------------------------------------------
-// Internal room helpers (always called while holding RoomInner lock)
+// Internal helpers (always called while holding RoomInner lock)
 // ----------------------------------------------------------------------
+
+fn record_events_locked(buf: &mut VecDeque<String>, events: &[DomainEvent]) {
+    for ev in events {
+        if !ev.message.is_empty() {
+            if buf.len() >= MAX_RECENT_EVENTS {
+                buf.pop_front();
+            }
+            buf.push_back(ev.message.clone());
+        }
+    }
+}
 
 fn current_turn_timeout(inner: &RoomInner) -> u64 {
     inner
@@ -432,18 +680,23 @@ fn broadcast_seats(
     data: Value,
 ) {
     for seat in seats {
-        if Some(seat.handle.conn_id) == exclude_conn {
-            continue;
+        if let SeatKind::Human(handle) = &seat.kind {
+            if Some(handle.conn_id) == exclude_conn {
+                continue;
+            }
+            let _ = handle.push(event, data.clone());
         }
-        let _ = seat.handle.push(event, data.clone());
     }
 }
 
-fn maybe_auto_start_locked(weak_room: Weak<Room>, inner: &mut RoomInner) {
+fn maybe_auto_start_locked(weak_room: Weak<Room>, compute: &ComputePool, inner: &mut RoomInner) {
     if inner.status != RoomStatus::Waiting {
         return;
     }
     if inner.seats.len() < inner.factory.min_players() {
+        return;
+    }
+    if !inner.seats.iter().any(RoomSeat::is_human) {
         return;
     }
     if !inner.seats.iter().all(|s| s.ready) {
@@ -457,6 +710,7 @@ fn maybe_auto_start_locked(weak_room: Weak<Room>, inner: &mut RoomInner) {
     let turn_order = game.player_order();
     inner.active_match = Some(game);
     inner.status = RoomStatus::Playing;
+    inner.recent_events.clear();
     for seat in &mut inner.seats {
         seat.in_game = true;
     }
@@ -491,8 +745,10 @@ fn maybe_auto_start_locked(weak_room: Weak<Room>, inner: &mut RoomInner) {
             turn_order.join(", ")
         ),
     );
+    record_events_locked(&mut inner.recent_events, std::slice::from_ref(&start_event));
     broadcast_game_views_locked(inner, &[start_event]);
-    arm_turn_timer_locked(weak_room, inner);
+    arm_turn_timer_locked(weak_room.clone(), inner);
+    maybe_trigger_bot_locked(weak_room, compute, inner);
 }
 
 fn broadcast_game_views_locked(inner: &RoomInner, events: &[DomainEvent]) {
@@ -506,22 +762,25 @@ fn broadcast_game_views_locked(inner: &RoomInner, events: &[DomainEvent]) {
         .collect();
 
     for seat in &inner.seats {
-        let view = game.get_view(Some(&seat.name));
-        let _ = seat.handle.push(
-            "game.state",
-            json!({
-                "room_id": inner.room_id,
-                "game": inner.factory.name(),
-                "view": view,
-                "events": serialized_events,
-                "turn_timeout_sec": timeout,
-            }),
-        );
+        if let SeatKind::Human(handle) = &seat.kind {
+            let view = game.get_view(Some(&seat.name));
+            let _ = handle.push(
+                "game.state",
+                json!({
+                    "room_id": inner.room_id,
+                    "game": inner.factory.name(),
+                    "view": view,
+                    "events": serialized_events,
+                    "turn_timeout_sec": timeout,
+                }),
+            );
+        }
     }
 }
 
 fn finish_game_locked(inner: &mut RoomInner, events: Vec<DomainEvent>) {
     cancel_timer_locked(inner);
+    cancel_bot_task_locked(inner);
     broadcast_game_views_locked(inner, &events);
     let result = inner
         .active_match
@@ -550,9 +809,11 @@ fn finish_game_locked(inner: &mut RoomInner, events: Vec<DomainEvent>) {
 
     inner.status = RoomStatus::Waiting;
     inner.active_match = None;
+    inner.recent_events.clear();
     for seat in &mut inner.seats {
         seat.in_game = false;
-        seat.ready = false;
+        // Bots remain automatically ready for quick rematches; humans reset to unready
+        seat.ready = seat.is_bot();
     }
 
     let summary = build_room_summary(inner);
@@ -574,6 +835,60 @@ fn cancel_timer_locked(inner: &mut RoomInner) {
     }
 }
 
+fn cancel_bot_task_locked(inner: &mut RoomInner) {
+    inner.bot_gen = inner.bot_gen.wrapping_add(1);
+    if let Some(handle) = inner.bot_task.take() {
+        handle.abort();
+    }
+}
+
+/// Phase 1 + Phase 2 of lock-free bot dispatch: extract context under lock, spawn decision off-lock.
+fn maybe_trigger_bot_locked(weak_room: Weak<Room>, compute: &ComputePool, inner: &mut RoomInner) {
+    cancel_bot_task_locked(inner);
+    if inner.status != RoomStatus::Playing {
+        return;
+    }
+    let Some(game) = inner.active_match.as_ref() else {
+        return;
+    };
+    if game.is_over() {
+        return;
+    }
+    let Some(actor) = game.current_actors().into_iter().next() else {
+        return;
+    };
+
+    let Some(agent) = inner.seats.iter().find_map(|s| {
+        if s.name == actor {
+            if let SeatKind::Bot { agent, .. } = &s.kind {
+                return Some(agent.clone());
+            }
+        }
+        None
+    }) else {
+        return; // Current actor is a human player
+    };
+
+    let ctx = BotTurnContext {
+        bot_name: actor.clone(),
+        game_name: inner.factory.name().to_string(),
+        view: game.get_view(Some(&actor)),
+        legal_actions: game.legal_actions(&actor),
+        recent_events: inner.recent_events.iter().cloned().collect(),
+    };
+    let expected_gen = inner.bot_gen;
+    let pool = compute.clone();
+
+    inner.bot_task = Some(tokio::spawn(async move {
+        // Brief pacing pause so human players can follow bot moves cleanly
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let decision = agent.decide(ctx, &pool).await;
+        if let Some(room) = weak_room.upgrade() {
+            room.commit_bot_decision(expected_gen, actor, decision).await;
+        }
+    }));
+}
+
 fn arm_turn_timer_locked(weak_room: Weak<Room>, inner: &mut RoomInner) {
     cancel_timer_locked(inner);
     let timeout = current_turn_timeout(inner);
@@ -587,11 +902,14 @@ fn arm_turn_timer_locked(weak_room: Weak<Room>, inner: &mut RoomInner) {
     else {
         return;
     };
-    let actor_handle = inner
-        .seats
-        .iter()
-        .find(|s| s.name == actor)
-        .map(|s| s.handle.clone());
+    let actor_handle = inner.seats.iter().find_map(|s| {
+        if s.name == actor {
+            if let SeatKind::Human(h) = &s.kind {
+                return Some(h.clone());
+            }
+        }
+        None
+    });
     let expected_gen = inner.timer_gen;
 
     inner.timer_task = Some(tokio::spawn(async move {

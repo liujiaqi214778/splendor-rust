@@ -10,9 +10,54 @@ from .renderers import (
     CommandParseError,
     GameRenderer,
     RENDERER_REGISTRY,
+    render_bot_list,
     render_lobby_overview,
     render_room_detail,
 )
+
+_COMMAND_HELP: Dict[str, str] = {
+    "refresh": "Usage: refresh | ls\n  Fetch and print the latest online players and rooms list.",
+    "ls": "Usage: refresh | ls\n  Fetch and print the latest online players and rooms list.",
+    "players": "Usage: refresh | ls\n  Fetch and print the latest online players and rooms list.",
+    "rooms": "Usage: refresh | ls\n  Fetch and print the latest online players and rooms list.",
+    "groups": "Usage: refresh | ls\n  Fetch and print the latest online players and rooms list.",
+    "create": "Usage: create [game_name]\n  Create a new waiting room and auto-join it (default game: Splendor).",
+    "join": "Usage: join <room_id> | cd <room_id>\n  Join a waiting room by ID. Use 'cd ..' or 'join -1' to return to lobby.",
+    "cd": "Usage: join <room_id> | cd <room_id>\n  Join a waiting room by ID. Use 'cd ..' or 'join -1' to return to lobby.",
+    "info": "Usage: info [room_id]\n  Show seats, bots, settings, and ready statuses of a room (defaults to current room).",
+    "ginfo": "Usage: info [room_id]\n  Show seats, bots, settings, and ready statuses of a room (defaults to current room).",
+    "set": "Usage: set [key value] | set <k1>=<v1> ...\n  View or modify pre-game room settings.\n  Examples: 'set', 'set timeout 60', 'set timeout off', 'set target_score 20'.",
+    "config": "Usage: set [key value] | set <k1>=<v1> ...\n  View or modify pre-game room settings.",
+    "bot": "Usage:\n  bot list              List all server-supported bots (<id, bot_name>)\n  bot add <id|name>     Add a bot to the current waiting room (auto-ready)\n  bot rm [bot_name]     Remove a bot by name (or remove the last added bot)",
+    "ready": "Usage: ready\n  Toggle READY / WAITING status in your current room. Match starts when all seated players are ready.",
+    "leave": "Usage: leave | quit\n  Leave the current room back to lobby (in-game: forfeits match and returns to lobby).",
+    "quit": "Usage: leave | quit\n  Leave the current room back to lobby (in-game: forfeits match and returns to lobby).",
+    "chat": "Usage: chat <message>\n  Broadcast a chat message to your current room (or lobby if not in a room).",
+    "say": "Usage: chat <message>\n  Broadcast a chat message to your current room (or lobby if not in a room).",
+    "send": "Usage: send <username> <message>\n  Send a private whisper message to an online player.",
+    "whisper": "Usage: send <username> <message>\n  Send a private whisper message to an online player.",
+    "w": "Usage: send <username> <message>\n  Send a private whisper message to an online player.",
+    "exit": "Usage: exit\n  Disconnect from the server and exit the client.",
+    "help": "Usage: help | <cmd> -h\n  Show command reference.",
+    "h": "Usage: help | <cmd> -h\n  Show command reference.",
+    "take": "Usage: take <c1> <c2> <c3> | take <c> <c>\n  Take 3 distinct gems or 2 identical gems (needs >=4 in bank). Colors: w u g r b.",
+    "t": "Usage: take <c1> <c2> <c3> | take <c> <c>\n  Take 3 distinct gems or 2 identical gems (needs >=4 in bank). Colors: w u g r b.",
+    "buy": "Usage: buy <tier 1-3> <slot 1-4>\n  Purchase a face-up development card using gems, permanent bonuses, and gold.",
+    "b": "Usage: buy <tier 1-3> <slot 1-4>\n  Purchase a face-up development card using gems, permanent bonuses, and gold.",
+    "reserve": "Usage: reserve <tier 1-3> [slot 1-4]\n  Reserve a face-up card (or omit slot to blind-draw from deck) and gain 1 Gold (Y).",
+    "res": "Usage: reserve <tier 1-3> [slot 1-4]\n  Reserve a face-up card (or omit slot to blind-draw from deck) and gain 1 Gold (Y).",
+    "u": "Usage: reserve <tier 1-3> [slot 1-4]\n  Reserve a face-up card (or omit slot to blind-draw from deck) and gain 1 Gold (Y).",
+    "redeem": "Usage: redeem [1-3]\n  Purchase one of your reserved cards (default index: 1).",
+    "r": "Usage: redeem [1-3]\n  Purchase one of your reserved cards (default index: 1).",
+    "discard": "Usage: discard <c1> [c2...]\n  Discard excess tokens down to 10 during DISCARD_GEMS phase. Colors: w u g r b y.",
+    "d": "Usage: discard <c1> [c2...]\n  Discard excess tokens down to 10 during DISCARD_GEMS phase. Colors: w u g r b y.",
+    "noble": "Usage: noble <index>\n  Choose which visiting noble to claim during CHOOSE_NOBLE phase.",
+    "n": "Usage: noble <index>\n  Choose which visiting noble to claim during CHOOSE_NOBLE phase.",
+    "pass": "Usage: pass\n  Pass your turn without taking an action.",
+    "p": "Usage: pass\n  Pass your turn without taking an action.",
+    "board": "Usage: board\n  Re-render the current game board.",
+    "show": "Usage: board\n  Re-render the current game board.",
+}
 
 
 class BoardGameCLI:
@@ -127,6 +172,15 @@ class BoardGameCLI:
         cmd = tokens[0].lower()
         args = tokens[1:]
 
+        # Universal per-command help: `<cmd> -h` or `<cmd> --help`
+        if any(a in ("-h", "--help") for a in args):
+            msg = _COMMAND_HELP.get(cmd)
+            if msg:
+                print(msg)
+            else:
+                print(f"No help entry for '{cmd}'. Type 'help' to list all commands.")
+            return
+
         try:
             # Global commands across all modes
             if cmd in ("help", "h", "?"):
@@ -238,6 +292,10 @@ class BoardGameCLI:
             await self._handle_room_config(args)
             return
 
+        if cmd == "bot":
+            await self._handle_bot_command(args)
+            return
+
         if cmd in ("info", "ginfo"):
             payload: Dict[str, Any] = {}
             if args:
@@ -292,6 +350,34 @@ class BoardGameCLI:
         self._sync_room(res["room"])
         print(render_room_detail(res["room"]))
 
+    async def _handle_bot_command(self, args: List[str]) -> None:
+        if not args:
+            print(_COMMAND_HELP["bot"])
+            return
+        sub = args[0].lower()
+        if sub in ("list", "ls"):
+            data = await self.net.request("bot.list")
+            print(render_bot_list(data))
+            return
+        if sub == "add":
+            if len(args) < 2:
+                print("Usage: bot add <id|name>  (run 'bot list' first)")
+                return
+            res = await self.net.request("room.bot_add", {"target": args[1]})
+            self._sync_room(res["room"])
+            print(f"Added bot {res.get('bot_name')} ({res.get('model')}).")
+            if self.active_game is None:
+                print(render_room_detail(res["room"]))
+            return
+        if sub in ("rm", "remove", "del"):
+            payload: Dict[str, Any] = {"name": args[1]} if len(args) >= 2 else {}
+            res = await self.net.request("room.bot_remove", payload)
+            self._sync_room(res["room"])
+            print(f"Removed bot {res.get('removed')}.")
+            print(render_room_detail(res["room"]))
+            return
+        print(f"Unknown bot subcommand '{args[0]}'. Run 'bot -h' for usage.")
+
     async def _leave_current_room(self) -> None:
         res = await self.net.request("room.leave")
         self._clear_room_and_game()
@@ -305,12 +391,15 @@ class BoardGameCLI:
         print(
             "\n".join(
                 [
-                    "Lobby & Room Commands:",
+                    "Lobby & Room Commands (append '-h' to any command for detailed usage):",
                     "  refresh / ls           Show online players and rooms",
                     "  create [game]          Create and join a new room (default: Splendor)",
                     "  join / cd <room_id>    Join a waiting room",
                     "  info [room_id]         Show seats, settings, and ready status of a room",
                     "  set [key value]        View or change room settings before game (e.g. 'set timeout 60')",
+                    "  bot list               List available bots (<id, bot_name>) discovered by server",
+                    "  bot add <id|name>      Add a bot to the current waiting room",
+                    "  bot rm [bot_name]      Remove a bot from the current waiting room",
                     "  ready                  Toggle ready status (game starts when all ready)",
                     "  leave / quit           Leave current room back to lobby",
                     "  chat <msg>             Chat in current room (or lobby)",

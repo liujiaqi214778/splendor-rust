@@ -12,8 +12,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::net::NetworkClient;
 use crate::render::{
-    lobby_help, parse_splendor_command, render_lobby, render_room_detail, render_splendor_board,
-    splendor_help,
+    command_help, lobby_help, parse_splendor_command, render_bot_list, render_lobby,
+    render_room_detail, render_splendor_board, splendor_help,
 };
 
 #[derive(Debug, Parser)]
@@ -307,6 +307,16 @@ async fn handle_user_line(net: &NetworkClient, state: &mut CliState, line: &str)
     let cmd = tokens[0].to_lowercase();
     let args = &tokens[1..];
 
+    // Universal per-command help: `<cmd> -h` or `<cmd> --help`
+    if args.iter().any(|&a| a == "-h" || a == "--help") {
+        if let Some(msg) = command_help(&cmd) {
+            println!("{msg}");
+        } else {
+            println!("No help entry for '{cmd}'. Type 'help' to list all commands.");
+        }
+        return false;
+    }
+
     // Global commands
     match cmd.as_str() {
         "help" | "h" | "?" => {
@@ -430,6 +440,9 @@ async fn handle_user_line(net: &NetworkClient, state: &mut CliState, line: &str)
         "set" | "config" => {
             handle_room_config_cmd(net, state, args).await;
         }
+        "bot" => {
+            handle_bot_cmd(net, state, args).await;
+        }
         "info" | "ginfo" => {
             let payload = if let Some(raw) = args.first() {
                 match raw.parse::<u32>() {
@@ -530,5 +543,60 @@ async fn handle_room_config_cmd(net: &NetworkClient, state: &mut CliState, args:
             println!("{}", render_room_detail(&res["room"]));
         }
         Err(e) => println!("[Rejected] {e}"),
+    }
+}
+
+async fn handle_bot_cmd(net: &NetworkClient, state: &mut CliState, args: &[&str]) {
+    if args.is_empty() {
+        if let Some(msg) = command_help("bot") {
+            println!("{msg}");
+        }
+        return;
+    }
+    match args[0].to_lowercase().as_str() {
+        "list" | "ls" => match net.request("bot.list", json!({})).await {
+            Ok(data) => println!("{}", render_bot_list(&data)),
+            Err(e) => println!("[Rejected] {e}"),
+        },
+        "add" => {
+            if args.len() < 2 {
+                println!("Usage: bot add <id|name>  (run 'bot list' first)");
+                return;
+            }
+            match net
+                .request("room.bot_add", json!({ "target": args[1] }))
+                .await
+            {
+                Ok(res) => {
+                    state.sync_room(res["room"].clone());
+                    let bname = res["bot_name"].as_str().unwrap_or("Bot");
+                    let model = res["model"].as_str().unwrap_or("?");
+                    println!("Added bot {bname} ({model}).");
+                    if state.active_game.is_none() {
+                        println!("{}", render_room_detail(&res["room"]));
+                    }
+                }
+                Err(e) => println!("[Rejected] {e}"),
+            }
+        }
+        "rm" | "remove" | "del" => {
+            let payload = if args.len() >= 2 {
+                json!({ "name": args[1] })
+            } else {
+                json!({})
+            };
+            match net.request("room.bot_remove", payload).await {
+                Ok(res) => {
+                    state.sync_room(res["room"].clone());
+                    let removed = res["removed"].as_str().unwrap_or("Bot");
+                    println!("Removed bot {removed}.");
+                    println!("{}", render_room_detail(&res["room"]));
+                }
+                Err(e) => println!("[Rejected] {e}"),
+            }
+        }
+        _ => {
+            println!("Unknown bot subcommand '{}'. Run 'bot -h' for usage.", args[0]);
+        }
     }
 }

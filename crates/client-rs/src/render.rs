@@ -182,9 +182,57 @@ pub fn render_room_detail(room: &Value) -> String {
             } else {
                 "\x1b[33m[WAITING]\x1b[0m"
             };
-            lines.push(box_line(&format!("  Seat {}: {name:<16} {badge}", idx + 1), w));
+            let bot_tag = if p["is_bot"].as_bool().unwrap_or(false) {
+                let model = p["bot_model"].as_str().unwrap_or("bot");
+                format!(" \x1b[36m[BOT: {model}]\x1b[0m")
+            } else {
+                String::new()
+            };
+            lines.push(box_line(
+                &format!("  Seat {}: {name:<16} {badge}{bot_tag}", idx + 1),
+                w,
+            ));
         }
     }
+    lines.push(box_divider(w, '-'));
+    lines.join("\n")
+}
+
+pub fn render_bot_list(data: &Value) -> String {
+    let w = 88;
+    let bots = data["bots"].as_array().cloned().unwrap_or_default();
+    let online = data["ollama_online"].as_bool().unwrap_or(false);
+    let url = data["ollama_url"].as_str().unwrap_or("http://127.0.0.1:11434");
+    let status_badge = if online {
+        "\x1b[32;1mONLINE\x1b[0m"
+    } else {
+        "\x1b[33mOFFLINE\x1b[0m"
+    };
+
+    let mut lines = vec![
+        box_divider(w, '-'),
+        box_line(
+            &format!("Available Bots  |  Ollama ({url}): {status_badge}"),
+            w,
+        ),
+        box_divider(w, '-'),
+        box_line(&format!("  {:<4} {:<24} {}", "ID", "BOT NAME", "DESCRIPTION"), w),
+    ];
+    for b in &bots {
+        let id = b["id"].as_u64().unwrap_or(0);
+        let name = b["name"].as_str().unwrap_or("?");
+        let desc = b["description"].as_str().unwrap_or("");
+        lines.push(box_line(&format!("  {id:<4} {name:<24} {desc}"), w));
+    }
+    if let Some(notice) = data["notice"].as_str() {
+        lines.push(box_divider(w, '-'));
+        lines.push(box_line(&format!("Note: {notice}"), w));
+    }
+    lines.push(box_divider(w, '-'));
+    lines.push(box_line(
+        "Use 'bot add <id|name>' inside a waiting room (e.g. 'bot add 0' or 'bot add 1').",
+        w,
+    ));
     lines.push(box_divider(w, '-'));
     lines.join("\n")
 }
@@ -505,15 +553,76 @@ pub fn splendor_help() -> &'static str {
 }
 
 pub fn lobby_help() -> &'static str {
-    "Lobby & Room Commands:\n\
+    "Lobby & Room Commands (append '-h' to any command for detailed usage):\n\
   refresh / ls           Show online players and rooms\n\
   create [game]          Create and join a new room (default: Splendor)\n\
   join / cd <room_id>    Join a waiting room ('cd ..' leaves room)\n\
   info [room_id]         Show seats, settings, and ready status of a room\n\
   set [key value]        View or change room settings before game (e.g. 'set timeout 60')\n\
+  bot list               List available bots (<id, bot_name>) discovered by server\n\
+  bot add <id|name>      Add a bot to the current waiting room\n\
+  bot rm [bot_name]      Remove a bot from the current waiting room\n\
   ready                  Toggle ready status (game starts when all ready)\n\
   leave / quit           Leave current room back to lobby\n\
   chat <msg>             Chat in current room (or lobby)\n\
   send <user> <msg>      Send private message to an online player\n\
   exit                   Disconnect and quit client"
+}
+
+pub fn command_help(cmd: &str) -> Option<&'static str> {
+    match cmd.to_lowercase().as_str() {
+        "refresh" | "ls" | "players" | "rooms" | "groups" => Some(
+            "Usage: refresh | ls\n  Fetch and print the latest online players and rooms list.",
+        ),
+        "create" => Some(
+            "Usage: create [game_name]\n  Create a new waiting room and auto-join it (default game: Splendor).",
+        ),
+        "join" | "cd" => Some(
+            "Usage: join <room_id> | cd <room_id>\n  Join a waiting room by ID. Use 'cd ..' or 'join -1' to return to lobby.",
+        ),
+        "info" | "ginfo" => Some(
+            "Usage: info [room_id]\n  Show seats, bots, settings, and ready statuses of a room (defaults to current room).",
+        ),
+        "set" | "config" => Some(
+            "Usage: set [key value] | set <k1>=<v1> ...\n  View or modify pre-game room settings.\n  Examples: 'set' (list), 'set timeout 60', 'set timeout off', 'set target_score 20'.",
+        ),
+        "bot" => Some(
+            "Usage:\n  bot list              List all server-supported bots (<id, bot_name>)\n  bot add <id|name>     Add a bot to the current waiting room (auto-ready)\n  bot rm [bot_name]     Remove a bot by name (or remove the last added bot)",
+        ),
+        "ready" => Some(
+            "Usage: ready\n  Toggle READY / WAITING status in your current room. Match starts when all seated players are ready.",
+        ),
+        "leave" | "quit" => Some(
+            "Usage: leave | quit\n  Leave the current room back to lobby (in-game: forfeits match and returns to lobby).",
+        ),
+        "chat" | "say" => Some(
+            "Usage: chat <message>\n  Broadcast a chat message to your current room (or lobby if not in a room).",
+        ),
+        "send" | "whisper" | "w" => Some(
+            "Usage: send <username> <message>\n  Send a private whisper message to an online player.",
+        ),
+        "exit" => Some("Usage: exit\n  Disconnect from the server and exit the client."),
+        "help" | "h" | "?" => Some("Usage: help | <cmd> -h\n  Show command reference."),
+        "take" | "t" => Some(
+            "Usage: take <c1> <c2> <c3> | take <c> <c>\n  Take 3 distinct gems or 2 identical gems (needs >=4 in bank). Colors: w u g r b.",
+        ),
+        "buy" | "b" => Some(
+            "Usage: buy <tier 1-3> <slot 1-4>\n  Purchase a face-up development card using gems, permanent bonuses, and gold.",
+        ),
+        "reserve" | "res" | "u" => Some(
+            "Usage: reserve <tier 1-3> [slot 1-4]\n  Reserve a face-up card (or omit slot to blind-draw from deck) and gain 1 Gold (Y).",
+        ),
+        "redeem" | "r" => Some(
+            "Usage: redeem [1-3]\n  Purchase one of your reserved cards (default index: 1).",
+        ),
+        "discard" | "d" => Some(
+            "Usage: discard <c1> [c2...]\n  Discard excess tokens down to 10 during DISCARD_GEMS phase. Colors: w u g r b y.",
+        ),
+        "noble" | "n" => Some(
+            "Usage: noble <index>\n  Choose which visiting noble to claim during CHOOSE_NOBLE phase.",
+        ),
+        "pass" | "p" => Some("Usage: pass\n  Pass your turn without taking an action."),
+        "board" | "show" => Some("Usage: board\n  Re-render the current game board."),
+        _ => None,
+    }
 }

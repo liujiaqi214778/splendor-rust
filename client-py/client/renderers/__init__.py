@@ -4,6 +4,7 @@ from .base import (
     CommandParseError,
     GameRenderer,
     RENDERER_REGISTRY,
+    render_bot_list,
     render_lobby_overview,
     render_room_detail,
 )
@@ -13,6 +14,7 @@ __all__ = [
     "CommandParseError",
     "GameRenderer",
     "RENDERER_REGISTRY",
+    "render_bot_list",
     "render_lobby_overview",
     "render_room_detail",
 ]

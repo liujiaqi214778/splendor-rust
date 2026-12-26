@@ -154,6 +154,42 @@ def render_room_detail(room: Dict[str, Any], width: int = 88) -> str:
     else:
         for idx, p in enumerate(players, 1):
             badge = "\033[32;1m[READY]\033[0m" if p.get("ready") else "\033[33m[WAITING]\033[0m"
-            lines.append(box_line(f"  Seat {idx}: {p['name']:<16} {badge}", width))
+            bot_tag = (
+                f" \033[36m[BOT: {p.get('bot_model') or 'bot'}]\033[0m"
+                if p.get("is_bot")
+                else ""
+            )
+            lines.append(box_line(f"  Seat {idx}: {p['name']:<16} {badge}{bot_tag}", width))
+    lines.append(box_divider(width, "-"))
+    return "\n".join(lines)
+
+
+def render_bot_list(data: Dict[str, Any], width: int = 88) -> str:
+    """Render server-discovered bots (<id, bot_name>) and Ollama status."""
+    bots = data.get("bots") or []
+    online = bool(data.get("ollama_online"))
+    url = data.get("ollama_url") or "http://127.0.0.1:11434"
+    status_badge = "\033[32;1mONLINE\033[0m" if online else "\033[33mOFFLINE\033[0m"
+    lines = [
+        box_divider(width, "-"),
+        box_line(f"Available Bots  |  Ollama ({url}): {status_badge}", width),
+        box_divider(width, "-"),
+        box_line(f"  {'ID':<4} {'BOT NAME':<24} DESCRIPTION", width),
+    ]
+    for b in bots:
+        bid = b.get("id", 0)
+        bname = b.get("name", "?")
+        desc = b.get("description", "")
+        lines.append(box_line(f"  {bid:<4} {bname:<24} {desc}", width))
+    if data.get("notice"):
+        lines.append(box_divider(width, "-"))
+        lines.append(box_line(f"Note: {data['notice']}", width))
+    lines.append(box_divider(width, "-"))
+    lines.append(
+        box_line(
+            "Use 'bot add <id|name>' inside a waiting room (e.g. 'bot add 0' or 'bot add 1').",
+            width,
+        )
+    )
     lines.append(box_divider(width, "-"))
     return "\n".join(lines)

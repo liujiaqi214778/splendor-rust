@@ -12,7 +12,7 @@ use rand::seq::SliceRandom;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::base::{DomainEvent, GameFactory, GameMatch, RuleError};
+use crate::base::{DomainEvent, GameFactory, GameMatch, LegalAction, RuleError};
 use crate::compute::ComputePool;
 pub use models::{
     COLOR_CODES, COLOR_NAMES, Card, DEFAULT_WINNING_SCORE, MAX_RESERVED, MAX_TOKENS, NUM_COLORS,
@@ -851,6 +851,174 @@ impl GameMatch for SplendorMatch {
             .unwrap_or_default()
     }
 
+    fn legal_actions(&self, player_id: &str) -> Vec<LegalAction> {
+        if self.state.is_over || self.state.current_player_id() != Some(player_id) {
+            return Vec::new();
+        }
+        let Some(player) = self.state.players.get(player_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+
+        match self.state.phase {
+            TurnPhase::DiscardGems => {
+                // Allow discarding 1 token at a time (simple, unambiguous, <= 6 choices)
+                for c in 0..NUM_COLORS {
+                    if player.gems[c] > 0 {
+                        let code = COLOR_CODES[c];
+                        out.push(LegalAction {
+                            action: json!({"type": "discard_gems", "colors": [code.to_lowercase()]}),
+                            label: format!("discard 1 {code} gem (currently hold {})", player.gems[c]),
+                        });
+                    }
+                }
+                if player.gold > 0 {
+                    out.push(LegalAction {
+                        action: json!({"type": "discard_gems", "colors": ["y"]}),
+                        label: format!("discard 1 Y gold (currently hold {})", player.gold),
+                    });
+                }
+                return out;
+            }
+            TurnPhase::ChooseNoble => {
+                for &idx in &self.state.eligible_nobles {
+                    if let Some(n) = self.state.nobles.get(idx) {
+                        out.push(LegalAction {
+                            action: json!({"type": "choose_noble", "index": idx + 1}),
+                            label: format!("claim Noble #{} ({}, +{}pt)", idx + 1, n.id, n.points),
+                        });
+                    }
+                }
+                return out;
+            }
+            TurnPhase::Main => {}
+        }
+
+        // 1. Buy affordable reserved cards
+        for (idx, res) in player.reserved.iter().enumerate() {
+            if let Ok((paid_gems, paid_gold)) = compute_payment(player, &res.card) {
+                let pay_desc = format_payment_brief(&paid_gems, paid_gold);
+                out.push(LegalAction {
+                    action: json!({"type": "buy_reserved", "index": idx + 1}),
+                    label: format!(
+                        "redeem R{} (Tier-{} {} +{}pt, pay {pay_desc})",
+                        idx + 1,
+                        res.card.tier,
+                        COLOR_CODES[res.card.bonus],
+                        res.card.points
+                    ),
+                });
+            }
+        }
+
+        // 2. Buy affordable board cards (Tier 3 -> 1)
+        for tier in (1usize..=3usize).rev() {
+            let tier_idx = tier - 1;
+            for (slot_idx, card) in self.state.board[tier_idx].iter().enumerate() {
+                if let Ok((paid_gems, paid_gold)) = compute_payment(player, card) {
+                    let pay_desc = format_payment_brief(&paid_gems, paid_gold);
+                    out.push(LegalAction {
+                        action: json!({"type": "buy_board", "tier": tier, "slot": slot_idx + 1}),
+                        label: format!(
+                            "buy Tier-{tier} #{} ({} +{}pt, pay {pay_desc})",
+                            slot_idx + 1,
+                            COLOR_CODES[card.bonus],
+                            card.points
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 3. Take 3 distinct gems (or all available piles if < 3)
+        let avail: Vec<usize> = (0..NUM_COLORS)
+            .filter(|&c| self.state.bank_gems[c] > 0)
+            .collect();
+        if avail.len() >= 3 {
+            for i in 0..avail.len() {
+                for j in (i + 1)..avail.len() {
+                    for k in (j + 1)..avail.len() {
+                        let (a, b, c) = (avail[i], avail[j], avail[k]);
+                        out.push(LegalAction {
+                            action: json!({
+                                "type": "take_gems",
+                                "colors": [
+                                    COLOR_CODES[a].to_lowercase(),
+                                    COLOR_CODES[b].to_lowercase(),
+                                    COLOR_CODES[c].to_lowercase(),
+                                ]
+                            }),
+                            label: format!(
+                                "take {} {} {}",
+                                COLOR_CODES[a], COLOR_CODES[b], COLOR_CODES[c]
+                            ),
+                        });
+                    }
+                }
+            }
+        } else if !avail.is_empty() {
+            let codes_low: Vec<String> = avail
+                .iter()
+                .map(|&c| COLOR_CODES[c].to_lowercase())
+                .collect();
+            let codes_hi: Vec<&str> = avail.iter().map(|&c| COLOR_CODES[c]).collect();
+            out.push(LegalAction {
+                action: json!({"type": "take_gems", "colors": codes_low}),
+                label: format!("take {}", codes_hi.join(" ")),
+            });
+        }
+
+        // 4. Take 2 identical gems (bank >= 4)
+        for c in 0..NUM_COLORS {
+            if self.state.bank_gems[c] >= 4 {
+                let low = COLOR_CODES[c].to_lowercase();
+                out.push(LegalAction {
+                    action: json!({"type": "take_gems", "colors": [low, low]}),
+                    label: format!("take {} {} (2 identical)", COLOR_CODES[c], COLOR_CODES[c]),
+                });
+            }
+        }
+
+        // 5. Reserve face-up board cards or blind-draw from deck (if reserved < 3)
+        if player.reserved.len() < MAX_RESERVED {
+            let gold_suffix = if self.state.bank_gold > 0 {
+                ", +1 Gold"
+            } else {
+                ""
+            };
+            for tier in (1usize..=3usize).rev() {
+                let tier_idx = tier - 1;
+                for (slot_idx, card) in self.state.board[tier_idx].iter().enumerate() {
+                    out.push(LegalAction {
+                        action: json!({"type": "reserve", "tier": tier, "slot": slot_idx + 1}),
+                        label: format!(
+                            "reserve Tier-{tier} #{} ({} +{}pt{gold_suffix})",
+                            slot_idx + 1,
+                            COLOR_CODES[card.bonus],
+                            card.points
+                        ),
+                    });
+                }
+                if !self.state.decks[tier_idx].is_empty() {
+                    out.push(LegalAction {
+                        action: json!({"type": "reserve", "tier": tier, "slot": null}),
+                        label: format!("reserve blind Tier-{tier} deck card{gold_suffix}"),
+                    });
+                }
+            }
+        }
+
+        // 6. Pass (always valid fallback if no other moves)
+        if out.is_empty() {
+            out.push(LegalAction {
+                action: json!({"type": "pass"}),
+                label: "pass turn".to_string(),
+            });
+        }
+
+        out
+    }
+
     fn apply_action<'a>(
         &'a mut self,
         player_id: &'a str,
@@ -1095,6 +1263,23 @@ impl GameMatch for SplendorMatch {
     }
 }
 
+fn format_payment_brief(paid_gems: &[u32; NUM_COLORS], paid_gold: u32) -> String {
+    let mut parts = Vec::new();
+    for c in 0..NUM_COLORS {
+        if paid_gems[c] > 0 {
+            parts.push(format!("{}{}", paid_gems[c], COLOR_CODES[c]));
+        }
+    }
+    if paid_gold > 0 {
+        parts.push(format!("{paid_gold}Y"));
+    }
+    if parts.is_empty() {
+        "FREE".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 fn compute_payment(player: &PlayerState, card: &Card) -> Result<([u32; NUM_COLORS], u32), RuleError> {
     let mut paid_gems = [0u32; NUM_COLORS];
     let mut gold_needed = 0u32;
@@ -1297,5 +1482,21 @@ mod tests {
         assert!(m.state.is_over);
         let res = m.get_result().unwrap();
         assert_eq!(res["winners"], json!([p2_id]));
+    }
+
+    #[test]
+    fn test_legal_actions_are_all_executable() {
+        let m = SplendorMatch::setup(&players(&["alice", "bob"]), Some(123), &BTreeMap::new())
+            .unwrap();
+        let actor = m.state.current_player_id().unwrap().to_string();
+        let actions = m.legal_actions(&actor);
+        assert!(actions.len() >= 15);
+        for la in actions {
+            let mut copy = SplendorMatch {
+                state: m.state.clone(),
+            };
+            copy.apply_action_sync(&actor, &la.action)
+                .unwrap_or_else(|e| panic!("Legal action '{}' failed: {e}", la.label));
+        }
     }
 }

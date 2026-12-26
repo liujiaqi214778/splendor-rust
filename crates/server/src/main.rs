@@ -2,10 +2,12 @@
 
 use std::io::IsTerminal;
 use std::sync::Arc;
+use std::time::Duration;
 
 use boardgame_engine::ComputePool;
 use boardgame_protocol::DEFAULT_PORT;
 use boardgame_server::GameServer;
+use boardgame_server::bot::BotCatalog;
 use boardgame_server::lobby::LobbyManager;
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -37,6 +39,14 @@ struct Args {
     /// Number of dedicated worker threads in the ComputePool for heavy game logic
     #[arg(long)]
     cpu_threads: Option<usize>,
+
+    /// Ollama HTTP server URL for local LLM bot discovery and inference
+    #[arg(long, default_value = "http://127.0.0.1:11434")]
+    ollama_url: String,
+
+    /// Timeout in seconds for each Ollama LLM bot decision before heuristic fallback
+    #[arg(long, default_value_t = 30)]
+    ollama_timeout: u64,
 }
 
 #[tokio::main]
@@ -54,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(n) => ComputePool::new(n)?,
         None => ComputePool::default_sized(),
     };
+    let bot_catalog = BotCatalog::new(args.ollama_url, Duration::from_secs(args.ollama_timeout));
     let lobby = LobbyManager::new(
         args.max_players,
         30,
@@ -61,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Splendor",
         args.turn_timeout,
         compute,
+        bot_catalog,
     );
     let server = Arc::new(GameServer::new(lobby));
 

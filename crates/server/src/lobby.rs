@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing::info;
 
+use crate::bot::BotCatalog;
 use crate::room::Room;
 use crate::session::ClientHandle;
 
@@ -39,6 +40,7 @@ pub struct LobbyManager {
     turn_timeout_override: Option<u64>,
     registry: GameRegistry,
     compute: ComputePool,
+    bot_catalog: BotCatalog,
     started_at: Instant,
     inner: Mutex<LobbyInner>,
 }
@@ -51,6 +53,7 @@ impl LobbyManager {
         default_game: &str,
         turn_timeout_override: Option<u64>,
         compute: ComputePool,
+        bot_catalog: BotCatalog,
     ) -> Arc<Self> {
         let registry = GameRegistry::with_builtin_games();
         let mut rooms = BTreeMap::new();
@@ -76,6 +79,7 @@ impl LobbyManager {
             turn_timeout_override,
             registry,
             compute,
+            bot_catalog,
             started_at: Instant::now(),
             inner: Mutex::new(LobbyInner {
                 players: HashMap::new(),
@@ -91,6 +95,10 @@ impl LobbyManager {
 
     pub fn compute_pool(&self) -> &ComputePool {
         &self.compute
+    }
+
+    pub fn bot_catalog(&self) -> &BotCatalog {
+        &self.bot_catalog
     }
 
     pub async fn lobby_snapshot(&self) -> Value {
@@ -193,6 +201,9 @@ impl LobbyManager {
             "room.info" => self.handle_room_info(&name, handle, req_id, obj).await,
             "room.config" => self.handle_room_config(&name, handle, req_id, obj).await,
             "room.ready" => self.handle_room_ready(&name, handle, req_id).await,
+            "bot.list" => self.handle_bot_list(handle, req_id).await,
+            "room.bot_add" => self.handle_room_bot_add(&name, handle, req_id, obj).await,
+            "room.bot_remove" => self.handle_room_bot_remove(&name, handle, req_id, obj).await,
             "game.action" => self.handle_game_action(&name, handle, req_id, obj).await,
             "chat.send" => self.handle_chat(&name, handle, req_id, obj).await,
             _ => {
@@ -542,6 +553,89 @@ impl LobbyManager {
         match room.toggle_ready(name).await {
             Ok((ready, summary)) => {
                 handle.reply(req_id, json!({ "ready": ready, "room": summary }));
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_bot_list(&self, handle: &ClientHandle, req_id: &str) {
+        let snap = self.bot_catalog.list_available().await;
+        handle.reply(
+            req_id,
+            serde_json::to_value(snap).unwrap_or_else(|_| json!({"bots": []})),
+        );
+    }
+
+    async fn handle_room_bot_add(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let Some(room) = self.current_room_of(name).await else {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "Join a room before adding a bot");
+            return;
+        };
+        let target = match data.get("target") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => {
+                handle.reply_error(
+                    req_id,
+                    ERR_INVALID_REQ,
+                    "Specify 'target' (bot id or name; run `bot list` first)",
+                );
+                return;
+            }
+        };
+
+        let (entry, agent) = match self.bot_catalog.create_bot(&target).await {
+            Ok(pair) => pair,
+            Err(msg) => {
+                handle.reply_error(req_id, ERR_NOT_FOUND, msg);
+                return;
+            }
+        };
+
+        match room
+            .add_bot(name, handle.conn_id, entry.clone(), agent)
+            .await
+        {
+            Ok((bot_name, summary)) => {
+                handle.reply(
+                    req_id,
+                    json!({
+                        "bot_name": bot_name,
+                        "model": entry.name,
+                        "kind": entry.kind,
+                        "room": summary,
+                    }),
+                );
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_room_bot_remove(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let Some(room) = self.current_room_of(name).await else {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "Join a room before removing a bot");
+            return;
+        };
+        let target_name = data.get("name").and_then(|v| v.as_str());
+        match room.remove_bot(name, handle.conn_id, target_name).await {
+            Ok((removed, summary)) => {
+                handle.reply(req_id, json!({ "removed": removed, "room": summary }));
             }
             Err((code, msg)) => {
                 handle.reply_error(req_id, code, msg);

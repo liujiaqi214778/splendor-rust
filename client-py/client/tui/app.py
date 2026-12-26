@@ -94,6 +94,21 @@ class BoardGameTUIApp(App[int]):
         width: 14;
         margin-right: 1;
     }
+    #bot-bar {
+        height: auto;
+        align: left middle;
+        margin-bottom: 1;
+    }
+    #bot-bar Label {
+        padding: 1 1 0 0;
+    }
+    #bot-bar Input {
+        width: 18;
+        margin-right: 1;
+    }
+    #bot-bar Button {
+        margin-right: 1;
+    }
     #game-top-bar {
         height: auto;
         align: left middle;
@@ -160,6 +175,12 @@ class BoardGameTUIApp(App[int]):
                             yield Label("Goal(pt):")
                             yield Input(value="15", id="inp-target-score", placeholder="15")
                             yield Button("Apply Settings", id="btn-apply-config")
+                        with Horizontal(id="bot-bar"):
+                            yield Label("Bot(id/name):")
+                            yield Input(value="0", id="inp-bot-target", placeholder="0 or model")
+                            yield Button("List Bots", id="btn-bot-list")
+                            yield Button("+ Add Bot", id="btn-bot-add", variant="primary")
+                            yield Button("- Rm Bot", id="btn-bot-rm")
                         with Horizontal(classes="toolbar"):
                             yield Button("Ready / Unready", id="btn-ready", variant="success")
                             yield Button("Leave Room", id="btn-leave-room", variant="warning")
@@ -260,7 +281,12 @@ class BoardGameTUIApp(App[int]):
         for idx, p in enumerate(room.get("players") or [], 1):
             badge = "[bold green]READY[/]" if p.get("ready") else "[yellow]WAITING[/]"
             me = " [cyan](you)[/]" if p.get("name") == self.username else ""
-            seat_lines.append(f"Seat {idx}: [bold]{escape(str(p['name']))}[/]{me} — {badge}")
+            btag = (
+                f" [magenta]\\[BOT: {escape(str(p.get('bot_model') or 'bot'))}][/]"
+                if p.get("is_bot")
+                else ""
+            )
+            seat_lines.append(f"Seat {idx}: [bold]{escape(str(p['name']))}[/]{me}{btag} — {badge}")
         self.query_one("#room-seats", Static).update("\n".join(seat_lines) or "(empty)")
 
         self.query_one("#inp-timeout", Input).value = str(cfg.get("turn_timeout", 0))
@@ -346,6 +372,42 @@ class BoardGameTUIApp(App[int]):
                 self._log("[cyan]Room settings updated.[/]")
             except (ServerError, ConnectionError) as exc:
                 self._log(f"[red]{exc}[/]")
+            return
+
+        if bid == "btn-bot-list":
+            try:
+                data = await self.net.request("bot.list")
+                self._log("[bold cyan]=== Available Bots ===[/]")
+                for b in data.get("bots") or []:
+                    self._log(
+                        f"  [bold]{b['id']}[/]: {escape(str(b['name']))} — {escape(str(b.get('description', '')))}"
+                    )
+                if data.get("notice"):
+                    self._log(f"[yellow]{escape(str(data['notice']))}[/]")
+            except (ServerError, ConnectionError) as exc:
+                self._log(f"[red]{escape(str(exc))}[/]")
+            return
+
+        if bid == "btn-bot-add":
+            target = self.query_one("#inp-bot-target", Input).value.strip() or "0"
+            try:
+                res = await self.net.request("room.bot_add", {"target": target})
+                if self.active_game is None:
+                    self._enter_room_pane(res["room"])
+                self._log(
+                    f"[cyan]Added bot {escape(str(res.get('bot_name')))} ({escape(str(res.get('model')))}).[/]"
+                )
+            except (ServerError, ConnectionError) as exc:
+                self._log(f"[red]{escape(str(exc))}[/]")
+            return
+
+        if bid == "btn-bot-rm":
+            try:
+                res = await self.net.request("room.bot_remove", {})
+                self._enter_room_pane(res["room"])
+                self._log(f"[yellow]Removed bot {escape(str(res.get('removed')))}[/]")
+            except (ServerError, ConnectionError) as exc:
+                self._log(f"[red]{escape(str(exc))}[/]")
             return
 
         if bid == "btn-ready":

@@ -16,6 +16,11 @@ This contract is shared between the **Rust Server** (`crates/server`), **Rust CL
   `{"kind": "evt", "event": "<event_name>", "data": {...}}`
 
 ## 3. Actions & Events
-- Actions: `auth.login`, `auth.logout`, `ping`, `lobby.state`, `room.create`, `room.join`, `room.leave`, `room.info`, `room.config`, `room.ready`, `game.action`, `chat.send`
+- Actions: `auth.login`, `auth.logout`, `ping`, `lobby.state`, `room.create`, `room.join`, `room.leave`, `room.info`, `room.config`, `room.ready`, `bot.list`, `room.bot_add`, `room.bot_remove`, `game.action`, `chat.send`
 - Events: `room.updated`, `game.started`, `game.state`, `game.timer_warning`, `game.ended`, `chat.message`, `server.closed`
 - Protocol Version: `"2.0"`
+
+### Bot Management Payloads
+- `bot.list` (`{}`) -> `{"bots": [{"id": 0, "name": "heuristic", "kind": "builtin", "description": "..."}, ...], "ollama_online": true|false, "ollama_url": "...", "notice": "...|null"}`
+- `room.bot_add` (`{"target": "<id_or_name>"}`) -> `{"bot_name": "...", "model": "...", "kind": "...", "room": {...}}`
+- `room.bot_remove` (`{"name": "<optional_bot_name>"}`) -> `{"removed": "...", "room": {...}}`

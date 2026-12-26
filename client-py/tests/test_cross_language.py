@@ -155,6 +155,32 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
             ended = await self._wait_event(bob, "game.ended")
             self.assertEqual(ended["result"]["reason"], "forfeit")
 
+    async def test_python_cli_bot_list_add_rm_and_minus_h_help(self) -> None:
+        import io
+        from unittest.mock import patch
+        from client.cli import BoardGameCLI
+
+        cli = BoardGameCLI("127.0.0.1", self.port, "carol")
+        await cli.net.connect("127.0.0.1", self.port)
+        self.clients.append(cli.net)
+        await cli.net.login("carol")
+
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            await cli._dispatch_line("bot -h")
+            await cli._dispatch_line("take -h")
+            await cli._dispatch_line("bot list")
+            await cli._dispatch_line("cd 1")
+            await cli._dispatch_line("bot add 0")
+            await cli._dispatch_line("bot rm")
+
+        out = buf.getvalue()
+        self.assertIn("bot list", out)
+        self.assertIn("Take 3 distinct gems", out)
+        self.assertIn("heuristic", out)
+        self.assertIn("Added bot Bot_heuristic", out)
+        self.assertIn("Removed bot Bot_heuristic", out)
+
 
 if __name__ == "__main__":
     unittest.main()
