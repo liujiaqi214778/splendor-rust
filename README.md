@@ -12,7 +12,7 @@
 
 ## 快速开始
 
-### 1. 启动本地 Ollama（可选：用于房间内直接添加本地大模型 Bot）
+### 1. 服务端启动 Ollama（可选：用于房间内直接添加本地大模型 Bot）
 
 若只需内置启发式 Bot（`id = 0`）或纯真人联机，可跳过此步。若想在房间里用 `bot add` 添加本地大模型 Bot，请先启动 Ollama 并拉取至少一个模型（详细安装命令见 [LLM/Ollama/README.md](LLM/Ollama/README.md)）：
 
@@ -138,3 +138,11 @@ cargo test
 cargo build -p boardgame-server
 cd client-py && uv run pytest -v
 ```
+
+---
+
+## License & 免责声明
+
+本项目代码基于 **[MIT License](LICENSE)** 开源。
+
+> **免责声明**：本项目为非官方实现，仅用于个人技术学习与联机桌游框架演示。*Splendor（璀璨宝石）* 商标、规则与原始游戏设计版权归其原版权方（Space Cowboys / Asmodee）所有。
