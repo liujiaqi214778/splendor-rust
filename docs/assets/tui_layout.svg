@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 300" width="820" height="300" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <rect x="4" y="4" width="812" height="292" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="24" y="22" width="772" height="34" rx="8" fill="#1E293B"/>
+  <text x="40" y="44" font-size="12" font-weight="700" fill="#F8FAFC">Header — Username · Server Address</text>
+
+  <!-- Left Pane -->
+  <rect x="24" y="66" width="510" height="184" rx="9" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.4"/>
+  <text x="42" y="90" font-size="12.5" font-weight="700" fill="#0F172A">ContentSwitcher (#stage-switcher)</text>
+
+  <rect x="42" y="102" width="474" height="38" rx="7" fill="#EFF6FF" stroke="#93C5FD"/>
+  <text x="56" y="125" font-size="11.5" fill="#1E3A8A"><tspan font-weight="700">pane-lobby</tspan> — Room list table (click / Enter), New Room button</text>
+
+  <rect x="42" y="150" width="474" height="38" rx="7" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="56" y="173" font-size="11.5" fill="#065F46"><tspan font-weight="700">pane-room</tspan> — Seats 1..4 / Spectate, Settings, Bots, Ready</text>
+
+  <rect x="42" y="198" width="474" height="38" rx="7" fill="#F5F3FF" stroke="#C4B5FD"/>
+  <text x="56" y="221" font-size="11.5" fill="#5B21B6"><tspan font-weight="700">pane-game</tspan> — Dynamic GameTUIWidget (e.g. SplendorTUIView)</text>
+
+  <!-- Right Pane -->
+  <rect x="546" y="66" width="250" height="184" rx="9" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.4"/>
+  <text x="562" y="90" font-size="12.5" font-weight="700" fill="#0F172A">Events &amp; Chat</text>
+  <rect x="560" y="102" width="222" height="98" rx="7" fill="#F1F5F9" stroke="#CBD5E1"/>
+  <text x="671" y="142" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">RichLog Live Feed</text>
+  <text x="671" y="160" text-anchor="middle" font-size="10" fill="#64748B">System · Moves · Chat</text>
+
+  <rect x="560" y="208" width="222" height="30" rx="6" fill="#FFFFFF" stroke="#3B82F6"/>
+  <text x="572" y="227" font-size="10.5" fill="#475569">Chat · /w user · /cmd ...</text>
+
+  <!-- Footer -->
+  <rect x="24" y="258" width="772" height="26" rx="6" fill="#E2E8F0"/>
+  <text x="40" y="275" font-size="11" fill="#334155">Footer — F5 Refresh Lobby  ·  Ctrl+Q Quit</text>
+</svg>

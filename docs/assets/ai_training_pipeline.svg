@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7C3AED"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="4" y="4" width="952" height="402" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="480" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">Splendor AI — End-to-End Training &amp; Serving Pipeline (Zero Train/Serve Drift)</text>
+
+  <!-- Top Lane: Offline Training -->
+  <rect x="26" y="50" width="908" height="162" rx="12" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.5"/>
+  <text x="44" y="72" font-size="12.5" font-weight="700" fill="#5B21B6">OFFLINE TRAINING (training/splendor/ · PyTorch + Rust PyO3)</text>
+
+  <g filter="url(#sh)">
+    <rect x="44" y="86" width="246" height="110" rx="9" fill="#FFFFFF" stroke="#10B981" stroke-width="1.6"/>
+    <text x="167" y="108" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">Single Source of Truth</text>
+    <text x="167" y="125" text-anchor="middle" font-size="10.5" fill="#334155">crates/engine/src/splendor/ai.rs</text>
+    <text x="167" y="144" text-anchor="middle" font-size="10" fill="#475569">541-dim canonical observation</text>
+    <text x="167" y="159" text-anchor="middle" font-size="10" fill="#475569">72-dim action mask · 5! symmetry</text>
+    <text x="167" y="174" text-anchor="middle" font-size="10" fill="#475569">Zero-JSON rules · 1-ply teacher</text>
+
+    <rect x="330" y="86" width="248" height="110" rx="9" fill="#FFFFFF" stroke="#A78BFA" stroke-width="1.4"/>
+    <text x="454" y="108" text-anchor="middle" font-size="12" font-weight="700" fill="#4C1D95">Stage 1 · BC Warm-Start</text>
+    <text x="454" y="126" text-anchor="middle" font-size="10.5" fill="#334155">bc_pretrain.py (PyO3 + Rayon)</text>
+    <text x="454" y="145" text-anchor="middle" font-size="10" fill="#475569">~500K transitions in &lt;1s</text>
+    <text x="454" y="160" text-anchor="middle" font-size="10" fill="#475569">DAgger ε=0.08 + clean teacher</text>
+    <text x="454" y="175" text-anchor="middle" font-size="10" fill="#475569">Policy + 4-Seat Value + Aux heads</text>
+
+    <rect x="618" y="86" width="298" height="110" rx="9" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.5"/>
+    <text x="767" y="108" text-anchor="middle" font-size="12" font-weight="700" fill="#4C1D95">Stage 2 · Maskable PPO + PFSP</text>
+    <text x="767" y="126" text-anchor="middle" font-size="10.5" fill="#334155">ppo_selfplay.py + model.py (825K params)</text>
+    <text x="767" y="145" text-anchor="middle" font-size="10" fill="#475569">Entity-Aligned DeepSets + Color Equivariance</text>
+    <text x="767" y="160" text-anchor="middle" font-size="10" fill="#475569">Hero macro-steps (exact GAE) + Per-Seat PFSP</text>
+    <text x="767" y="175" text-anchor="middle" font-size="10" fill="#475569">Zero-mean payoff + annealed PBRS &amp; rank</text>
+  </g>
+
+  <line x1="290" y1="141" x2="326" y2="141" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text x="308" y="132" text-anchor="middle" font-size="9.5" fill="#475569">PyO3</text>
+  <line x1="578" y1="141" x2="614" y2="141" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <!-- Shared Engine Bridge + ONNX Export Bridge -->
+  <line x1="167" y1="196" x2="167" y2="284" stroke="#059669" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arr)"/>
+  <rect x="70" y="220" width="194" height="22" rx="11" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="167" y="235" text-anchor="middle" font-size="10" font-weight="600" fill="#065F46">Same Rust Encoder Linked</text>
+
+  <line x1="767" y1="196" x2="767" y2="254" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-p)"/>
+  <rect x="612" y="218" width="310" height="26" rx="13" fill="#EDE9FE" stroke="#8B5CF6" stroke-width="1.2"/>
+  <text x="767" y="235" text-anchor="middle" font-size="10.5" font-weight="700" fill="#5B21B6">export_onnx.py → models/splendor_ppo_{2,4}.onnx (~3.2 MB)</text>
+
+  <!-- Bottom Lane: Online Serving -->
+  <rect x="26" y="258" width="908" height="134" rx="12" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="44" y="280" font-size="12.5" font-weight="700" fill="#1E3A8A">ONLINE SERVING (crates/server + crates/engine · Pure Rust, Zero C++ Deps)</text>
+
+  <g filter="url(#sh)">
+    <rect x="44" y="294" width="246" height="82" rx="9" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.4"/>
+    <text x="167" y="316" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">NeuralState Trait</text>
+    <text x="167" y="335" text-anchor="middle" font-size="10.5" fill="#475569">encode_obs() · legal_mask()</text>
+    <text x="167" y="351" text-anchor="middle" font-size="10.5" fill="#475569">step_action() · determinize()</text>
+    <text x="167" y="367" text-anchor="middle" font-size="10" fill="#059669">Game-agnostic search contract</text>
+
+    <rect x="330" y="294" width="276" height="82" rx="9" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.4"/>
+    <text x="468" y="316" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">Determinized PUCT MCTS (mcts.rs)</text>
+    <text x="468" y="335" text-anchor="middle" font-size="10.5" fill="#475569">2 worlds × 32 sims (~44 ms/move)</text>
+    <text x="468" y="351" text-anchor="middle" font-size="10.5" fill="#475569">Dynamic FPU (parent_q − 0.25) · T=1.5</text>
+    <text x="468" y="367" text-anchor="middle" font-size="10" fill="#2563EB">Zero-sum 4-seat value backpropagation</text>
+
+    <rect x="646" y="294" width="270" height="82" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5"/>
+    <text x="781" y="316" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">OnnxMctsBot (ComputePool)</text>
+    <text x="781" y="335" text-anchor="middle" font-size="10.5" fill="#475569">tract-onnx (~0.8 ms/forward pass)</text>
+    <text x="781" y="351" text-anchor="middle" font-size="10.5" fill="#475569">Auto-discovered by BotCatalog</text>
+    <text x="781" y="367" text-anchor="middle" font-size="10" fill="#1D4ED8">Offloaded onto Rayon worker threads</text>
+  </g>
+
+  <line x1="646" y1="335" x2="610" y2="335" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+  <line x1="330" y1="335" x2="294" y2="335" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+</svg>

@@ -1,14 +1,11 @@
-//! Core pure-logic board game traits, domain events, and error types.
+//! Core pure-logic board game traits, domain events, and neural search interface.
 
-use std::any::Any;
 use std::collections::BTreeMap;
 
-use futures::future::BoxFuture;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-
-use crate::compute::ComputePool;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("{0}")]
@@ -59,64 +56,84 @@ impl DomainEvent {
 pub struct LegalAction {
     /// Exact JSON action payload accepted by `GameMatch::apply_action`.
     pub action: Value,
-    /// Human/LLM-readable concise description of the move (e.g. "buy Tier-2 #1 (W +2pt, pay 4R)").
+    /// Human/LLM-readable concise move description.
     pub label: String,
 }
 
-/// Active match instance holding concrete game state behind a type-safe trait.
+/// Game-agnostic state interface for neural policy/value inference and Determinized PUCT MCTS.
+///
+/// Games implement this trait once to gain automatic ONNX + MCTS serving in `boardgame-server`
+/// without the server ever importing game-specific types.
+pub trait NeuralState: Send {
+    fn game_name(&self) -> &'static str;
+    fn obs_dim(&self) -> usize;
+    fn action_dim(&self) -> usize;
+    fn num_players(&self) -> usize;
+    fn current_player_idx(&self) -> usize;
+    fn is_over(&self) -> bool;
+
+    /// Canonical observation vector from the current actor's perspective (hidden info redacted).
+    fn encode_obs(&self) -> Vec<f32>;
+
+    /// Boolean mask of legal discrete action IDs (`len == action_dim()`).
+    fn legal_mask(&self) -> Vec<bool>;
+
+    /// Fast, zero-JSON state transition for tree search rollouts.
+    fn step_action(&mut self, action_id: usize) -> Result<(), RuleError>;
+
+    /// Zero-mean terminal payoff in `[-1.0, 1.0]` per seat index `0..num_players()`.
+    fn terminal_values(&self) -> Vec<f32>;
+
+    /// Convert a discrete action ID back to the JSON payload expected by `GameMatch::apply_action`.
+    fn action_to_json(&self, action_id: usize) -> Value;
+
+    /// Resample hidden information consistent with `viewer_idx`'s public + private observations.
+    fn determinize(&self, viewer_idx: usize, rng: &mut dyn RngCore) -> Box<dyn NeuralState>;
+
+    /// Lightweight clone for MCTS tree expansion.
+    fn clone_state(&self) -> Box<dyn NeuralState>;
+}
+
+/// Pure, synchronous state machine contract for an active board game match.
 pub trait GameMatch: Send + Sync {
     fn game_name(&self) -> &'static str;
     fn player_order(&self) -> Vec<String>;
     fn current_actors(&self) -> Vec<String>;
 
-    /// Enumerate all legal actions available to `player_id` in the current phase.
-    /// Used by LLM bots (structured multiple-choice), heuristic fallbacks, and future MCTS/DL policy masks.
+    /// Enumerate all legal actions for `player_id` in the current phase.
     fn legal_actions(&self, player_id: &str) -> Vec<LegalAction>;
 
-    /// Concise system-level rules/strategy prompt for LLM bots.
-    /// New games inherit a sensible generic default and may override for sharper play.
+    /// Validate and apply an action atomically without partial state mutation.
+    fn apply_action(&mut self, player_id: &str, action: &Value) -> Result<Vec<DomainEvent>, RuleError>;
+
+    fn handle_timeout(&mut self, player_id: &str) -> Vec<DomainEvent>;
+    fn remove_player(&mut self, player_id: &str) -> Vec<DomainEvent>;
+
+    /// Viewer-specific state JSON (must hide opponents' private/blind information while active).
+    fn get_view(&self, viewer_id: Option<&str>) -> Value;
+
+    fn is_over(&self) -> bool;
+    fn get_result(&self) -> Option<Value>;
+
+    // ---- Optional Bot Hooks (all have safe defaults) ----
+
     fn bot_rules_prompt(&self) -> String {
         format!(
-            "You are a strong board game AI playing {}. Analyze the state, choose the strongest move from the numbered Legal Actions, and respond ONLY with the required JSON schema.",
+            "You are a strong board game AI playing {}. Choose the strongest move from the numbered Legal Actions and respond ONLY with the required JSON schema.",
             self.game_name()
         )
     }
 
-    /// Compact state summary sent to LLM bots on `player_id`'s turn.
-    /// Default fallback serializes `get_view(Some(player_id))` as JSON so new games work out of the box.
     fn bot_prompt_summary(&self, player_id: &str) -> String {
-        let view = self.get_view(Some(player_id));
-        serde_json::to_string(&view).unwrap_or_else(|_| "{}".to_string())
+        serde_json::to_string(&self.get_view(Some(player_id))).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Optional fast rule-based heuristic choosing an index into `legal_actions`.
-    /// Used by the built-in `heuristic` bot and as the automatic fallback when an LLM fails.
-    /// Default returns `0` (first legal action).
     fn heuristic_pick(&self, _player_id: &str, _legal_actions: &[LegalAction]) -> usize {
         0
     }
 
-    /// Validate and apply an action atomically.
-    /// Games with CPU-heavy steps (e.g. AI Bot search) may offload via `compute.spawn_cpu`.
-    fn apply_action<'a>(
-        &'a mut self,
-        player_id: &'a str,
-        action: Value,
-        compute: &'a ComputePool,
-    ) -> BoxFuture<'a, Result<Vec<DomainEvent>, RuleError>>;
-
-    fn handle_timeout(&mut self, player_id: &str) -> Vec<DomainEvent>;
-    fn remove_player(&mut self, player_id: &str) -> Vec<DomainEvent>;
-    fn get_view(&self, viewer_id: Option<&str>) -> Value;
-    fn is_over(&self) -> bool;
-    fn get_result(&self) -> Option<Value>;
-
-    /// Downcast hook allowing game-specific neural/MCTS bots to inspect structured state safely.
-    fn as_any(&self) -> &dyn Any;
-
-    /// Optional lightweight clone hook used by search-based bots (e.g. Determinized MCTS).
-    /// Games that do not need tree search can rely on the default `None`.
-    fn clone_box(&self) -> Option<Box<dyn GameMatch>> {
+    /// Optional snapshot for neural ONNX + Determinized MCTS bots.
+    fn neural_state(&self) -> Option<Box<dyn NeuralState>> {
         None
     }
 }

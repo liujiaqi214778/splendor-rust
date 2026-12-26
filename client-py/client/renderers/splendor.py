@@ -2,14 +2,7 @@
 
 from typing import Any, Dict, List, Optional, Sequence
 
-from .base import (
-    CommandParseError,
-    GameRenderer,
-    RENDERER_REGISTRY,
-    box_divider,
-    box_line,
-    pad_right,
-)
+from .base import CommandParseError, GameRenderer, RENDERER_REGISTRY, box_divider, box_line, pad_right
 
 # Color order: 0=White, 1=Blue, 2=Green, 3=Red, 4=Black, 5=Gold(Yellow)
 _BADGES = (
@@ -38,8 +31,7 @@ _TIER_LABELS = {
 
 
 def _format_costs(cost: Sequence[int]) -> str:
-    parts = [f"{amt}{_TEXT_TAGS[idx]}" for idx, amt in enumerate(cost) if amt > 0]
-    return " ".join(parts) if parts else "0"
+    return " ".join(f"{amt}{_TEXT_TAGS[i]}" for i, amt in enumerate(cost) if amt > 0) or "0"
 
 
 @RENDERER_REGISTRY.register
@@ -51,15 +43,16 @@ class SplendorRenderer(GameRenderer):
 
     def render_board(self, view: Dict[str, Any], viewer_name: str) -> str:
         w = self.WIDTH
-        round_no = view.get("round", 1)
-        goal = view.get("winning_score", 15)
-        final_flag = " \033[31;1m[FINAL ROUND]\033[0m" if view.get("final_round") else ""
         current = view.get("current_player") or "-"
         phase = view.get("phase", "MAIN")
-        is_seated = any(p.get("name") == viewer_name for p in (view.get("players") or []))
-        if not is_seated and not view.get("is_over"):
+        is_over = bool(view.get("is_over"))
+        players = view.get("players") or []
+        is_seated = any(p.get("name") == viewer_name for p in players)
+
+        final_flag = " \033[31;1m[FINAL ROUND]\033[0m" if view.get("final_round") else ""
+        if not is_seated and not is_over:
             turn_banner = f"\033[36;1mSPECTATING\033[0m | Turn: {current}"
-        elif current == viewer_name and not view.get("is_over"):
+        elif current == viewer_name and not is_over:
             turn_banner = "\033[32;1mYOUR TURN\033[0m"
         else:
             turn_banner = f"Turn: {current}"
@@ -67,112 +60,87 @@ class SplendorRenderer(GameRenderer):
         lines: List[str] = [
             box_divider(w, "="),
             box_line(
-                f"\033[1mSPLENDOR\033[0m | Round {round_no}{final_flag} | "
-                f"Goal: {goal}pt | Phase: {phase} | {turn_banner}",
+                f"\033[1mSPLENDOR\033[0m | Round {view.get('round', 1)}{final_flag} | "
+                f"Goal: {view.get('winning_score', 15)}pt | Phase: {phase} | {turn_banner}",
                 w,
             ),
             box_divider(w, "-"),
         ]
 
-        # Nobles section (wrap at 3 per row so 4-player 5-noble boards never overflow)
+        # Nobles (3 per row)
         nobles = view.get("nobles") or []
         if not nobles:
             lines.append(box_line("Nobles: (none remaining)", w))
         else:
-            noble_cells = [
-                pad_right(f"#{idx} [{n['points']}pt: {_format_costs(n['cost'])}]", 24)
-                for idx, n in enumerate(nobles, 1)
+            cells = [
+                pad_right(f"#{i} [{n['points']}pt: {_format_costs(n['cost'])}]", 24)
+                for i, n in enumerate(nobles, 1)
             ]
-            for start in range(0, len(noble_cells), 3):
+            for start in range(0, len(cells), 3):
                 prefix = "Nobles:  " if start == 0 else "         "
-                lines.append(box_line(prefix + " ".join(noble_cells[start : start + 3]), w))
+                lines.append(box_line(prefix + " ".join(cells[start : start + 3]), w))
 
-        # Bank section
+        # Bank
         bank = view.get("bank") or {"gems": [0] * 5, "gold": 0}
         gems = list(bank.get("gems", [0] * 5)) + [int(bank.get("gold", 0))]
-        bank_parts = [f"{_BADGES[i]} x{gems[i]}" for i in range(6)]
-        lines.append(box_divider(w, "-"))
-        lines.append(box_line("Bank:    " + "   ".join(bank_parts), w))
-        lines.append(box_divider(w, "-"))
+        lines += [
+            box_divider(w, "-"),
+            box_line("Bank:    " + "   ".join(f"{_BADGES[i]} x{gems[i]}" for i in range(6)), w),
+            box_divider(w, "-"),
+        ]
 
         # Development card tiers (3 -> 1)
         board = view.get("board") or {}
         deck_counts = view.get("deck_counts") or {}
-        col_w = 17
         for tier in (3, 2, 1):
             cards = board.get(str(tier)) or []
             rem = deck_counts.get(str(tier), 0)
-            left_hdr = pad_right(f"{_TIER_LABELS[tier]}", 14)
-            left_rem = pad_right(f"Deck: {rem:>2} left", 14)
-
-            top_cells = []
-            bot_cells = []
-            for slot_idx in range(4):
-                if slot_idx < len(cards):
-                    c = cards[slot_idx]
-                    hdr = f"#{slot_idx + 1} {_BADGES[c['bonus']]} {c['points']}pt"
+            top_cells, bot_cells = [], []
+            for slot in range(4):
+                if slot < len(cards):
+                    c = cards[slot]
+                    hdr = f"#{slot + 1} {_BADGES[c['bonus']]} {c['points']}pt"
                     cst = _format_costs(c["cost"])
                 else:
-                    hdr = f"#{slot_idx + 1} (empty)"
-                    cst = "-"
-                top_cells.append(pad_right(hdr, col_w))
-                bot_cells.append(pad_right("  " + cst, col_w))
+                    hdr, cst = f"#{slot + 1} (empty)", "-"
+                top_cells.append(pad_right(hdr, 17))
+                bot_cells.append(pad_right("  " + cst, 17))
+            lines += [
+                box_line(pad_right(_TIER_LABELS[tier], 14) + " " + " ".join(top_cells), w),
+                box_line(pad_right(f"Deck: {rem:>2} left", 14) + " " + " ".join(bot_cells), w),
+                box_divider(w, "-"),
+            ]
 
-            lines.append(box_line(left_hdr + " " + " ".join(top_cells), w))
-            lines.append(box_line(left_rem + " " + " ".join(bot_cells), w))
-            lines.append(box_divider(w, "-"))
-
-        # Players section
+        # Players
         hdr_cols = "  ".join(pad_right(_BADGES[i], 6) for i in range(6))
-        lines.append(
-            box_line(
-                pad_right("Player (gem+card)", 19) + hdr_cols + "  Tokens  Score",
-                w,
-            )
-        )
-        for p in view.get("players") or []:
-            is_curr = p["name"] == current and not view.get("is_over")
-            marker = "\033[32;1m>\033[0m" if is_curr else " "
+        lines.append(box_line(pad_right("Player (gem+card)", 19) + hdr_cols + "  Tokens  Score", w))
+        for p in players:
+            marker = "\033[32;1m>\033[0m" if p["name"] == current and not is_over else " "
             you = "*" if p["name"] == viewer_name else ""
             label = pad_right(f"{marker}{p['name']}{you}", 19)
-
-            cells = []
-            for c_idx in range(5):
-                g_cnt = p["gems"][c_idx]
-                b_cnt = p["bonuses"][c_idx]
-                cells.append(pad_right(f"{g_cnt}+{b_cnt}", 6))
+            cells = [pad_right(f"{p['gems'][i]}+{p['bonuses'][i]}", 6) for i in range(5)]
             cells.append(pad_right(f"{p['gold']}+0", 6))
-
-            tok_str = f"{p['total_tokens']:>2}/10"
-            sc_str = f"{p['score']:>2}pt ({p['purchased_count']}c)"
             lines.append(
                 box_line(
-                    f"{label}{'  '.join(cells)}  {tok_str}   {sc_str}",
+                    f"{label}{'  '.join(cells)}  {p['total_tokens']:>2}/10   "
+                    f"{p['score']:>2}pt ({p['purchased_count']}c)",
                     w,
                 )
             )
-
-            reserved = p.get("reserved") or []
-            for r_idx, r in enumerate(reserved, 1):
+            for r_idx, r in enumerate(p.get("reserved") or [], 1):
                 if r.get("hidden"):
                     desc = f"R{r_idx}: [Blind Tier-{r['tier']}]"
                 else:
                     tag = " (blind)" if r.get("blind") else ""
-                    desc = (
-                        f"R{r_idx}: [T{r['tier']} {_TEXT_TAGS[r['bonus']]} "
-                        f"{r['points']}pt | cost: {_format_costs(r['cost'])}{tag}]"
-                    )
+                    desc = f"R{r_idx}: [T{r['tier']} {_TEXT_TAGS[r['bonus']]} {r['points']}pt | cost: {_format_costs(r['cost'])}{tag}]"
                 lines.append(box_line("   Reserved " + desc, w))
 
-        # Action prompt hint for sub-phases or end of game
-        if view.get("is_over") and view.get("result"):
-            lines.append(box_divider(w, "="))
-            lines.append(
-                box_line(
-                    f"\033[33;1m{view['result'].get('summary', 'Game Over')}\033[0m",
-                    w,
-                )
-            )
+        # End-of-game or sub-phase hint
+        if is_over and view.get("result"):
+            lines += [
+                box_divider(w, "="),
+                box_line(f"\033[33;1m{view['result'].get('summary', 'Game Over')}\033[0m", w),
+            ]
         elif current == viewer_name:
             if phase == "DISCARD_GEMS":
                 lines.append(
@@ -183,11 +151,11 @@ class SplendorRenderer(GameRenderer):
                     )
                 )
             elif phase == "CHOOSE_NOBLE":
-                choices = ", ".join(str(i) for i in view.get("eligible_nobles", []))
+                choices = [str(i) for i in view.get("eligible_nobles", [])]
+                first = choices[0] if choices else "1"
                 lines.append(
                     box_line(
-                        f"\033[33;1mAction Required:\033[0m Choose visiting noble "
-                        f"({choices}) -> e.g. 'noble {choices.split(',')[0]}'",
+                        f"\033[33;1mAction Required:\033[0m Choose visiting noble ({', '.join(choices)}) -> e.g. 'noble {first}'",
                         w,
                     )
                 )
@@ -195,62 +163,39 @@ class SplendorRenderer(GameRenderer):
         lines.append(box_divider(w, "="))
         return "\n".join(lines)
 
-    def parse_command(
-        self,
-        tokens: List[str],
-        view: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+    def parse_command(self, tokens: List[str], view: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not tokens:
             raise CommandParseError("Empty game command. Type 'help' for instructions.")
 
-        cmd = tokens[0].lower()
-        args = tokens[1:]
-
+        cmd, args = tokens[0].lower(), tokens[1:]
         if cmd in ("take", "t"):
             if not args:
                 raise CommandParseError("Usage: take <c1> [c2] [c3]  (colors: w u g r b)")
             return {"type": "take_gems", "colors": args}
-
         if cmd in ("buy", "b"):
             if len(args) != 2:
                 raise CommandParseError("Usage: buy <tier 1-3> <slot 1-4>")
-            return {
-                "type": "buy_board",
-                "tier": self._to_int(args[0], "tier"),
-                "slot": self._to_int(args[1], "slot"),
-            }
-
+            return {"type": "buy_board", "tier": self._to_int(args[0], "tier"), "slot": self._to_int(args[1], "slot")}
         if cmd in ("reserve", "res", "u"):
             if len(args) not in (1, 2):
-                raise CommandParseError(
-                    "Usage: reserve <tier 1-3> [slot 1-4]  (omit slot to blind-draw from deck)"
-                )
-            tier = self._to_int(args[0], "tier")
+                raise CommandParseError("Usage: reserve <tier 1-3> [slot 1-4]  (omit slot to blind-draw from deck)")
             slot = self._to_int(args[1], "slot") if len(args) == 2 else None
-            return {"type": "reserve", "tier": tier, "slot": slot}
-
+            return {"type": "reserve", "tier": self._to_int(args[0], "tier"), "slot": slot}
         if cmd in ("redeem", "r"):
             if len(args) > 1:
                 raise CommandParseError("Usage: redeem [reserved_index 1-3]")
-            idx = self._to_int(args[0], "index") if args else 1
-            return {"type": "buy_reserved", "index": idx}
-
+            return {"type": "buy_reserved", "index": self._to_int(args[0], "index") if args else 1}
         if cmd in ("discard", "d"):
             if not args:
                 raise CommandParseError("Usage: discard <c1> [c2...]  (colors: w u g r b y)")
             return {"type": "discard_gems", "colors": args}
-
         if cmd in ("noble", "n"):
             if len(args) != 1:
                 raise CommandParseError("Usage: noble <noble_number>")
             return {"type": "choose_noble", "index": self._to_int(args[0], "noble_number")}
-
         if cmd in ("pass", "p"):
             return {"type": "pass"}
-
-        raise CommandParseError(
-            f"Unknown game command '{cmd}'. Type 'help' to see Splendor commands."
-        )
+        raise CommandParseError(f"Unknown game command '{cmd}'. Type 'help' to see Splendor commands.")
 
     def help_text(self) -> str:
         return "\n".join(

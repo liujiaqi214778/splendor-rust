@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" width="880" height="300" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="4" y="4" width="872" height="292" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="440" y="34" text-anchor="middle" font-size="15.5" font-weight="700" fill="#0F172A">Splendor Turn &amp; Sub-Phase State Machine</text>
+
+  <g filter="url(#sh)">
+    <!-- MAIN -->
+    <rect x="34" y="106" width="168" height="80" rx="10" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.8"/>
+    <text x="118" y="130" text-anchor="middle" font-size="13" font-weight="700" fill="#1E3A8A">MAIN</text>
+    <text x="118" y="149" text-anchor="middle" font-size="10.5" fill="#334155">take · reserve</text>
+    <text x="118" y="165" text-anchor="middle" font-size="10.5" fill="#334155">buy · redeem · pass</text>
+
+    <!-- DISCARD_GEMS -->
+    <rect x="274" y="54" width="168" height="66" rx="10" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1.6"/>
+    <text x="358" y="79" text-anchor="middle" font-size="12.5" font-weight="700" fill="#92400E">DISCARD_GEMS</text>
+    <text x="358" y="99" text-anchor="middle" font-size="10.5" fill="#78350F">discard until ≤ 10 tokens</text>
+
+    <!-- NOBLE CHECK -->
+    <rect x="274" y="166" width="168" height="58" rx="29" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+    <text x="358" y="191" text-anchor="middle" font-size="12" font-weight="700" fill="#0F172A">Check Nobles</text>
+    <text x="358" y="208" text-anchor="middle" font-size="10" fill="#475569">permanent bonuses only</text>
+
+    <!-- CHOOSE_NOBLE -->
+    <rect x="520" y="54" width="156" height="66" rx="10" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.6"/>
+    <text x="598" y="79" text-anchor="middle" font-size="12.5" font-weight="700" fill="#5B21B6">CHOOSE_NOBLE</text>
+    <text x="598" y="99" text-anchor="middle" font-size="10.5" fill="#6D28D9">pick 1 eligible noble</text>
+
+    <!-- NEXT TURN -->
+    <rect x="520" y="166" width="156" height="58" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+    <text x="598" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065F46">Advance Turn</text>
+    <text x="598" y="208" text-anchor="middle" font-size="10" fill="#047857">trigger final_round if ≥15pt</text>
+
+    <!-- GAME OVER -->
+    <rect x="736" y="158" width="118" height="74" rx="10" fill="#FEE2E2" stroke="#EF4444" stroke-width="1.6"/>
+    <text x="795" y="185" text-anchor="middle" font-size="12.5" font-weight="700" fill="#991B1B">Game Over</text>
+    <text x="795" y="203" text-anchor="middle" font-size="10" fill="#7F1D1D">highest score</text>
+    <text x="795" y="217" text-anchor="middle" font-size="10" fill="#7F1D1D">(fewer cards tie)</text>
+  </g>
+
+  <!-- Transitions -->
+  <!-- MAIN -> DISCARD -->
+  <path d="M 202 124 L 236 124 L 236 87 L 270 87" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#arr)"/>
+  <text x="236" y="78" text-anchor="middle" font-size="10" fill="#B45309">&gt; 10 tokens</text>
+
+  <!-- MAIN -> Check Nobles -->
+  <path d="M 202 164 L 236 164 L 236 195 L 270 195" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#arr)"/>
+  <text x="236" y="212" text-anchor="middle" font-size="10" fill="#475569">≤ 10 tokens</text>
+
+  <!-- DISCARD -> Check Nobles -->
+  <line x1="358" y1="120" x2="358" y2="162" stroke="#475569" stroke-width="1.7" marker-end="url(#arr)"/>
+  <text x="392" y="146" font-size="10" fill="#475569">≤ 10</text>
+
+  <!-- Check Nobles -> CHOOSE_NOBLE -->
+  <path d="M 442 184 L 480 184 L 480 87 L 516 87" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#arr)"/>
+  <text x="480" y="78" text-anchor="middle" font-size="10" fill="#6D28D9">≥ 2 nobles</text>
+
+  <!-- Check Nobles -> Advance Turn -->
+  <line x1="442" y1="202" x2="516" y2="202" stroke="#475569" stroke-width="1.7" marker-end="url(#arr)"/>
+  <text x="479" y="218" text-anchor="middle" font-size="10" fill="#047857">0–1 (auto)</text>
+
+  <!-- CHOOSE_NOBLE -> Advance Turn -->
+  <line x1="598" y1="120" x2="598" y2="162" stroke="#475569" stroke-width="1.7" marker-end="url(#arr)"/>
+
+  <!-- Advance Turn -> Game Over -->
+  <line x1="676" y1="195" x2="732" y2="195" stroke="#475569" stroke-width="1.7" marker-end="url(#arr)"/>
+  <text x="704" y="185" text-anchor="middle" font-size="9.5" fill="#991B1B">final end</text>
+
+  <!-- Advance Turn -> MAIN (loop back) -->
+  <path d="M 598 224 L 598 264 L 118 264 L 118 190" fill="none" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text x="358" y="256" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1D4ED8">Next player's turn</text>
+</svg>

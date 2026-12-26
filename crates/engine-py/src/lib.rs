@@ -1,17 +1,16 @@
 //! High-throughput PyO3 + Rayon vectorized Splendor environment for BC warm-start,
-//! Maskable PPO self-play with heterogeneous per-seat PFSP opponent pools (2-4 players),
-//! zero-mean / rank-blended terminal payoffs, and fast benchmark evaluation.
+//! Maskable PPO self-play (2-4 players), per-seat PFSP pools, and benchmarking.
 //!
-//! Directly links `boardgame-engine` (zero rule drift between training and server deployment).
+//! Directly links `boardgame-engine` for zero rule/feature drift between training and serving.
 
 use std::collections::BTreeMap;
 
 use boardgame_engine::splendor::SplendorMatch;
 use boardgame_engine::splendor::ai::{
     ACTION_DIM, AUX_DIM, IDENTITY_PERM, MAX_PLAYERS, OBS_DIM, apply_action_id,
-    encode_observation_with_perm, heuristic_action_id, invert_perm, legal_action_mask_with_perm,
-    permute_action_id, random_color_perm, ranked_terminal_values, relative_seat_values,
-    strong_heuristic_action_id, terminal_values,
+    encode_observation_by_idx, heuristic_action_id, invert_perm, permute_action_id,
+    random_color_perm, ranked_terminal_values, relative_seat_values, strong_heuristic_action_id,
+    terminal_values,
 };
 use boardgame_engine::splendor::models::{NUM_COLORS, PlayerState, SplendorState};
 use numpy::ndarray::{Array1, Array2};
@@ -25,16 +24,11 @@ use rayon::prelude::*;
 const MAX_STEPS_PER_GAME: u32 = 340;
 const MAX_OPPS: usize = MAX_PLAYERS - 1;
 
-/// Opponent driver for non-hero seats in `SplendorVecEnv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpponentKind {
-    /// Controlled externally by Python (e.g. frozen historical checkpoint from PFSP pool).
     External = 0,
-    /// Built-in 0-ply rule heuristic (`heuristic_action_id`), executed inside Rust.
     Heuristic = 1,
-    /// Built-in 1-ply lookahead heuristic (`strong_heuristic_action_id`), executed inside Rust.
     StrongHeuristic = 2,
-    /// Uniform random legal move, executed inside Rust.
     Random = 3,
 }
 
@@ -49,73 +43,65 @@ impl OpponentKind {
     }
 }
 
-/// Parse flat opponent-kind buffer into per-env `[OpponentKind; MAX_OPPS]`.
-/// Accepts either length `count` (broadcast to all opponent slots) or
-/// length `count * num_opps` (independent per-seat opponent kinds).
+/// Accept either `[count]` (broadcast to all opponent seats) or `[count * num_opps]` (per-seat).
 fn parse_opp_kinds(
     slice: &[u8],
     count: usize,
     num_opps: usize,
 ) -> PyResult<Vec<[OpponentKind; MAX_OPPS]>> {
     if slice.len() == count {
-        Ok(slice
-            .iter()
-            .map(|&code| [OpponentKind::from_u8(code); MAX_OPPS])
-            .collect())
+        Ok(slice.iter().map(|&c| [OpponentKind::from_u8(c); MAX_OPPS]).collect())
     } else if slice.len() == count * num_opps {
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let mut row = [OpponentKind::Heuristic; MAX_OPPS];
-            for j in 0..num_opps {
-                row[j] = OpponentKind::from_u8(slice[i * num_opps + j]);
-            }
-            out.push(row);
-        }
-        Ok(out)
+        Ok((0..count)
+            .map(|i| {
+                let mut row = [OpponentKind::Heuristic; MAX_OPPS];
+                for j in 0..num_opps {
+                    row[j] = OpponentKind::from_u8(slice[i * num_opps + j]);
+                }
+                row
+            })
+            .collect())
     } else {
         Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "opponent_kinds length must be {count} or {} (count * (num_players - 1)), got {}",
+            "opponent_kinds length must be {count} or {}, got {}",
             count * num_opps,
             slice.len()
         )))
     }
 }
 
-/// Potential function for optional annealed dense reward shaping (Ng et al. 1999 PBRS).
-/// Potential-based shaping `gamma * Phi(s') - Phi(s)` preserves optimal policy while
-/// giving early PPO dense credit assignment for building gem engines and scoring cards.
-fn hero_potential(state: &SplendorState, hero_id: &str) -> f32 {
-    let Some(me) = state.players.get(hero_id) else {
+/// Potential-Based Reward Shaping (Ng et al. 1999) annealed to 0 over early PPO updates.
+fn hero_potential(state: &SplendorState, hero_seat: usize) -> f32 {
+    let Some(me) = state.players.get(hero_seat) else {
         return 0.0;
     };
     let my_val = single_potential(state, me);
     let opp_val = state
-        .player_order
+        .players
         .iter()
-        .filter(|pid| pid.as_str() != hero_id)
-        .filter_map(|pid| state.players.get(pid).map(|p| single_potential(state, p)))
+        .enumerate()
+        .filter(|&(i, _)| i != hero_seat)
+        .map(|(_, p)| single_potential(state, p))
         .fold(0.0f32, f32::max);
     (my_val - 0.5 * opp_val) / 25.0
 }
 
 #[inline]
 fn single_potential(state: &SplendorState, p: &PlayerState) -> f32 {
-    let bonuses: u32 = p.bonuses.iter().sum();
-    let gems: u32 = p.gems.iter().sum();
-    let mut noble_prog = 0.0f32;
-    for n in &state.nobles {
-        let mut short = 0u32;
-        for c in 0..NUM_COLORS {
-            short += n.cost[c].saturating_sub(p.bonuses[c]);
-        }
-        if short <= 4 {
-            noble_prog += (5 - short) as f32 * 0.15;
-        }
-    }
-    (p.score as f32) * 1.25
-        + (bonuses as f32) * 0.55
-        + (gems as f32) * 0.08
-        + (p.gold as f32) * 0.18
+    let noble_prog: f32 = state
+        .nobles
+        .iter()
+        .map(|n| {
+            let short: u32 = (0..NUM_COLORS)
+                .map(|c| n.cost[c].saturating_sub(p.bonuses[c]))
+                .sum();
+            if short <= 4 { (5 - short) as f32 * 0.15 } else { 0.0 }
+        })
+        .sum();
+    p.score as f32 * 1.25
+        + p.bonuses.iter().sum::<u32>() as f32 * 0.55
+        + p.gems.iter().sum::<u32>() as f32 * 0.08
+        + p.gold as f32 * 0.18
         + noble_prog
 }
 
@@ -124,29 +110,63 @@ fn pick_builtin_action(state: &SplendorState, kind: OpponentKind, rng: &mut StdR
         OpponentKind::Heuristic => heuristic_action_id(state),
         OpponentKind::StrongHeuristic => strong_heuristic_action_id(state),
         OpponentKind::Random | OpponentKind::External => {
-            let actor = state.current_player_id().unwrap_or("");
-            let mask = legal_action_mask_with_perm(state, actor, &IDENTITY_PERM);
+            let mask = state.legal_mask_with_perm(state.current_idx, &IDENTITY_PERM);
             let legals: Vec<usize> = (0..ACTION_DIM).filter(|&a| mask[a]).collect();
             *legals.choose(rng).unwrap_or(&60)
         }
     }
 }
 
+fn make_fresh_state(num_players: usize, rng: &mut StdRng) -> SplendorState {
+    let players: Vec<String> = (0..num_players).map(|i| format!("p{i}")).collect();
+    SplendorMatch::setup(&players, Some(rng.random()), &BTreeMap::new())
+        .expect("valid Splendor setup")
+        .state
+}
+
+fn score_margin(state: &SplendorState, seat: usize) -> f32 {
+    let my_score = state.players[seat].score as f32;
+    let best_opp = state
+        .players
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != seat)
+        .map(|(_, p)| p.score)
+        .max()
+        .unwrap_or(0) as f32;
+    ((my_score - best_opp) / 15.0).clamp(-1.0, 1.0)
+}
+
+// ======================================================================
+// Single Environment Slot & Shared Step Output Collector
+// ======================================================================
+
+struct StepResult {
+    obs: [f32; OBS_DIM],
+    mask: [bool; ACTION_DIM],
+    is_hero: bool,
+    offset: u8,
+    reward: f32,
+    done: bool,
+    outcome: f32,
+    margin: f32,
+    rounds: u32,
+    acted_was_hero: bool,
+    seat_vals: [f32; MAX_PLAYERS],
+}
+
 struct EnvSlot {
     state: SplendorState,
     num_players: usize,
     hero_seat: usize,
-    /// Per-seat opponent drivers indexed by `relative_offset - 1` (`0..num_players-1`).
     opp_kinds: [OpponentKind; MAX_OPPS],
     perm: [usize; NUM_COLORS],
     inv_perm: [usize; NUM_COLORS],
     color_augment: bool,
     step_count: u32,
-    hero_turns: u32,
     prev_potential: f32,
-    rng: StdRng,
-    /// Accumulated pending shaping reward for the hero since the hero's last action.
     pending_shaping: f32,
+    rng: StdRng,
 }
 
 impl EnvSlot {
@@ -166,16 +186,15 @@ impl EnvSlot {
             inv_perm: IDENTITY_PERM,
             color_augment,
             step_count: 0,
-            hero_turns: 0,
             prev_potential: 0.0,
-            rng,
             pending_shaping: 0.0,
+            rng,
         };
-        slot.reset_inner(opp_kinds);
+        slot.reset(opp_kinds);
         slot
     }
 
-    fn reset_inner(&mut self, opp_kinds: [OpponentKind; MAX_OPPS]) {
+    fn reset(&mut self, opp_kinds: [OpponentKind; MAX_OPPS]) {
         self.opp_kinds = opp_kinds;
         self.state = make_fresh_state(self.num_players, &mut self.rng);
         self.hero_seat = self.rng.random_range(0..self.num_players);
@@ -186,23 +205,13 @@ impl EnvSlot {
         };
         self.inv_perm = invert_perm(&self.perm);
         self.step_count = 0;
-        self.hero_turns = 0;
         self.pending_shaping = 0.0;
-
-        // Advance any built-in opponent turns before the first decision needed from Python
-        self.advance_builtin_opponents(0.0);
-        let hero_id = self.hero_id().to_string();
-        self.prev_potential = hero_potential(&self.state, &hero_id);
+        self.advance_builtins(0.0);
+        self.prev_potential = hero_potential(&self.state, self.hero_seat);
     }
 
     #[inline]
-    fn hero_id(&self) -> &str {
-        &self.state.player_order[self.hero_seat]
-    }
-
-    /// Relative clockwise seat offset of the current acting seat (`0` = Hero, `1..N-1` = opp1..opp3).
-    #[inline]
-    fn acting_seat_offset(&self) -> u8 {
+    fn acting_offset(&self) -> u8 {
         ((self.state.current_idx + self.num_players - self.hero_seat) % self.num_players) as u8
     }
 
@@ -211,15 +220,29 @@ impl EnvSlot {
         !self.state.is_over && self.state.current_idx == self.hero_seat
     }
 
-    /// Advance consecutive built-in opponent moves until either game ends or Hero/External seat acts.
-    fn advance_builtin_opponents(&mut self, shaping_coef: f32) {
+    #[inline]
+    fn observe(&self) -> ([f32; OBS_DIM], [bool; ACTION_DIM]) {
+        let idx = self.state.current_idx;
+        (
+            encode_observation_by_idx(&self.state, idx, &self.perm),
+            self.state.legal_mask_with_perm(idx, &self.perm),
+        )
+    }
+
+    fn update_shaping(&mut self, shaping_coef: f32) {
+        if shaping_coef > 0.0 && !self.state.is_over {
+            let pot = hero_potential(&self.state, self.hero_seat);
+            self.pending_shaping += shaping_coef * (pot - self.prev_potential);
+            self.prev_potential = pot;
+        }
+    }
+
+    fn advance_builtins(&mut self, shaping_coef: f32) {
         while !self.state.is_over
             && self.state.current_idx != self.hero_seat
             && self.step_count < MAX_STEPS_PER_GAME
         {
-            let offset = self.acting_seat_offset() as usize;
-            debug_assert!(offset >= 1 && offset <= MAX_OPPS);
-            let kind = self.opp_kinds[offset - 1];
+            let kind = self.opp_kinds[self.acting_offset() as usize - 1];
             if kind == OpponentKind::External {
                 break;
             }
@@ -229,140 +252,178 @@ impl EnvSlot {
             }
             self.step_count += 1;
         }
-        if shaping_coef > 0.0 && !self.state.is_over {
-            let hero_id = self.hero_id().to_string();
-            let pot = hero_potential(&self.state, &hero_id);
-            self.pending_shaping += shaping_coef * (pot - self.prev_potential);
-            self.prev_potential = pot;
-        }
+        self.update_shaping(shaping_coef);
     }
 
-    fn current_obs_and_mask(&self) -> ([f32; OBS_DIM], [bool; ACTION_DIM]) {
-        let actor = self.state.current_player_id().unwrap_or("");
-        let obs = encode_observation_with_perm(&self.state, actor, &self.perm);
-        let mask = legal_action_mask_with_perm(&self.state, actor, &self.perm);
-        (obs, mask)
-    }
-
-    /// Apply one permuted action from the current actor (hero or external opponent),
-    /// auto-advance any built-in opponents, and auto-reset if episode terminates.
-    ///
-    /// Returns:
-    /// `(hero_reward, done, pure_hero_outcome, score_margin, episode_rounds, acted_was_hero, rel_seat_vals)`.
-    fn step_action(
+    fn step(
         &mut self,
         permuted_action: usize,
         shaping_coef: f32,
         rank_blend: f32,
-        next_opps_if_done: [OpponentKind; MAX_OPPS],
-    ) -> (f32, bool, f32, f32, u32, bool, [f32; MAX_PLAYERS]) {
+        next_opps: [OpponentKind; MAX_OPPS],
+    ) -> StepResult {
         let acted_was_hero = self.state.current_idx == self.hero_seat;
         let real_action = permute_action_id(permuted_action, &self.inv_perm);
 
         if apply_action_id(&mut self.state, real_action).is_err() {
-            let actor = self.state.current_player_id().unwrap_or("").to_string();
-            let mask = legal_action_mask_with_perm(&self.state, &actor, &IDENTITY_PERM);
+            let mask = self.state.legal_mask_with_perm(self.state.current_idx, &IDENTITY_PERM);
             if let Some(fallback) = (0..ACTION_DIM).find(|&a| mask[a]) {
                 let _ = apply_action_id(&mut self.state, fallback);
             }
         }
         self.step_count += 1;
-        if acted_was_hero {
-            self.hero_turns += 1;
-        }
-
-        // Update PBRS potential after this step
-        if shaping_coef > 0.0 && !self.state.is_over {
-            let hero_id = self.hero_id().to_string();
-            let pot = hero_potential(&self.state, &hero_id);
-            self.pending_shaping += shaping_coef * (pot - self.prev_potential);
-            self.prev_potential = pot;
-        }
-
-        // Auto-advance any built-in opponent moves immediately
-        self.advance_builtin_opponents(shaping_coef);
+        self.update_shaping(shaping_coef);
+        self.advance_builtins(shaping_coef);
 
         let truncated = !self.state.is_over && self.step_count >= MAX_STEPS_PER_GAME;
-        if self.state.is_over || truncated {
-            let hero_id = self.hero_id().to_string();
-            let hero_score = self.state.players[&hero_id].score as f32;
-            let best_opp_score = self
-                .state
-                .player_order
-                .iter()
-                .filter(|pid| pid.as_str() != hero_id)
-                .map(|pid| self.state.players[pid].score)
-                .max()
-                .unwrap_or(0) as f32;
-            let margin = ((hero_score - best_opp_score) / 15.0).clamp(-1.0, 1.0);
-
+        let (reward, done, outcome, margin, rounds, seat_vals) = if self.state.is_over || truncated {
+            let margin = score_margin(&self.state, self.hero_seat);
             let (pure_tv, train_tv) = if truncated {
-                // Penalize timeout slightly while still distinguishing relative standings
-                let ranked = ranked_terminal_values(&self.state, 1.0);
-                let scaled: Vec<f32> = ranked.iter().map(|&v| v * 0.4 - 0.1).collect();
+                let scaled: Vec<f32> = ranked_terminal_values(&self.state, 1.0)
+                    .into_iter()
+                    .map(|v| v * 0.4 - 0.1)
+                    .collect();
                 (scaled.clone(), scaled)
             } else {
-                let pure = terminal_values(&self.state);
-                let blended = ranked_terminal_values(&self.state, rank_blend);
-                (pure, blended)
+                (
+                    terminal_values(&self.state),
+                    ranked_terminal_values(&self.state, rank_blend),
+                )
             };
-
-            let pure_outcome = pure_tv[self.hero_seat];
-            let train_outcome = train_tv[self.hero_seat];
-            let rel_seat_vals = relative_seat_values(&pure_tv, self.hero_seat);
-
-            // Tiny speed bonus on sole wins encourages decisive finishes over slow stalls
-            let speed_bonus = if !truncated && pure_outcome > 0.99 {
+            let pure_out = pure_tv[self.hero_seat];
+            let speed_bonus = if !truncated && pure_out > 0.99 {
                 0.04 * (1.0 - (self.state.round_num as f32 / 50.0).min(1.0))
             } else {
                 0.0
             };
-            let total_reward = train_outcome + speed_bonus + self.pending_shaping;
-            let rounds = self.state.round_num;
-
-            self.reset_inner(next_opps_if_done);
-            return (
-                total_reward,
-                true,
-                pure_outcome,
-                margin,
-                rounds,
-                acted_was_hero,
-                rel_seat_vals,
-            );
-        }
-
-        // Non-terminal: flush shaping reward only when returning control to hero
-        let reward = if self.is_hero_turn() {
-            let r = self.pending_shaping;
-            self.pending_shaping = 0.0;
-            r
+            let total_rew = train_tv[self.hero_seat] + speed_bonus + self.pending_shaping;
+            let svals = relative_seat_values(&pure_tv, self.hero_seat);
+            let rnds = self.state.round_num;
+            self.reset(next_opps);
+            (total_rew, true, pure_out, margin, rnds, svals)
         } else {
-            0.0
+            let rew = if self.is_hero_turn() {
+                std::mem::take(&mut self.pending_shaping)
+            } else {
+                0.0
+            };
+            (rew, false, 0.0, 0.0, self.state.round_num, [0.0; MAX_PLAYERS])
         };
-        (
+
+        let (obs, mask) = self.observe();
+        StepResult {
+            obs,
+            mask,
+            is_hero: self.is_hero_turn(),
+            offset: self.acting_offset(),
             reward,
-            false,
-            0.0,
-            0.0,
-            self.state.round_num,
+            done,
+            outcome,
+            margin,
+            rounds,
             acted_was_hero,
-            [0.0; MAX_PLAYERS],
-        )
+            seat_vals,
+        }
     }
 }
 
-fn make_fresh_state(num_players: usize, rng: &mut StdRng) -> SplendorState {
-    let players: Vec<String> = (0..num_players).map(|i| format!("p{i}")).collect();
-    let seed = rng.random::<u64>();
-    SplendorMatch::setup(&players, Some(seed), &BTreeMap::new())
-        .expect("valid Splendor setup")
-        .state
+type ObsTuple<'py> = (
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray2<bool>>,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<u8>>,
+);
+
+type BcDatasetTuple<'py> = (
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray2<bool>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray2<f32>>,
+);
+
+struct BcStep {
+    obs: [f32; OBS_DIM],
+    mask: [bool; ACTION_DIM],
+    act: i64,
+    seat: usize,
+    round: u32,
 }
 
-/// Vectorized Rayon-parallel Splendor environment supporting heterogeneous per-seat
-/// opponent pools (frozen external neural checkpoints + Rust built-in heuristics),
-/// 2-4 players, zero-mean/rank-blended payoffs, and 5! color-permutation symmetry.
+type FullStepTuple<'py> = (
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray2<bool>>,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<u8>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<u32>>,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray2<f32>>,
+);
+
+type SubStepTuple<'py> = (
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray2<bool>>,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<u8>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<u32>>,
+    Bound<'py, PyArray2<f32>>,
+);
+
+fn pack_step_results<'py>(py: Python<'py>, results: Vec<StepResult>) -> FullStepTuple<'py> {
+    let n = results.len();
+    let mut obs = Vec::with_capacity(n * OBS_DIM);
+    let mut mask = Vec::with_capacity(n * ACTION_DIM);
+    let mut is_hero = Vec::with_capacity(n);
+    let mut offsets = Vec::with_capacity(n);
+    let mut rewards = Vec::with_capacity(n);
+    let mut dones = Vec::with_capacity(n);
+    let mut outcomes = Vec::with_capacity(n);
+    let mut margins = Vec::with_capacity(n);
+    let mut rounds = Vec::with_capacity(n);
+    let mut acted_hero = Vec::with_capacity(n);
+    let mut seat_vals = Vec::with_capacity(n * MAX_PLAYERS);
+
+    for r in results {
+        obs.extend_from_slice(&r.obs);
+        mask.extend_from_slice(&r.mask);
+        is_hero.push(r.is_hero);
+        offsets.push(r.offset);
+        rewards.push(r.reward);
+        dones.push(r.done);
+        outcomes.push(r.outcome);
+        margins.push(r.margin);
+        rounds.push(r.rounds);
+        acted_hero.push(r.acted_was_hero);
+        seat_vals.extend_from_slice(&r.seat_vals);
+    }
+
+    (
+        Array2::from_shape_vec((n, OBS_DIM), obs).unwrap().into_pyarray(py),
+        Array2::from_shape_vec((n, ACTION_DIM), mask).unwrap().into_pyarray(py),
+        Array1::from_vec(is_hero).into_pyarray(py),
+        Array1::from_vec(offsets).into_pyarray(py),
+        Array1::from_vec(rewards).into_pyarray(py),
+        Array1::from_vec(dones).into_pyarray(py),
+        Array1::from_vec(outcomes).into_pyarray(py),
+        Array1::from_vec(margins).into_pyarray(py),
+        Array1::from_vec(rounds).into_pyarray(py),
+        Array1::from_vec(acted_hero).into_pyarray(py),
+        Array2::from_shape_vec((n, MAX_PLAYERS), seat_vals).unwrap().into_pyarray(py),
+    )
+}
+
+// ======================================================================
+// PyO3 Vectorized Environment & Parallel Data Generators
+// ======================================================================
+
 #[pyclass]
 pub struct SplendorVecEnv {
     envs: Vec<EnvSlot>,
@@ -385,14 +446,10 @@ impl SplendorVecEnv {
         rank_blend: f32,
     ) -> PyResult<Self> {
         if !(2..=MAX_PLAYERS).contains(&num_players) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "num_players must be 2, 3, or 4",
-            ));
+            return Err(pyo3::exceptions::PyValueError::new_err("num_players must be 2, 3, or 4"));
         }
-        let num_opps = num_players - 1;
-        let parsed = parse_opp_kinds(&opponent_kinds, num_envs, num_opps)?;
-
-        let envs: Vec<EnvSlot> = (0..num_envs)
+        let parsed = parse_opp_kinds(&opponent_kinds, num_envs, num_players - 1)?;
+        let envs = (0..num_envs)
             .into_par_iter()
             .map(|i| {
                 EnvSlot::new(
@@ -428,350 +485,113 @@ impl SplendorVecEnv {
         self.num_players
     }
 
-    /// Observe current active actor in each env:
-    /// returns `(obs [N, 541], mask [N, 72], is_hero_turn [N], acting_offset [N])`.
-    /// `acting_offset` is `0` when Hero acts, or `1..num_players-1` for relative clockwise opponent slots.
-    fn observe<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> (
-        Bound<'py, PyArray2<f32>>,
-        Bound<'py, PyArray2<bool>>,
-        Bound<'py, PyArray1<bool>>,
-        Bound<'py, PyArray1<u8>>,
-    ) {
+    fn observe<'py>(&self, py: Python<'py>) -> ObsTuple<'py> {
         let n = self.envs.len();
-        let (obs_flat, mask_flat, hero_flags, offsets) = py.allow_threads(|| {
-            let results: Vec<([f32; OBS_DIM], [bool; ACTION_DIM], bool, u8)> = self
+        let (obs_flat, mask_flat, hero, offsets) = py.allow_threads(|| {
+            let rows: Vec<_> = self
                 .envs
                 .par_iter()
                 .map(|e| {
-                    let (o, m) = e.current_obs_and_mask();
-                    (o, m, e.is_hero_turn(), e.acting_seat_offset())
+                    let (o, m) = e.observe();
+                    (o, m, e.is_hero_turn(), e.acting_offset())
                 })
                 .collect();
-
-            let mut obs_flat = Vec::with_capacity(n * OBS_DIM);
-            let mut mask_flat = Vec::with_capacity(n * ACTION_DIM);
-            let mut hero_flags = Vec::with_capacity(n);
-            let mut offsets = Vec::with_capacity(n);
-            for (o, m, h, off) in results {
-                obs_flat.extend_from_slice(&o);
-                mask_flat.extend_from_slice(&m);
-                hero_flags.push(h);
-                offsets.push(off);
+            let mut obs = Vec::with_capacity(n * OBS_DIM);
+            let mut mask = Vec::with_capacity(n * ACTION_DIM);
+            let mut hero = Vec::with_capacity(n);
+            let mut off = Vec::with_capacity(n);
+            for (o, m, h, f) in rows {
+                obs.extend_from_slice(&o);
+                mask.extend_from_slice(&m);
+                hero.push(h);
+                off.push(f);
             }
-            (obs_flat, mask_flat, hero_flags, offsets)
+            (obs, mask, hero, off)
         });
 
-        let obs_arr = Array2::from_shape_vec((n, OBS_DIM), obs_flat)
-            .unwrap()
-            .into_pyarray(py);
-        let mask_arr = Array2::from_shape_vec((n, ACTION_DIM), mask_flat)
-            .unwrap()
-            .into_pyarray(py);
-        let hero_arr = Array1::from_vec(hero_flags).into_pyarray(py);
-        let off_arr = Array1::from_vec(offsets).into_pyarray(py);
-        (obs_arr, mask_arr, hero_arr, off_arr)
+        (
+            Array2::from_shape_vec((n, OBS_DIM), obs_flat).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((n, ACTION_DIM), mask_flat).unwrap().into_pyarray(py),
+            Array1::from_vec(hero).into_pyarray(py),
+            Array1::from_vec(offsets).into_pyarray(py),
+        )
     }
 
-    /// Step all `N` environments in parallel with `actions [N]` (in permuted space) and
-    /// `next_opponent_kinds` (`[N]` broadcast or `[N * (num_players - 1)]` per-seat).
-    ///
-    /// Returns:
-    /// `(obs, mask, is_hero, acting_offset, hero_rewards, dones, outcomes, margins, rounds, acted_was_hero, seat_vals [N, 4])`.
     fn step<'py>(
         &mut self,
         py: Python<'py>,
         actions: PyReadonlyArray1<'py, i64>,
         next_opponent_kinds: PyReadonlyArray1<'py, u8>,
-    ) -> PyResult<(
-        Bound<'py, PyArray2<f32>>,
-        Bound<'py, PyArray2<bool>>,
-        Bound<'py, PyArray1<bool>>,
-        Bound<'py, PyArray1<u8>>,
-        Bound<'py, PyArray1<f32>>,
-        Bound<'py, PyArray1<bool>>,
-        Bound<'py, PyArray1<f32>>,
-        Bound<'py, PyArray1<f32>>,
-        Bound<'py, PyArray1<u32>>,
-        Bound<'py, PyArray1<bool>>,
-        Bound<'py, PyArray2<f32>>,
-    )> {
+    ) -> PyResult<FullStepTuple<'py>> {
         let act_slice = actions.as_slice()?;
-        let opp_slice = next_opponent_kinds.as_slice()?;
         let n = self.envs.len();
         if act_slice.len() != n {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "actions must have length num_envs",
-            ));
+            return Err(pyo3::exceptions::PyValueError::new_err("actions must have length num_envs"));
         }
-        let next_opps = parse_opp_kinds(opp_slice, n, self.num_players - 1)?;
+        let next_opps = parse_opp_kinds(next_opponent_kinds.as_slice()?, n, self.num_players - 1)?;
+        let (shaping, rank_blend) = (self.shaping_coef, self.rank_blend);
 
-        let shaping = self.shaping_coef;
-        let rank_blend = self.rank_blend;
-        let (
-            obs_flat,
-            mask_flat,
-            hero_flags,
-            offsets,
-            rewards,
-            dones,
-            outcomes,
-            margins,
-            rounds,
-            acted_hero,
-            seat_vals_flat,
-        ) = py.allow_threads(|| {
-            let results: Vec<(
-                [f32; OBS_DIM],
-                [bool; ACTION_DIM],
-                bool,
-                u8,
-                f32,
-                bool,
-                f32,
-                f32,
-                u32,
-                bool,
-                [f32; MAX_PLAYERS],
-            )> = self
-                .envs
+        let results = py.allow_threads(|| {
+            self.envs
                 .par_iter_mut()
                 .enumerate()
                 .map(|(i, env)| {
                     let act = act_slice[i].clamp(0, (ACTION_DIM - 1) as i64) as usize;
-                    let (rew, done, outcome, margin, rnd, was_hero, svals) =
-                        env.step_action(act, shaping, rank_blend, next_opps[i]);
-                    let (o, m) = env.current_obs_and_mask();
-                    (
-                        o,
-                        m,
-                        env.is_hero_turn(),
-                        env.acting_seat_offset(),
-                        rew,
-                        done,
-                        outcome,
-                        margin,
-                        rnd,
-                        was_hero,
-                        svals,
-                    )
+                    env.step(act, shaping, rank_blend, next_opps[i])
                 })
-                .collect();
-
-            let mut obs_flat = Vec::with_capacity(n * OBS_DIM);
-            let mut mask_flat = Vec::with_capacity(n * ACTION_DIM);
-            let mut hero_flags = Vec::with_capacity(n);
-            let mut offsets = Vec::with_capacity(n);
-            let mut rewards = Vec::with_capacity(n);
-            let mut dones = Vec::with_capacity(n);
-            let mut outcomes = Vec::with_capacity(n);
-            let mut margins = Vec::with_capacity(n);
-            let mut rounds = Vec::with_capacity(n);
-            let mut acted_hero = Vec::with_capacity(n);
-            let mut seat_vals_flat = Vec::with_capacity(n * MAX_PLAYERS);
-
-            for (o, m, hf, off, r, d, out, mg, rnd, ah, sv) in results {
-                obs_flat.extend_from_slice(&o);
-                mask_flat.extend_from_slice(&m);
-                hero_flags.push(hf);
-                offsets.push(off);
-                rewards.push(r);
-                dones.push(d);
-                outcomes.push(out);
-                margins.push(mg);
-                rounds.push(rnd);
-                acted_hero.push(ah);
-                seat_vals_flat.extend_from_slice(&sv);
-            }
-            (
-                obs_flat,
-                mask_flat,
-                hero_flags,
-                offsets,
-                rewards,
-                dones,
-                outcomes,
-                margins,
-                rounds,
-                acted_hero,
-                seat_vals_flat,
-            )
+                .collect()
         });
-
-        Ok((
-            Array2::from_shape_vec((n, OBS_DIM), obs_flat)
-                .unwrap()
-                .into_pyarray(py),
-            Array2::from_shape_vec((n, ACTION_DIM), mask_flat)
-                .unwrap()
-                .into_pyarray(py),
-            Array1::from_vec(hero_flags).into_pyarray(py),
-            Array1::from_vec(offsets).into_pyarray(py),
-            Array1::from_vec(rewards).into_pyarray(py),
-            Array1::from_vec(dones).into_pyarray(py),
-            Array1::from_vec(outcomes).into_pyarray(py),
-            Array1::from_vec(margins).into_pyarray(py),
-            Array1::from_vec(rounds).into_pyarray(py),
-            Array1::from_vec(acted_hero).into_pyarray(py),
-            Array2::from_shape_vec((n, MAX_PLAYERS), seat_vals_flat)
-                .unwrap()
-                .into_pyarray(py),
-        ))
+        Ok(pack_step_results(py, results))
     }
 
-    /// Selectively step ONLY the environments listed in `indices` (used to batch-advance
-    /// external PFSP opponent turns without touching envs already waiting on Hero).
-    ///
-    /// Returns:
-    /// `(obs, mask, is_hero, acting_offset, rewards, dones, outcomes, margins, rounds, seat_vals [M, 4])`.
     fn step_indices<'py>(
         &mut self,
         py: Python<'py>,
         indices: PyReadonlyArray1<'py, u64>,
         actions: PyReadonlyArray1<'py, i64>,
         next_opponent_kinds: PyReadonlyArray1<'py, u8>,
-    ) -> PyResult<(
-        Bound<'py, PyArray2<f32>>,
-        Bound<'py, PyArray2<bool>>,
-        Bound<'py, PyArray1<bool>>,
-        Bound<'py, PyArray1<u8>>,
-        Bound<'py, PyArray1<f32>>,
-        Bound<'py, PyArray1<bool>>,
-        Bound<'py, PyArray1<f32>>,
-        Bound<'py, PyArray1<f32>>,
-        Bound<'py, PyArray1<u32>>,
-        Bound<'py, PyArray2<f32>>,
-    )> {
+    ) -> PyResult<SubStepTuple<'py>> {
         let idx_slice = indices.as_slice()?;
         let act_slice = actions.as_slice()?;
-        let opp_slice = next_opponent_kinds.as_slice()?;
         let m = idx_slice.len();
         if act_slice.len() != m {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "indices and actions must have equal length",
             ));
         }
-        let next_opps = parse_opp_kinds(opp_slice, m, self.num_players - 1)?;
-
-        let num_envs = self.envs.len();
-        for &id in idx_slice {
-            if (id as usize) >= num_envs {
-                return Err(pyo3::exceptions::PyIndexError::new_err(
-                    "env index out of bounds",
-                ));
-            }
+        let next_opps = parse_opp_kinds(next_opponent_kinds.as_slice()?, m, self.num_players - 1)?;
+        if idx_slice.iter().any(|&id| (id as usize) >= self.envs.len()) {
+            return Err(pyo3::exceptions::PyIndexError::new_err("env index out of bounds"));
         }
+        let (shaping, rank_blend) = (self.shaping_coef, self.rank_blend);
 
-        let shaping = self.shaping_coef;
-        let rank_blend = self.rank_blend;
-        let (
-            obs_flat,
-            mask_flat,
-            hero_flags,
-            offsets,
-            rewards,
-            dones,
-            outcomes,
-            margins,
-            rounds,
-            seat_vals_flat,
-        ) = py.allow_threads(|| {
-            let mut obs_flat = Vec::with_capacity(m * OBS_DIM);
-            let mut mask_flat = Vec::with_capacity(m * ACTION_DIM);
-            let mut hero_flags = Vec::with_capacity(m);
-            let mut offsets = Vec::with_capacity(m);
-            let mut rewards = Vec::with_capacity(m);
-            let mut dones = Vec::with_capacity(m);
-            let mut outcomes = Vec::with_capacity(m);
-            let mut margins = Vec::with_capacity(m);
-            let mut rounds = Vec::with_capacity(m);
-            let mut seat_vals_flat = Vec::with_capacity(m * MAX_PLAYERS);
-
-            for k in 0..m {
-                let env = &mut self.envs[idx_slice[k] as usize];
-                let act = act_slice[k].clamp(0, (ACTION_DIM - 1) as i64) as usize;
-                let (rew, done, outcome, margin, rnd, _was_hero, sv) =
-                    env.step_action(act, shaping, rank_blend, next_opps[k]);
-                let (o, mk) = env.current_obs_and_mask();
-                obs_flat.extend_from_slice(&o);
-                mask_flat.extend_from_slice(&mk);
-                hero_flags.push(env.is_hero_turn());
-                offsets.push(env.acting_seat_offset());
-                rewards.push(rew);
-                dones.push(done);
-                outcomes.push(outcome);
-                margins.push(margin);
-                rounds.push(rnd);
-                seat_vals_flat.extend_from_slice(&sv);
-            }
-
-            (
-                obs_flat,
-                mask_flat,
-                hero_flags,
-                offsets,
-                rewards,
-                dones,
-                outcomes,
-                margins,
-                rounds,
-                seat_vals_flat,
-            )
+        let results = py.allow_threads(|| {
+            (0..m)
+                .map(|k| {
+                    let act = act_slice[k].clamp(0, (ACTION_DIM - 1) as i64) as usize;
+                    self.envs[idx_slice[k] as usize].step(act, shaping, rank_blend, next_opps[k])
+                })
+                .collect()
         });
-
-        Ok((
-            Array2::from_shape_vec((m, OBS_DIM), obs_flat)
-                .unwrap()
-                .into_pyarray(py),
-            Array2::from_shape_vec((m, ACTION_DIM), mask_flat)
-                .unwrap()
-                .into_pyarray(py),
-            Array1::from_vec(hero_flags).into_pyarray(py),
-            Array1::from_vec(offsets).into_pyarray(py),
-            Array1::from_vec(rewards).into_pyarray(py),
-            Array1::from_vec(dones).into_pyarray(py),
-            Array1::from_vec(outcomes).into_pyarray(py),
-            Array1::from_vec(margins).into_pyarray(py),
-            Array1::from_vec(rounds).into_pyarray(py),
-            Array2::from_shape_vec((m, MAX_PLAYERS), seat_vals_flat)
-                .unwrap()
-                .into_pyarray(py),
-        ))
+        let (obs, mask, hero, off, rew, done, out, margin, rnd, _acted, svals) =
+            pack_step_results(py, results);
+        Ok((obs, mask, hero, off, rew, done, out, margin, rnd, svals))
     }
 
-    /// Reset all environments with fresh seeds and opponent assignments.
     fn reset_all<'py>(
         &mut self,
         py: Python<'py>,
         opponent_kinds: PyReadonlyArray1<'py, u8>,
-    ) -> PyResult<(
-        Bound<'py, PyArray2<f32>>,
-        Bound<'py, PyArray2<bool>>,
-        Bound<'py, PyArray1<bool>>,
-        Bound<'py, PyArray1<u8>>,
-    )> {
-        let opp_slice = opponent_kinds.as_slice()?;
-        let parsed = parse_opp_kinds(opp_slice, self.envs.len(), self.num_players - 1)?;
+    ) -> PyResult<ObsTuple<'py>> {
+        let parsed = parse_opp_kinds(opponent_kinds.as_slice()?, self.envs.len(), self.num_players - 1)?;
         py.allow_threads(|| {
-            self.envs.par_iter_mut().enumerate().for_each(|(i, e)| {
-                e.reset_inner(parsed[i]);
-            });
+            self.envs.par_iter_mut().enumerate().for_each(|(i, e)| e.reset(parsed[i]));
         });
         Ok(self.observe(py))
     }
 }
 
-/// Generate a large Behavior Cloning (BC) warm-start dataset in parallel on CPU cores.
-///
-/// Plays `num_games` full Splendor matches (`num_players` in `2..=4`) using the chosen teacher
-/// (`"strong"`, `"heuristic"`, or `"mixed"`) with optional exploration noise `epsilon`
-/// (DAgger-style state coverage with clean teacher labels).
-///
-/// Returns `(obs [M, 541], mask [M, 72], actions [M], values [M, 4], aux [M, 2])` where
-/// `values[i]` holds the zero-mean relative clockwise terminal payoffs `[actor, opp1, opp2, opp3]`
-/// and `aux = [final_score_margin_norm, remaining_turns_norm]`.
+/// Generate a DAgger-style BC warm-start dataset in parallel on CPU cores.
 #[pyfunction]
 #[pyo3(signature = (num_games=4000, teacher="strong", epsilon=0.08, seed=42, num_players=2, augment_colors=true))]
 fn generate_bc_dataset<'py>(
@@ -782,160 +602,106 @@ fn generate_bc_dataset<'py>(
     seed: u64,
     num_players: usize,
     augment_colors: bool,
-) -> PyResult<(
-    Bound<'py, PyArray2<f32>>,
-    Bound<'py, PyArray2<bool>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray2<f32>>,
-    Bound<'py, PyArray2<f32>>,
-)> {
+) -> PyResult<BcDatasetTuple<'py>> {
     if !(2..=MAX_PLAYERS).contains(&num_players) {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "num_players must be 2, 3, or 4",
-        ));
+        return Err(pyo3::exceptions::PyValueError::new_err("num_players must be 2, 3, or 4"));
     }
     let teacher_mode = teacher.to_lowercase();
 
-    let (obs_flat, mask_flat, actions_vec, values_flat, aux_flat, total_samples) =
-        py.allow_threads(|| {
-            let per_game: Vec<(Vec<f32>, Vec<bool>, Vec<i64>, Vec<f32>, Vec<f32>, usize)> = (0
-                ..num_games)
-                .into_par_iter()
-                .map(|g_idx| {
-                    let mut rng = StdRng::seed_from_u64(
-                        seed.wrapping_add((g_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95)),
-                    );
-                    let mut state = make_fresh_state(num_players, &mut rng);
+    let (obs_flat, mask_flat, actions_vec, values_flat, aux_flat, total) = py.allow_threads(|| {
+        let per_game: Vec<_> = (0..num_games)
+            .into_par_iter()
+            .map(|g_idx| {
+                let mut rng = StdRng::seed_from_u64(
+                    seed.wrapping_add((g_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95)),
+                );
+                let mut state = make_fresh_state(num_players, &mut rng);
+                let mut steps_data: Vec<BcStep> = Vec::with_capacity(96);
 
-                    let mut step_obs: Vec<[f32; OBS_DIM]> = Vec::with_capacity(96);
-                    let mut step_masks: Vec<[bool; ACTION_DIM]> = Vec::with_capacity(96);
-                    let mut step_actions: Vec<i64> = Vec::with_capacity(96);
-                    let mut step_seats: Vec<usize> = Vec::with_capacity(96);
-                    let mut step_rounds: Vec<u32> = Vec::with_capacity(96);
+                let mut steps = 0u32;
+                while !state.is_over && steps < MAX_STEPS_PER_GAME {
+                    let seat = state.current_idx;
+                    let use_strong = match teacher_mode.as_str() {
+                        "heuristic" => false,
+                        "mixed" => (g_idx + seat) % 2 == 0,
+                        _ => true,
+                    };
+                    let teacher_act = if use_strong {
+                        strong_heuristic_action_id(&state)
+                    } else {
+                        heuristic_action_id(&state)
+                    };
+                    let perm = if augment_colors { random_color_perm(&mut rng) } else { IDENTITY_PERM };
 
-                    let mut steps = 0u32;
-                    while !state.is_over && steps < MAX_STEPS_PER_GAME {
-                        let seat = state.current_idx;
-                        let actor = state.player_order[seat].clone();
-
-                        // Compute clean teacher action BEFORE optional exploration noise
-                        let use_strong = match teacher_mode.as_str() {
-                            "heuristic" => false,
-                            "mixed" => (g_idx + seat) % 2 == 0,
-                            _ => true,
-                        };
-                        let teacher_act = if use_strong {
-                            strong_heuristic_action_id(&state)
-                        } else {
-                            heuristic_action_id(&state)
-                        };
-
-                        let perm = if augment_colors {
-                            random_color_perm(&mut rng)
-                        } else {
-                            IDENTITY_PERM
-                        };
-                        let obs = encode_observation_with_perm(&state, &actor, &perm);
-                        let mask = legal_action_mask_with_perm(&state, &actor, &perm);
-                        let target_act = permute_action_id(teacher_act, &perm);
-
-                        if teacher_mode != "mixed" || use_strong {
-                            step_obs.push(obs);
-                            step_masks.push(mask);
-                            step_actions.push(target_act as i64);
-                            step_seats.push(seat);
-                            step_rounds.push(state.round_num);
-                        }
-
-                        // Execute teacher move or epsilon-random exploration for richer state coverage
-                        let exec_act = if epsilon > 0.0 && rng.random::<f32>() < epsilon {
-                            let raw_mask =
-                                legal_action_mask_with_perm(&state, &actor, &IDENTITY_PERM);
-                            let legals: Vec<usize> =
-                                (0..ACTION_DIM).filter(|&a| raw_mask[a]).collect();
-                            *legals.choose(&mut rng).unwrap_or(&teacher_act)
-                        } else {
-                            teacher_act
-                        };
-
-                        if apply_action_id(&mut state, exec_act).is_err() {
-                            break;
-                        }
-                        steps += 1;
+                    if teacher_mode != "mixed" || use_strong {
+                        steps_data.push(BcStep {
+                            obs: encode_observation_by_idx(&state, seat, &perm),
+                            mask: state.legal_mask_with_perm(seat, &perm),
+                            act: permute_action_id(teacher_act, &perm) as i64,
+                            seat,
+                            round: state.round_num,
+                        });
                     }
 
-                    let tv = terminal_values(&state);
-                    let final_round = state.round_num.max(1);
-                    let m = step_actions.len();
-
-                    let mut g_obs = Vec::with_capacity(m * OBS_DIM);
-                    let mut g_mask = Vec::with_capacity(m * ACTION_DIM);
-                    let mut g_vals = Vec::with_capacity(m * MAX_PLAYERS);
-                    let mut g_aux = Vec::with_capacity(m * AUX_DIM);
-
-                    for i in 0..m {
-                        g_obs.extend_from_slice(&step_obs[i]);
-                        g_mask.extend_from_slice(&step_masks[i]);
-                        let seat = step_seats[i];
-                        let rel_tv = relative_seat_values(&tv, seat);
-                        g_vals.extend_from_slice(&rel_tv);
-
-                        let pid = &state.player_order[seat];
-                        let my_s = state.players[pid].score as f32;
-                        let best_opp = state
-                            .player_order
-                            .iter()
-                            .filter(|p| p.as_str() != pid)
-                            .map(|p| state.players[p].score)
-                            .max()
-                            .unwrap_or(0) as f32;
-                        let margin = ((my_s - best_opp) / 15.0).clamp(-1.0, 1.0);
-                        let rem_turns =
-                            (final_round.saturating_sub(step_rounds[i]) as f32 / 30.0).min(1.0);
-                        g_aux.push(margin);
-                        g_aux.push(rem_turns);
+                    let exec_act = if epsilon > 0.0 && rng.random::<f32>() < epsilon {
+                        let raw_mask = state.legal_mask_with_perm(seat, &IDENTITY_PERM);
+                        let legals: Vec<usize> = (0..ACTION_DIM).filter(|&a| raw_mask[a]).collect();
+                        *legals.choose(&mut rng).unwrap_or(&teacher_act)
+                    } else {
+                        teacher_act
+                    };
+                    if apply_action_id(&mut state, exec_act).is_err() {
+                        break;
                     }
+                    steps += 1;
+                }
 
-                    (g_obs, g_mask, step_actions, g_vals, g_aux, m)
-                })
-                .collect();
+                let tv = terminal_values(&state);
+                let final_round = state.round_num.max(1);
+                let m = steps_data.len();
+                let mut g_obs = Vec::with_capacity(m * OBS_DIM);
+                let mut g_mask = Vec::with_capacity(m * ACTION_DIM);
+                let mut g_acts = Vec::with_capacity(m);
+                let mut g_vals = Vec::with_capacity(m * MAX_PLAYERS);
+                let mut g_aux = Vec::with_capacity(m * AUX_DIM);
 
-            let total: usize = per_game.iter().map(|g| g.5).sum();
-            let mut obs_flat = Vec::with_capacity(total * OBS_DIM);
-            let mut mask_flat = Vec::with_capacity(total * ACTION_DIM);
-            let mut actions_vec = Vec::with_capacity(total);
-            let mut values_flat = Vec::with_capacity(total * MAX_PLAYERS);
-            let mut aux_flat = Vec::with_capacity(total * AUX_DIM);
+                for s in steps_data {
+                    g_obs.extend_from_slice(&s.obs);
+                    g_mask.extend_from_slice(&s.mask);
+                    g_acts.push(s.act);
+                    g_vals.extend_from_slice(&relative_seat_values(&tv, s.seat));
+                    g_aux.push(score_margin(&state, s.seat));
+                    g_aux.push((final_round.saturating_sub(s.round) as f32 / 30.0).min(1.0));
+                }
+                (g_obs, g_mask, g_acts, g_vals, g_aux, m)
+            })
+            .collect();
 
-            for (o, mk, a, v, ax, _) in per_game {
-                obs_flat.extend_from_slice(&o);
-                mask_flat.extend_from_slice(&mk);
-                actions_vec.extend_from_slice(&a);
-                values_flat.extend_from_slice(&v);
-                aux_flat.extend_from_slice(&ax);
-            }
-            (obs_flat, mask_flat, actions_vec, values_flat, aux_flat, total)
-        });
+        let total: usize = per_game.iter().map(|g| g.5).sum();
+        let mut obs = Vec::with_capacity(total * OBS_DIM);
+        let mut mask = Vec::with_capacity(total * ACTION_DIM);
+        let mut acts = Vec::with_capacity(total);
+        let mut vals = Vec::with_capacity(total * MAX_PLAYERS);
+        let mut aux = Vec::with_capacity(total * AUX_DIM);
+        for (o, mk, a, v, ax, _) in per_game {
+            obs.extend_from_slice(&o);
+            mask.extend_from_slice(&mk);
+            acts.extend_from_slice(&a);
+            vals.extend_from_slice(&v);
+            aux.extend_from_slice(&ax);
+        }
+        (obs, mask, acts, vals, aux, total)
+    });
 
     Ok((
-        Array2::from_shape_vec((total_samples, OBS_DIM), obs_flat)
-            .unwrap()
-            .into_pyarray(py),
-        Array2::from_shape_vec((total_samples, ACTION_DIM), mask_flat)
-            .unwrap()
-            .into_pyarray(py),
+        Array2::from_shape_vec((total, OBS_DIM), obs_flat).unwrap().into_pyarray(py),
+        Array2::from_shape_vec((total, ACTION_DIM), mask_flat).unwrap().into_pyarray(py),
         Array1::from_vec(actions_vec).into_pyarray(py),
-        Array2::from_shape_vec((total_samples, MAX_PLAYERS), values_flat)
-            .unwrap()
-            .into_pyarray(py),
-        Array2::from_shape_vec((total_samples, AUX_DIM), aux_flat)
-            .unwrap()
-            .into_pyarray(py),
+        Array2::from_shape_vec((total, MAX_PLAYERS), values_flat).unwrap().into_pyarray(py),
+        Array2::from_shape_vec((total, AUX_DIM), aux_flat).unwrap().into_pyarray(py),
     ))
 }
 
-/// Fast Rust-side benchmark pitting 1 `bot_a` seat against `num_players - 1` `bot_b` seats.
-/// Returns `(bot_a_win_rate, draw_or_tie1st_rate, avg_rounds)`.
 #[pyfunction]
 #[pyo3(signature = (bot_a="strong", bot_b="heuristic", num_games=200, seed=7, num_players=2))]
 fn benchmark_builtins(
@@ -947,17 +713,14 @@ fn benchmark_builtins(
     num_players: usize,
 ) -> PyResult<(f32, f32, f32)> {
     if !(2..=MAX_PLAYERS).contains(&num_players) {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "num_players must be 2, 3, or 4",
-        ));
+        return Err(pyo3::exceptions::PyValueError::new_err("num_players must be 2, 3, or 4"));
     }
     let parse = |s: &str| match s.to_lowercase().as_str() {
         "strong" => OpponentKind::StrongHeuristic,
         "heuristic" => OpponentKind::Heuristic,
         _ => OpponentKind::Random,
     };
-    let ka = parse(bot_a);
-    let kb = parse(bot_b);
+    let (ka, kb) = (parse(bot_a), parse(bot_b));
 
     Ok(py.allow_threads(|| {
         let stats: Vec<(f32, f32, u32)> = (0..num_games)
@@ -975,22 +738,19 @@ fn benchmark_builtins(
                     }
                     steps += 1;
                 }
-                let tv = terminal_values(&state);
-                let win = if tv[a_seat] > 0.99 { 1.0 } else { 0.0 };
-                let draw = if tv[a_seat] <= 0.99 && tv[a_seat] >= 0.0 {
-                    1.0
-                } else {
-                    0.0
-                };
+                let tv = terminal_values(&state)[a_seat];
+                let win = f32::from(tv > 0.99);
+                let draw = f32::from((0.0..=0.99).contains(&tv));
                 (win, draw, state.round_num)
             })
             .collect();
 
         let n = num_games.max(1) as f32;
-        let wins: f32 = stats.iter().map(|s| s.0).sum::<f32>() / n;
-        let draws: f32 = stats.iter().map(|s| s.1).sum::<f32>() / n;
-        let rounds: f32 = stats.iter().map(|s| s.2 as f32).sum::<f32>() / n;
-        (wins, draws, rounds)
+        (
+            stats.iter().map(|s| s.0).sum::<f32>() / n,
+            stats.iter().map(|s| s.1).sum::<f32>() / n,
+            stats.iter().map(|s| s.2 as f32).sum::<f32>() / n,
+        )
     }))
 }
 

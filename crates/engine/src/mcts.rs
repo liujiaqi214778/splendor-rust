@@ -1,0 +1,296 @@
+//! Game-agnostic Determinized PUCT Monte Carlo Tree Search (IS-MCTS).
+//!
+//! Features:
+//! - Root determinization: resamples hidden state across `K` independent worlds
+//! - Dynamic First-Play Urgency (`parent_q - fpu_reduction`, KataGo/LeelaZero style)
+//! - Softmax prior temperature smoothing (`prior_temp > 1.0` opens exploration on sharp PPO priors)
+//! - Zero-sum per-seat value-vector backpropagation (handles 2-4 players and multi-phase turns)
+
+use rand::RngCore;
+
+use crate::base::NeuralState;
+
+#[derive(Debug, Clone)]
+pub struct MctsConfig {
+    pub num_simulations: usize,
+    pub num_determinizations: usize,
+    pub c_puct: f32,
+    pub prior_temp: f32,
+    pub fpu_reduction: f32,
+}
+
+impl Default for MctsConfig {
+    fn default() -> Self {
+        Self {
+            num_simulations: 64,
+            num_determinizations: 2,
+            c_puct: 1.5,
+            prior_temp: 1.5,
+            fpu_reduction: 0.25,
+        }
+    }
+}
+
+/// Leaf value output from a neural policy+value network during MCTS expansion.
+#[derive(Debug, Clone)]
+pub enum LeafValue {
+    /// Legacy 1-dim scalar value in `[-1, 1]` from the acting seat's perspective.
+    Scalar(f32),
+    /// Per-seat clockwise value vector `[v_self, v_opp1, ...]` in `[-1, 1]`.
+    PerSeat(Vec<f32>),
+}
+
+impl LeafValue {
+    /// Convert network output into an absolute per-seat zero-sum value vector (`len == num_players`).
+    pub fn to_player_vec(&self, actor_idx: usize, num_players: usize) -> Vec<f32> {
+        match self {
+            Self::Scalar(v) => {
+                let clamped = v.clamp(-1.0, 1.0);
+                let opp = if num_players > 1 {
+                    -clamped / ((num_players - 1) as f32)
+                } else {
+                    0.0
+                };
+                let mut out = vec![opp; num_players];
+                if actor_idx < num_players {
+                    out[actor_idx] = clamped;
+                }
+                out
+            }
+            Self::PerSeat(arr) => {
+                let k = num_players.min(arr.len());
+                let clamped: Vec<f32> = arr[..k].iter().map(|v| v.clamp(-1.0, 1.0)).collect();
+                let mean = if k > 0 {
+                    clamped.iter().sum::<f32>() / (k as f32)
+                } else {
+                    0.0
+                };
+                let mut out = vec![0.0f32; num_players];
+                for (offset, &val) in clamped.iter().enumerate() {
+                    out[(actor_idx + offset) % num_players] = (val - mean).clamp(-1.0, 1.0);
+                }
+                out
+            }
+        }
+    }
+}
+
+struct MctsNode {
+    state: Box<dyn NeuralState>,
+    actor_idx: usize,
+    legal_actions: Vec<usize>,
+    priors: Vec<f32>,
+    visits: Vec<u32>,
+    value_sum: Vec<f32>,
+    children: Vec<Option<Box<MctsNode>>>,
+    total_visits: u32,
+    init_q: f32,
+}
+
+impl MctsNode {
+    fn new<F>(state: Box<dyn NeuralState>, prior_temp: f32, eval_fn: &mut F) -> (Self, Vec<f32>)
+    where
+        F: FnMut(&[f32], &[bool]) -> (Vec<f32>, LeafValue),
+    {
+        let n_players = state.num_players();
+        let actor_idx = state.current_player_idx();
+        let mask = state.legal_mask();
+        let obs = state.encode_obs();
+        let (logits, leaf_val) = eval_fn(&obs, &mask);
+
+        let legal_actions: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(a, &ok)| ok.then_some(a))
+            .collect();
+        let priors = masked_softmax(&logits, &legal_actions, prior_temp);
+        let k = legal_actions.len();
+
+        let values = leaf_val.to_player_vec(actor_idx, n_players);
+        let init_q = values.get(actor_idx).copied().unwrap_or(0.0);
+        let node = Self {
+            state,
+            actor_idx,
+            legal_actions,
+            priors,
+            visits: vec![0; k],
+            value_sum: vec![0.0; k],
+            children: (0..k).map(|_| None).collect(),
+            total_visits: 0,
+            init_q,
+        };
+        (node, values)
+    }
+
+    fn select_edge(&self, c_puct: f32, fpu_reduction: f32) -> usize {
+        let sqrt_total = (self.total_visits.max(1) as f32).sqrt();
+        let parent_q = if self.total_visits > 0 {
+            let child_sum: f32 = self.value_sum.iter().sum();
+            (self.init_q + child_sum) / ((1 + self.total_visits) as f32)
+        } else {
+            self.init_q
+        };
+        let fpu = (parent_q - fpu_reduction).clamp(-1.0, 1.0);
+
+        let mut best_i = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for i in 0..self.legal_actions.len() {
+            let n = self.visits[i];
+            let q = if n > 0 {
+                self.value_sum[i] / (n as f32)
+            } else {
+                fpu
+            };
+            let u = c_puct * self.priors[i] * sqrt_total / (1.0 + n as f32);
+            if q + u > best_score {
+                best_score = q + u;
+                best_i = i;
+            }
+        }
+        best_i
+    }
+}
+
+fn masked_softmax(logits: &[f32], legal: &[usize], temp: f32) -> Vec<f32> {
+    if legal.is_empty() {
+        return Vec::new();
+    }
+    let inv_t = 1.0 / temp.max(0.1);
+    let max_l = legal
+        .iter()
+        .map(|&a| logits.get(a).copied().unwrap_or(0.0) * inv_t)
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    let mut exps = Vec::with_capacity(legal.len());
+    let mut sum = 0.0f32;
+    for &a in legal {
+        let e = (logits.get(a).copied().unwrap_or(0.0) * inv_t - max_l).exp();
+        exps.push(e);
+        sum += e;
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return vec![1.0 / (legal.len() as f32); legal.len()];
+    }
+    for e in &mut exps {
+        *e /= sum;
+    }
+    exps
+}
+
+/// Run Determinized PUCT MCTS from `state` and return the chosen legal discrete action ID.
+pub fn run_determinized_mcts<F>(
+    state: &dyn NeuralState,
+    config: &MctsConfig,
+    rng: &mut dyn RngCore,
+    mut eval_fn: F,
+) -> usize
+where
+    F: FnMut(&[f32], &[bool]) -> (Vec<f32>, LeafValue),
+{
+    let mask = state.legal_mask();
+    let legal: Vec<usize> = mask
+        .iter()
+        .enumerate()
+        .filter_map(|(a, &ok)| ok.then_some(a))
+        .collect();
+    if legal.is_empty() {
+        return 0;
+    }
+    if legal.len() == 1 {
+        return legal[0];
+    }
+
+    // 0-sim fast path: pure greedy neural policy
+    if config.num_simulations == 0 {
+        let obs = state.encode_obs();
+        let (logits, _) = eval_fn(&obs, &mask);
+        return *legal
+            .iter()
+            .max_by(|&&a, &&b| {
+                logits[a]
+                    .partial_cmp(&logits[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+    }
+
+    let action_dim = state.action_dim();
+    let viewer_idx = state.current_player_idx();
+    let num_dets = config.num_determinizations.max(1).min(config.num_simulations);
+    let base_sims = config.num_simulations / num_dets;
+    let rem_sims = config.num_simulations % num_dets;
+
+    let mut root_visits = vec![0u32; action_dim];
+    let mut root_values = vec![0.0f32; action_dim];
+
+    for det_i in 0..num_dets {
+        let sims = base_sims + usize::from(det_i < rem_sims);
+        let det_state = state.determinize(viewer_idx, rng);
+        let (mut root, _) = MctsNode::new(det_state, config.prior_temp, &mut eval_fn);
+
+        for _ in 0..sims {
+            simulate_once(&mut root, config, &mut eval_fn);
+        }
+
+        for (i, &act) in root.legal_actions.iter().enumerate() {
+            root_visits[act] += root.visits[i];
+            root_values[act] += root.value_sum[i];
+        }
+    }
+
+    // Select legal action with highest visit count (tie-break by average Q)
+    *legal
+        .iter()
+        .max_by(|&&a, &&b| {
+            root_visits[a].cmp(&root_visits[b]).then_with(|| {
+                let qa = if root_visits[a] > 0 {
+                    root_values[a] / (root_visits[a] as f32)
+                } else {
+                    f32::NEG_INFINITY
+                };
+                let qb = if root_visits[b] > 0 {
+                    root_values[b] / (root_visits[b] as f32)
+                } else {
+                    f32::NEG_INFINITY
+                };
+                qa.partial_cmp(&qb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+        .unwrap()
+}
+
+fn simulate_once<F>(node: &mut MctsNode, config: &MctsConfig, eval_fn: &mut F) -> Vec<f32>
+where
+    F: FnMut(&[f32], &[bool]) -> (Vec<f32>, LeafValue),
+{
+    if node.state.is_over() {
+        return node.state.terminal_values();
+    }
+    if node.legal_actions.is_empty() {
+        return vec![0.0; node.state.num_players()];
+    }
+
+    let edge_i = node.select_edge(config.c_puct, config.fpu_reduction);
+    let values = if let Some(child) = node.children[edge_i].as_mut() {
+        simulate_once(child, config, eval_fn)
+    } else {
+        let mut next = node.state.clone_state();
+        let act = node.legal_actions[edge_i];
+        if next.step_action(act).is_err() {
+            vec![-1.0; node.state.num_players()]
+        } else if next.is_over() {
+            next.terminal_values()
+        } else {
+            let (child, leaf_vals) = MctsNode::new(next, config.prior_temp, eval_fn);
+            node.children[edge_i] = Some(Box::new(child));
+            leaf_vals
+        }
+    };
+
+    node.total_visits += 1;
+    node.visits[edge_i] += 1;
+    if node.actor_idx < values.len() {
+        node.value_sum[edge_i] += values[node.actor_idx];
+    }
+    values
+}

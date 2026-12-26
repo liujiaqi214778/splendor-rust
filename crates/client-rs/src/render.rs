@@ -21,8 +21,7 @@ const TEXT_TAGS: [&str; 6] = [
 ];
 
 fn visible_len(s: &str) -> usize {
-    let mut len = 0usize;
-    let mut in_esc = false;
+    let (mut len, mut in_esc) = (0usize, false);
     for ch in s.chars() {
         if in_esc {
             if ch == 'm' {
@@ -54,42 +53,32 @@ fn box_line(content: &str, width: usize) -> String {
     format!("| {} |", pad_right(content, width - 4))
 }
 
+fn json_slice(val: &Value) -> &[Value] {
+    val.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
 pub fn format_room_config(cfg: &Value) -> String {
-    let Some(map) = cfg.as_object() else {
+    let Some(map) = cfg.as_object().filter(|m| !m.is_empty()) else {
         return "(default)".to_string();
     };
-    if map.is_empty() {
-        return "(default)".to_string();
-    }
-    let parts: Vec<String> = map
-        .iter()
-        .map(|(k, v)| {
-            if k == "turn_timeout" {
-                let n = v.as_u64().unwrap_or(0);
-                if n == 0 {
-                    format!("{k}=Unlimited")
-                } else {
-                    format!("{k}={n}s")
-                }
-            } else {
-                format!("{k}={v}")
-            }
+    map.iter()
+        .map(|(k, v)| match (k.as_str(), v.as_u64()) {
+            ("turn_timeout", Some(0)) => format!("{k}=Unlimited"),
+            ("turn_timeout", Some(n)) => format!("{k}={n}s"),
+            _ => format!("{k}={v}"),
         })
-        .collect();
-    parts.join(", ")
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn render_lobby(lobby: &Value, viewer: &str) -> String {
     let w = 88;
-    let players = lobby["players"].as_array().cloned().unwrap_or_default();
-    let rooms = lobby["rooms"].as_array().cloned().unwrap_or_default();
+    let players = json_slice(&lobby["players"]);
+    let rooms = json_slice(&lobby["rooms"]);
 
     let mut lines = vec![
         box_divider(w, '='),
-        box_line(
-            &format!("ONLINE BOARD GAME LOBBY (Rust CLI)  |  Logged in as: {viewer}"),
-            w,
-        ),
+        box_line(&format!("ONLINE BOARD GAME LOBBY (Rust CLI)  |  Logged in as: {viewer}"), w),
         box_divider(w, '-'),
         box_line(&format!("Online Players ({}):", players.len()), w),
     ];
@@ -97,24 +86,19 @@ pub fn render_lobby(lobby: &Value, viewer: &str) -> String {
     if players.is_empty() {
         lines.push(box_line("  (no players online)", w));
     } else {
-        let mut row: Vec<String> = Vec::new();
-        for (idx, p) in players.iter().enumerate() {
-            let name = p["name"].as_str().unwrap_or("?");
-            let status = p["status"].as_str().unwrap_or("?");
-            let you = if name == viewer { " *YOU*" } else { "" };
-            let rtag = p["room_id"]
-                .as_u64()
-                .map(|id| format!(" #{id}"))
-                .unwrap_or_default();
-            let cell = format!("{}. {name}{you} [{status}{rtag}]", idx + 1);
-            row.push(pad_right(&cell, (w - 6) / 2));
-            if row.len() == 2 {
-                lines.push(box_line(&row.join("  "), w));
-                row.clear();
-            }
-        }
-        if !row.is_empty() {
-            lines.push(box_line(&row[0], w));
+        let cells: Vec<String> = players
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let name = p["name"].as_str().unwrap_or("?");
+                let status = p["status"].as_str().unwrap_or("?");
+                let you = if name == viewer { " *YOU*" } else { "" };
+                let rtag = p["room_id"].as_u64().map(|id| format!(" #{id}")).unwrap_or_default();
+                pad_right(&format!("{}. {name}{you} [{status}{rtag}]", idx + 1), (w - 6) / 2)
+            })
+            .collect();
+        for chunk in cells.chunks(2) {
+            lines.push(box_line(&chunk.join("  "), w));
         }
     }
 
@@ -123,22 +107,18 @@ pub fn render_lobby(lobby: &Value, viewer: &str) -> String {
     if rooms.is_empty() {
         lines.push(box_line("  (no rooms available - use 'create' to open one)", w));
     } else {
-        for r in &rooms {
+        for r in rooms {
             let rid = r["room_id"].as_u64().unwrap_or(0);
             let game = r["game"].as_str().unwrap_or("?");
             let st = r["status"].as_str().unwrap_or("?");
             let cnt = r["player_count"].as_u64().unwrap_or(0);
             let mx = r["max_players"].as_u64().unwrap_or(0);
             let scnt = r["spectator_count"].as_u64().unwrap_or(0);
-            let members: Vec<&str> = r["players"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|p| p["name"].as_str()).collect())
-                .unwrap_or_default();
-            let spec_suffix = if scnt > 0 {
-                format!(" (+{scnt} spec)")
-            } else {
-                String::new()
-            };
+            let members: Vec<&str> = json_slice(&r["players"])
+                .iter()
+                .filter_map(|p| p["name"].as_str())
+                .collect();
+            let spec_suffix = if scnt > 0 { format!(" (+{scnt} spec)") } else { String::new() };
             let mem_str = if members.is_empty() {
                 format!("(empty){spec_suffix}")
             } else {
@@ -154,6 +134,21 @@ pub fn render_lobby(lobby: &Value, viewer: &str) -> String {
     lines.join("\n")
 }
 
+fn format_occupied_seat(snum: u64, p: &Value) -> String {
+    let name = p["name"].as_str().unwrap_or("?");
+    let badge = if p["ready"].as_bool().unwrap_or(false) {
+        "\x1b[32;1m[READY]\x1b[0m"
+    } else {
+        "\x1b[33m[WAITING]\x1b[0m"
+    };
+    let bot_tag = if p["is_bot"].as_bool().unwrap_or(false) {
+        format!(" \x1b[36m[BOT: {}]\x1b[0m", p["bot_model"].as_str().unwrap_or("bot"))
+    } else {
+        String::new()
+    };
+    format!("  Seat {snum}: {name:<16} {badge}{bot_tag}")
+}
+
 pub fn render_room_detail(room: &Value) -> String {
     let w = 88;
     let rid = room["room_id"].as_u64().unwrap_or(0);
@@ -167,77 +162,38 @@ pub fn render_room_detail(room: &Value) -> String {
 
     let mut lines = vec![
         box_divider(w, '-'),
-        box_line(
-            &format!(
-                "Room #{rid} [{game}] - {st} ({cnt}/{mx} seats, {scnt} spec, min {mn} to start)"
-            ),
-            w,
-        ),
-        box_line(
-            &format!("Settings: {cfg_str}  (use 'set <key> <val>' before game)"),
-            w,
-        ),
+        box_line(&format!("Room #{rid} [{game}] - {st} ({cnt}/{mx} seats, {scnt} spec, min {mn} to start)"), w),
+        box_line(&format!("Settings: {cfg_str}  (use 'set <key> <val>' before game)"), w),
         box_divider(w, '-'),
     ];
 
     if let Some(seats) = room["seats"].as_array() {
         for slot in seats {
             let snum = slot["seat"].as_u64().unwrap_or(1);
-            if let Some(p) = slot.get("occupant").filter(|v| v.is_object()) {
-                let name = p["name"].as_str().unwrap_or("?");
-                let badge = if p["ready"].as_bool().unwrap_or(false) {
-                    "\x1b[32;1m[READY]\x1b[0m"
-                } else {
-                    "\x1b[33m[WAITING]\x1b[0m"
-                };
-                let bot_tag = if p["is_bot"].as_bool().unwrap_or(false) {
-                    let model = p["bot_model"].as_str().unwrap_or("bot");
-                    format!(" \x1b[36m[BOT: {model}]\x1b[0m")
-                } else {
-                    String::new()
-                };
-                lines.push(box_line(
-                    &format!("  Seat {snum}: {name:<16} {badge}{bot_tag}"),
-                    w,
-                ));
-            } else {
-                lines.push(box_line(
-                    &format!("  Seat {snum}: \x1b[90m(empty)          <- type 'cd {snum}' to sit\x1b[0m"),
-                    w,
-                ));
-            }
+            let line = match slot.get("occupant").filter(|v| v.is_object()) {
+                Some(p) => format_occupied_seat(snum, p),
+                None => format!("  Seat {snum}: \x1b[90m(empty)          <- type 'cd {snum}' to sit\x1b[0m"),
+            };
+            lines.push(box_line(&line, w));
         }
     } else {
-        let players = room["players"].as_array().cloned().unwrap_or_default();
+        let players = json_slice(&room["players"]);
         if players.is_empty() {
             lines.push(box_line("  (no seated players)", w));
         } else {
             for (idx, p) in players.iter().enumerate() {
-                let name = p["name"].as_str().unwrap_or("?");
-                let badge = if p["ready"].as_bool().unwrap_or(false) {
-                    "\x1b[32;1m[READY]\x1b[0m"
-                } else {
-                    "\x1b[33m[WAITING]\x1b[0m"
-                };
-                lines.push(box_line(&format!("  Seat {}: {name:<16} {badge}", idx + 1), w));
+                lines.push(box_line(&format_occupied_seat((idx + 1) as u64, p), w));
             }
         }
     }
 
-    let specs: Vec<&str> = room["spectators"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|s| s["name"].as_str()).collect())
-        .unwrap_or_default();
-    let spec_list = if specs.is_empty() {
-        "(none)".to_string()
-    } else {
-        specs.join(", ")
-    };
+    let specs: Vec<&str> = json_slice(&room["spectators"])
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    let spec_list = if specs.is_empty() { "(none)".to_string() } else { specs.join(", ") };
     lines.push(box_divider(w, '-'));
-    lines.push(box_line(
-        &format!("Spectators ({}): {spec_list}", specs.len()),
-        w,
-    ));
+    lines.push(box_line(&format!("Spectators ({}): {spec_list}", specs.len()), w));
     lines.push(box_line(
         &format!("Tip: 'cd 1-{mx}' sit | 'cd 0' spectate | 'cd ..' lobby | 'ready' ready/start"),
         w,
@@ -248,15 +204,13 @@ pub fn render_room_detail(room: &Value) -> String {
 
 pub fn render_bot_list(data: &Value) -> String {
     let w = 88;
-    let bots = data["bots"].as_array().cloned().unwrap_or_default();
-
     let mut lines = vec![
         box_divider(w, '-'),
         box_line("Available Bots", w),
         box_divider(w, '-'),
         box_line(&format!("  {:<4} {:<24} {}", "ID", "BOT NAME", "DESCRIPTION"), w),
     ];
-    for b in &bots {
+    for b in json_slice(&data["bots"]) {
         let id = b["id"].as_u64().unwrap_or(0);
         let name = b["name"].as_str().unwrap_or("?");
         let desc = b["description"].as_str().unwrap_or("");
@@ -272,26 +226,13 @@ pub fn render_bot_list(data: &Value) -> String {
 }
 
 fn format_costs(cost_val: &Value) -> String {
-    let Some(arr) = cost_val.as_array() else {
-        return "0".to_string();
-    };
-    let parts: Vec<String> = arr
+    let parts: Vec<String> = json_slice(cost_val)
         .iter()
+        .take(5)
         .enumerate()
-        .filter_map(|(i, v)| {
-            let amt = v.as_u64().unwrap_or(0);
-            if amt > 0 && i < 5 {
-                Some(format!("{amt}{}", TEXT_TAGS[i]))
-            } else {
-                None
-            }
-        })
+        .filter_map(|(i, v)| v.as_u64().filter(|&a| a > 0).map(|a| format!("{a}{}", TEXT_TAGS[i])))
         .collect();
-    if parts.is_empty() {
-        "0".to_string()
-    } else {
-        parts.join(" ")
-    }
+    if parts.is_empty() { "0".to_string() } else { parts.join(" ") }
 }
 
 pub fn render_splendor_board(view: &Value, viewer: &str) -> String {
@@ -306,11 +247,9 @@ pub fn render_splendor_board(view: &Value, viewer: &str) -> String {
     let current = view["current_player"].as_str().unwrap_or("-");
     let phase = view["phase"].as_str().unwrap_or("MAIN");
     let is_over = view["is_over"].as_bool().unwrap_or(false);
-    let is_seated_viewer = view["players"]
-        .as_array()
-        .map(|arr| arr.iter().any(|p| p["name"].as_str() == Some(viewer)))
-        .unwrap_or(false);
-    let turn_banner = if !is_seated_viewer {
+    let players = json_slice(&view["players"]);
+    let is_seated = players.iter().any(|p| p["name"].as_str() == Some(viewer));
+    let turn_banner = if !is_seated {
         format!("\x1b[36;1mSPECTATING\x1b[0m | Turn: {current}")
     } else if current == viewer && !is_over {
         "\x1b[32;1mYOUR TURN\x1b[0m".to_string()
@@ -321,16 +260,14 @@ pub fn render_splendor_board(view: &Value, viewer: &str) -> String {
     let mut lines = vec![
         box_divider(w, '='),
         box_line(
-            &format!(
-                "\x1b[1mSPLENDOR\x1b[0m | Round {round_no}{final_flag} | Goal: {goal}pt | Phase: {phase} | {turn_banner}"
-            ),
+            &format!("\x1b[1mSPLENDOR\x1b[0m | Round {round_no}{final_flag} | Goal: {goal}pt | Phase: {phase} | {turn_banner}"),
             w,
         ),
         box_divider(w, '-'),
     ];
 
     // Nobles (max 3 per row)
-    let nobles = view["nobles"].as_array().cloned().unwrap_or_default();
+    let nobles = json_slice(&view["nobles"]);
     if nobles.is_empty() {
         lines.push(box_line("Nobles: (none remaining)", w));
     } else {
@@ -342,90 +279,77 @@ pub fn render_splendor_board(view: &Value, viewer: &str) -> String {
                 pad_right(&format!("#{} [{pts}pt: {}]", i + 1, format_costs(&n["cost"])), 24)
             })
             .collect();
-        for (chunk_idx, chunk) in cells.chunks(3).enumerate() {
-            let prefix = if chunk_idx == 0 { "Nobles:  " } else { "         " };
+        for (idx, chunk) in cells.chunks(3).enumerate() {
+            let prefix = if idx == 0 { "Nobles:  " } else { "         " };
             lines.push(box_line(&format!("{prefix}{}", chunk.join(" ")), w));
         }
     }
 
     // Bank
-    let mut bank_counts = [0u64; 6];
-    if let Some(arr) = view["bank"]["gems"].as_array() {
-        for (i, v) in arr.iter().take(5).enumerate() {
-            bank_counts[i] = v.as_u64().unwrap_or(0);
-        }
-    }
-    bank_counts[5] = view["bank"]["gold"].as_u64().unwrap_or(0);
     let bank_parts: Vec<String> = (0..6)
-        .map(|i| format!("{} x{}", BADGES[i], bank_counts[i]))
+        .map(|i| {
+            let qty = if i < 5 {
+                view["bank"]["gems"][i].as_u64().unwrap_or(0)
+            } else {
+                view["bank"]["gold"].as_u64().unwrap_or(0)
+            };
+            format!("{} x{qty}", BADGES[i])
+        })
         .collect();
     lines.push(box_divider(w, '-'));
     lines.push(box_line(&format!("Bank:    {}", bank_parts.join("   ")), w));
     lines.push(box_divider(w, '-'));
 
     // Tiers 3 -> 1
-    let tier_labels = [
+    for (tier, tlabel) in [
         (3, "\x1b[35;1mTier 3 (***)\x1b[0m"),
         (2, "\x1b[33;1mTier 2 ( **)\x1b[0m"),
         (1, "\x1b[32;1mTier 1 (  *)\x1b[0m"),
-    ];
-    for (tier, tlabel) in tier_labels {
+    ] {
         let tkey = tier.to_string();
-        let cards = view["board"][&tkey].as_array().cloned().unwrap_or_default();
+        let cards = json_slice(&view["board"][&tkey]);
         let rem = view["deck_counts"][&tkey].as_u64().unwrap_or(0);
-        let left_hdr = pad_right(tlabel, 14);
-        let left_rem = pad_right(&format!("Deck: {rem:>2} left"), 14);
-
-        let mut top_cells = Vec::new();
-        let mut bot_cells = Vec::new();
+        let (mut top_cells, mut bot_cells) = (Vec::with_capacity(4), Vec::with_capacity(4));
         for slot in 0..4 {
             if let Some(c) = cards.get(slot) {
-                let bonus = c["bonus"].as_u64().unwrap_or(0) as usize;
+                let bonus = (c["bonus"].as_u64().unwrap_or(0) as usize).min(4);
                 let pts = c["points"].as_u64().unwrap_or(0);
-                top_cells.push(pad_right(
-                    &format!("#{} {} {pts}pt", slot + 1, BADGES[bonus.min(4)]),
-                    17,
-                ));
+                top_cells.push(pad_right(&format!("#{} {} {pts}pt", slot + 1, BADGES[bonus]), 17));
                 bot_cells.push(pad_right(&format!("  {}", format_costs(&c["cost"])), 17));
             } else {
                 top_cells.push(pad_right(&format!("#{} (empty)", slot + 1), 17));
                 bot_cells.push(pad_right("  -", 17));
             }
         }
-        lines.push(box_line(&format!("{left_hdr} {}", top_cells.join(" ")), w));
-        lines.push(box_line(&format!("{left_rem} {}", bot_cells.join(" ")), w));
+        lines.push(box_line(&format!("{} {}", pad_right(tlabel, 14), top_cells.join(" ")), w));
+        lines.push(box_line(
+            &format!("{} {}", pad_right(&format!("Deck: {rem:>2} left"), 14), bot_cells.join(" ")),
+            w,
+        ));
         lines.push(box_divider(w, '-'));
     }
 
     // Players
     let hdr_cols: Vec<String> = (0..6).map(|i| pad_right(BADGES[i], 6)).collect();
     lines.push(box_line(
-        &format!(
-            "{}{}  Tokens  Score",
-            pad_right("Player (gem+card)", 19),
-            hdr_cols.join("  ")
-        ),
+        &format!("{}{}  Tokens  Score", pad_right("Player (gem+card)", 19), hdr_cols.join("  ")),
         w,
     ));
 
-    for p in view["players"].as_array().cloned().unwrap_or_default() {
+    for p in players {
         let pname = p["name"].as_str().unwrap_or("?");
-        let marker = if pname == current && !is_over {
-            "\x1b[32;1m>\x1b[0m"
-        } else {
-            " "
-        };
+        let marker = if pname == current && !is_over { "\x1b[32;1m>\x1b[0m" } else { " " };
         let you = if pname == viewer { "*" } else { "" };
         let label = pad_right(&format!("{marker}{pname}{you}"), 19);
 
-        let mut cells = Vec::new();
-        for c in 0..5 {
-            let g = p["gems"][c].as_u64().unwrap_or(0);
-            let b = p["bonuses"][c].as_u64().unwrap_or(0);
-            cells.push(pad_right(&format!("{g}+{b}"), 6));
-        }
-        let gold = p["gold"].as_u64().unwrap_or(0);
-        cells.push(pad_right(&format!("{gold}+0"), 6));
+        let mut cells: Vec<String> = (0..5)
+            .map(|c| {
+                let g = p["gems"][c].as_u64().unwrap_or(0);
+                let b = p["bonuses"][c].as_u64().unwrap_or(0);
+                pad_right(&format!("{g}+{b}"), 6)
+            })
+            .collect();
+        cells.push(pad_right(&format!("{}+0", p["gold"].as_u64().unwrap_or(0)), 6));
 
         let tok = p["total_tokens"].as_u64().unwrap_or(0);
         let sc = p["score"].as_u64().unwrap_or(0);
@@ -435,30 +359,15 @@ pub fn render_splendor_board(view: &Value, viewer: &str) -> String {
             w,
         ));
 
-        for (r_i, r) in p["reserved"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-        {
+        for (r_i, r) in json_slice(&p["reserved"]).iter().enumerate() {
             let desc = if r["hidden"].as_bool().unwrap_or(false) {
                 format!("R{}: [Blind Tier-{}]", r_i + 1, r["tier"].as_u64().unwrap_or(1))
             } else {
                 let t = r["tier"].as_u64().unwrap_or(1);
-                let b = r["bonus"].as_u64().unwrap_or(0) as usize;
+                let b = (r["bonus"].as_u64().unwrap_or(0) as usize).min(4);
                 let pts = r["points"].as_u64().unwrap_or(0);
-                let btag = if r["blind"].as_bool().unwrap_or(false) {
-                    " (blind)"
-                } else {
-                    ""
-                };
-                format!(
-                    "R{}: [T{t} {} {pts}pt | cost: {}{btag}]",
-                    r_i + 1,
-                    TEXT_TAGS[b.min(4)],
-                    format_costs(&r["cost"])
-                )
+                let btag = if r["blind"].as_bool().unwrap_or(false) { " (blind)" } else { "" };
+                format!("R{}: [T{t} {} {pts}pt | cost: {}{btag}]", r_i + 1, TEXT_TAGS[b], format_costs(&r["cost"]))
             };
             lines.push(box_line(&format!("   Reserved {desc}"), w));
         }
@@ -470,32 +379,39 @@ pub fn render_splendor_board(view: &Value, viewer: &str) -> String {
             lines.push(box_line(&format!("\x1b[33;1m{summary}\x1b[0m"), w));
         }
     } else if current == viewer {
-        if phase == "DISCARD_GEMS" {
-            let ex = view["excess_gems"].as_u64().unwrap_or(1);
-            lines.push(box_line(
-                &format!(
-                    "\x1b[33;1mAction Required:\x1b[0m Discard {ex} excess gem(s) -> e.g. 'discard r u'"
-                ),
-                w,
-            ));
-        } else if phase == "CHOOSE_NOBLE" {
-            let choices: Vec<String> = view["eligible_nobles"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n.to_string())).collect())
-                .unwrap_or_default();
-            lines.push(box_line(
-                &format!(
-                    "\x1b[33;1mAction Required:\x1b[0m Choose visiting noble ({}) -> e.g. 'noble {}'",
-                    choices.join(", "),
-                    choices.first().map(String::as_str).unwrap_or("1")
-                ),
-                w,
-            ));
+        match phase {
+            "DISCARD_GEMS" => {
+                let ex = view["excess_gems"].as_u64().unwrap_or(1);
+                lines.push(box_line(
+                    &format!("\x1b[33;1mAction Required:\x1b[0m Discard {ex} excess gem(s) -> e.g. 'discard r u'"),
+                    w,
+                ));
+            }
+            "CHOOSE_NOBLE" => {
+                let choices: Vec<String> = json_slice(&view["eligible_nobles"])
+                    .iter()
+                    .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+                    .collect();
+                lines.push(box_line(
+                    &format!(
+                        "\x1b[33;1mAction Required:\x1b[0m Choose visiting noble ({}) -> e.g. 'noble {}'",
+                        choices.join(", "),
+                        choices.first().map(String::as_str).unwrap_or("1")
+                    ),
+                    w,
+                ));
+            }
+            _ => {}
         }
     }
 
     lines.push(box_divider(w, '='));
     lines.join("\n")
+}
+
+fn parse_u32(raw: &str, name: &str) -> Result<u32, String> {
+    raw.parse()
+        .map_err(|_| format!("'{name}' must be an integer, got '{raw}'"))
 }
 
 pub fn parse_splendor_command(tokens: &[&str]) -> Result<Value, String> {
@@ -506,74 +422,33 @@ pub fn parse_splendor_command(tokens: &[&str]) -> Result<Value, String> {
     let args = &tokens[1..];
 
     match cmd.as_str() {
-        "take" | "t" => {
-            if args.is_empty() {
-                return Err("Usage: take <c1> [c2] [c3]  (colors: w u g r b)".to_string());
-            }
-            Ok(json!({ "type": "take_gems", "colors": args }))
-        }
-        "buy" | "b" => {
-            if args.len() != 2 {
-                return Err("Usage: buy <tier 1-3> <slot 1-4>".to_string());
-            }
-            let tier: u32 = args[0]
-                .parse()
-                .map_err(|_| format!("'tier' must be an integer, got '{}'", args[0]))?;
-            let slot: u32 = args[1]
-                .parse()
-                .map_err(|_| format!("'slot' must be an integer, got '{}'", args[1]))?;
-            Ok(json!({ "type": "buy_board", "tier": tier, "slot": slot }))
-        }
-        "reserve" | "res" | "u" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err("Usage: reserve <tier 1-3> [slot 1-4]".to_string());
-            }
-            let tier: u32 = args[0]
-                .parse()
-                .map_err(|_| format!("'tier' must be an integer, got '{}'", args[0]))?;
-            let slot: Option<u32> = if args.len() == 2 {
-                Some(
-                    args[1]
-                        .parse()
-                        .map_err(|_| format!("'slot' must be an integer, got '{}'", args[1]))?,
-                )
-            } else {
-                None
-            };
-            Ok(json!({ "type": "reserve", "tier": tier, "slot": slot }))
-        }
-        "redeem" | "r" => {
-            if args.len() > 1 {
-                return Err("Usage: redeem [reserved_index 1-3]".to_string());
-            }
-            let idx: u32 = if args.is_empty() {
-                1
-            } else {
-                args[0]
-                    .parse()
-                    .map_err(|_| format!("'index' must be an integer, got '{}'", args[0]))?
-            };
+        "take" | "t" if !args.is_empty() => Ok(json!({ "type": "take_gems", "colors": args })),
+        "take" | "t" => Err("Usage: take <c1> [c2] [c3]  (colors: w u g r b)".to_string()),
+        "buy" | "b" if args.len() == 2 => Ok(json!({
+            "type": "buy_board",
+            "tier": parse_u32(args[0], "tier")?,
+            "slot": parse_u32(args[1], "slot")?,
+        })),
+        "buy" | "b" => Err("Usage: buy <tier 1-3> <slot 1-4>".to_string()),
+        "reserve" | "res" | "u" if (1..=2).contains(&args.len()) => Ok(json!({
+            "type": "reserve",
+            "tier": parse_u32(args[0], "tier")?,
+            "slot": args.get(1).map(|s| parse_u32(s, "slot")).transpose()?,
+        })),
+        "reserve" | "res" | "u" => Err("Usage: reserve <tier 1-3> [slot 1-4]".to_string()),
+        "redeem" | "r" if args.len() <= 1 => {
+            let idx = args.first().map(|s| parse_u32(s, "index")).transpose()?.unwrap_or(1);
             Ok(json!({ "type": "buy_reserved", "index": idx }))
         }
-        "discard" | "d" => {
-            if args.is_empty() {
-                return Err("Usage: discard <c1> [c2...]  (colors: w u g r b y)".to_string());
-            }
-            Ok(json!({ "type": "discard_gems", "colors": args }))
+        "redeem" | "r" => Err("Usage: redeem [reserved_index 1-3]".to_string()),
+        "discard" | "d" if !args.is_empty() => Ok(json!({ "type": "discard_gems", "colors": args })),
+        "discard" | "d" => Err("Usage: discard <c1> [c2...]  (colors: w u g r b y)".to_string()),
+        "noble" | "n" if args.len() == 1 => {
+            Ok(json!({ "type": "choose_noble", "index": parse_u32(args[0], "noble_number")? }))
         }
-        "noble" | "n" => {
-            if args.len() != 1 {
-                return Err("Usage: noble <noble_number>".to_string());
-            }
-            let idx: u32 = args[0]
-                .parse()
-                .map_err(|_| format!("'noble_number' must be an integer, got '{}'", args[0]))?;
-            Ok(json!({ "type": "choose_noble", "index": idx }))
-        }
+        "noble" | "n" => Err("Usage: noble <noble_number>".to_string()),
         "pass" | "p" => Ok(json!({ "type": "pass" })),
-        _ => Err(format!(
-            "Unknown game command '{cmd}'. Type 'help' to see Splendor commands."
-        )),
+        _ => Err(format!("Unknown game command '{cmd}'. Type 'help' to see Splendor commands.")),
     }
 }
 

@@ -45,8 +45,8 @@ impl NetworkClient {
         let _ = stream.set_nodelay(true);
         let (mut reader, mut writer) = stream.into_split();
 
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Envelope>();
-        let (evt_tx, evt_rx) = mpsc::unbounded_channel::<(String, Value)>();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = mpsc::unbounded_channel();
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Envelope>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -63,22 +63,20 @@ impl NetworkClient {
             let mut reason = "Disconnected from server".to_string();
             loop {
                 match read_envelope(&mut reader).await {
-                    Ok(Some(env)) => match env {
-                        Envelope::Response { ref id, .. } => {
-                            if let Some(tx) = pending_reader.lock().await.remove(id) {
-                                let _ = tx.send(env);
-                            }
+                    Ok(Some(Envelope::Response { id, ok, data, error })) => {
+                        if let Some(tx) = pending_reader.lock().await.remove(&id) {
+                            let _ = tx.send(Envelope::Response { id, ok, data, error });
                         }
-                        Envelope::Event { event, data } => {
-                            if event == "server.closed" {
-                                if let Some(r) = data.get("reason").and_then(|v| v.as_str()) {
-                                    reason = r.to_string();
-                                }
-                            }
-                            let _ = evt_tx.send((event, data));
+                    }
+                    Ok(Some(Envelope::Event { event, data })) => {
+                        if event == "server.closed"
+                            && let Some(r) = data["reason"].as_str()
+                        {
+                            reason = r.to_string();
                         }
-                        Envelope::Request { .. } => {}
-                    },
+                        let _ = evt_tx.send((event, data));
+                    }
+                    Ok(Some(Envelope::Request { .. })) => {}
                     Ok(None) => break,
                     Err(err) => {
                         reason = format!("Connection error: {err}");
@@ -103,10 +101,10 @@ impl NetworkClient {
 
     pub async fn request(&self, action: &str, data: Value) -> Result<Value, ClientError> {
         let req = Envelope::request(action, data);
-        let req_id = match &req {
-            Envelope::Request { id, .. } => id.clone(),
-            _ => unreachable!(),
+        let Envelope::Request { ref id, .. } = req else {
+            unreachable!();
         };
+        let req_id = id.clone();
 
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(req_id.clone(), tx);
@@ -122,16 +120,11 @@ impl NetworkClient {
             .map_err(|_| ClientError::Io("Disconnected while awaiting response".to_string()))?;
 
         match res {
-            Envelope::Response {
-                ok: true, data, ..
-            } => Ok(data),
-            Envelope::Response {
-                ok: false, error, ..
-            } => {
-                let (code, message) = match error {
-                    Some(e) => (e.code, e.message),
-                    None => ("ERROR".to_string(), "Request failed".to_string()),
-                };
+            Envelope::Response { ok: true, data, .. } => Ok(data),
+            Envelope::Response { ok: false, error, .. } => {
+                let (code, message) = error
+                    .map(|e| (e.code, e.message))
+                    .unwrap_or_else(|| ("ERROR".to_string(), "Request failed".to_string()));
                 Err(ClientError::Server { code, message })
             }
             _ => Err(ClientError::Io("Unexpected envelope kind".to_string())),

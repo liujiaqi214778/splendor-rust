@@ -1,11 +1,10 @@
-"""MCP Server exposing Splendor / Board Game client actions to any desktop AI client.
+"""MCP Server exposing Splendor / Board Game client actions to desktop AI clients.
 
 Run via stdio (configured in Antigravity / Claude Desktop / Cursor):
     uv run --directory <path/to/splendor-rust>/client-py boardgame-mcp
 """
 
 import asyncio
-import re
 from typing import Any, Dict, List, Optional
 
 from mcp.server.mcpserver import MCPServer
@@ -17,13 +16,8 @@ from client.renderers import (
     render_bot_list,
     render_lobby_overview,
     render_room_detail,
+    strip_ansi,
 )
-
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-
-
-def _strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)
 
 
 class _MCPGameBridge:
@@ -39,10 +33,14 @@ class _MCPGameBridge:
         self.match_ended_summary: Optional[str] = None
         self._state_changed = asyncio.Event()
 
+    def _reset_session(self) -> None:
+        self.username = self.current_room_id = self.active_game = None
+        self.latest_view = self.match_ended_summary = None
+        self.pending_logs.clear()
+
     async def _on_event(self, event: str, data: Dict[str, Any]) -> None:
-        if event == "room.updated":
-            if data.get("notice"):
-                self.pending_logs.append(f"[Room] {data['notice']}")
+        if event == "room.updated" and data.get("notice"):
+            self.pending_logs.append(f"[Room] {data['notice']}")
         elif event == "game.started":
             self.active_game = str(data.get("game", "Splendor"))
             self.match_ended_summary = None
@@ -51,8 +49,7 @@ class _MCPGameBridge:
             view = data.get("view")
             if isinstance(view, dict):
                 self.latest_view = view
-                if not self.active_game:
-                    self.active_game = str(data.get("game") or view.get("game") or "Splendor")
+                self.active_game = self.active_game or str(data.get("game") or view.get("game") or "Splendor")
             for ev in data.get("events") or []:
                 if isinstance(ev, dict) and ev.get("message"):
                     self.pending_logs.append(f"* {ev['message']}")
@@ -61,10 +58,7 @@ class _MCPGameBridge:
             self.match_ended_summary = summary
             self.pending_logs.append(f"[Match Ended] {summary}")
         elif event == "chat.message":
-            scope = data.get("scope", "chat")
-            sender = data.get("from", "?")
-            msg = data.get("message", "")
-            self.pending_logs.append(f"[{scope}] {sender}: {msg}")
+            self.pending_logs.append(f"[{data.get('scope', 'chat')}] {data.get('from', '?')}: {data.get('message', '')}")
         elif event == "connection.lost":
             self.pending_logs.append(f"[Disconnected] {data.get('reason', 'Connection closed')}")
         self._state_changed.set()
@@ -83,8 +77,7 @@ class _MCPGameBridge:
         if not self.latest_view or not self.username:
             return "(No active game board yet)"
         game_name = self.active_game or str(self.latest_view.get("game", "Splendor"))
-        renderer = RENDERER_REGISTRY.get(game_name)
-        return _strip_ansi(renderer.render_board(self.latest_view, self.username))
+        return strip_ansi(RENDERER_REGISTRY.get(game_name).render_board(self.latest_view, self.username))
 
     def _turn_hint(self) -> str:
         if not self.latest_view:
@@ -92,12 +85,11 @@ class _MCPGameBridge:
         if self.latest_view.get("is_over"):
             return self.match_ended_summary or "Match is over."
         curr = self.latest_view.get("current_player")
-        phase = self.latest_view.get("phase", "MAIN")
         if curr != self.username:
             return f"Waiting for {curr}'s turn."
+        phase = self.latest_view.get("phase", "MAIN")
         if phase == "DISCARD_GEMS":
-            ex = self.latest_view.get("excess_gems", 1)
-            return f"YOUR TURN (DISCARD_GEMS): discard {ex} token(s), e.g. submit_move('discard r')"
+            return f"YOUR TURN (DISCARD_GEMS): discard {self.latest_view.get('excess_gems', 1)} token(s), e.g. submit_move('discard r')"
         if phase == "CHOOSE_NOBLE":
             choices = self.latest_view.get("eligible_nobles", [])
             return f"YOUR TURN (CHOOSE_NOBLE): choose from {choices}, e.g. submit_move('noble {choices[0] if choices else 1}')"
@@ -109,28 +101,38 @@ class _MCPGameBridge:
             "Note: total tokens are hard-capped at 10 (at 8/10 take at most 2, at 9/10 take 1, at 10/10 buy/reserve/pass)."
         )
 
+    def _format_room_or_board(self, room: Dict[str, Any], prefix: Optional[str] = None) -> str:
+        parts = ([prefix] if prefix else []) + [strip_ansi(render_room_detail(room))]
+        if logs := self._drain_logs():
+            parts.append("Events:\n" + "\n".join(logs))
+        if self.latest_view is not None:
+            parts.extend((self._format_board(), self._turn_hint()))
+        return "\n\n".join(parts)
+
+    def _format_turn_report(self, label: str = "Events", fallback_events: Optional[List[Dict[str, Any]]] = None) -> str:
+        parts: List[str] = []
+        if logs := self._drain_logs():
+            parts.append(f"{label}:\n" + "\n".join(logs))
+        elif fallback_events:
+            parts.append(f"{label}:\n" + "\n".join(f"* {e.get('message', '')}" for e in fallback_events))
+        parts.extend((self._format_board(), self._turn_hint()))
+        return "\n\n".join(parts)
+
     async def connect_and_login(self, name: str, host: str, port: int) -> str:
         if self.net is not None:
             await self.net.close()
         self.net = NetworkClient(on_event=self._on_event)
-        self.username = None
-        self.current_room_id = None
-        self.active_game = None
-        self.latest_view = None
-        self.match_ended_summary = None
-        self.pending_logs.clear()
-
+        self._reset_session()
         await self.net.connect(host, port)
         login_data = await self.net.login(name)
         self.username = str(login_data["name"])
-        overview = _strip_ansi(render_lobby_overview(login_data["lobby"], self.username))
+        overview = strip_ansi(render_lobby_overview(login_data["lobby"], self.username))
         return f"Connected to {host}:{port} as '{self.username}'.\n\n{overview}"
 
     async def list_lobby(self) -> str:
         net = self._require_net()
         assert self.username is not None
-        snap = await net.request("lobby.state")
-        return _strip_ansi(render_lobby_overview(snap, self.username))
+        return strip_ansi(render_lobby_overview(await net.request("lobby.state"), self.username))
 
     async def join_or_create_room(
         self,
@@ -141,110 +143,68 @@ class _MCPGameBridge:
     ) -> str:
         net = self._require_net()
         seat_param: Any = seat if seat is not None else ("auto" if ready else None)
-        if room_id is None:
-            payload: Dict[str, Any] = {"game": game}
-            if seat_param is not None:
-                payload["seat"] = seat_param
-            res = await net.request("room.create", payload)
-        else:
-            payload = {"room_id": room_id}
-            if seat_param is not None:
-                payload["seat"] = seat_param
-            res = await net.request("room.join", payload)
-        room = res["room"]
+        action = "room.create" if room_id is None else "room.join"
+        payload: Dict[str, Any] = {"game": game} if room_id is None else {"room_id": room_id}
+        if seat_param is not None:
+            payload["seat"] = seat_param
+        room = (await net.request(action, payload))["room"]
         self.current_room_id = int(room["room_id"])
-        self.latest_view = None
-        self.match_ended_summary = None
+        self.latest_view = self.match_ended_summary = None
 
         if ready:
-            ready_res = await net.request("room.ready")
-            room = ready_res["room"]
-
-        # Brief yield so immediate game.started / game.state push events are captured
+            room = (await net.request("room.ready"))["room"]
         await asyncio.sleep(0.05)
         return self._format_room_or_board(room)
-
-    def _format_room_or_board(self, room: Dict[str, Any], prefix: Optional[str] = None) -> str:
-        parts: List[str] = []
-        if prefix:
-            parts.append(prefix)
-        parts.append(_strip_ansi(render_room_detail(room)))
-        logs = self._drain_logs()
-        if logs:
-            parts.append("Events:\n" + "\n".join(logs))
-        if self.latest_view is not None:
-            parts.append(self._format_board())
-            parts.append(self._turn_hint())
-        return "\n\n".join(parts)
 
     async def select_seat(self, seat: Optional[int], ready: bool = False) -> str:
         net = self._require_net()
         if self.current_room_id is None:
             return "Error: Not in a room. Call join_or_create_room(...) first."
-        seat_val: Optional[int] = seat if (seat is not None and 1 <= seat <= 4) else None
-        res = await net.request("room.seat", {"seat": seat_val})
-        room = res["room"]
+        seat_val = seat if (seat is not None and 1 <= seat <= 4) else None
+        room = (await net.request("room.seat", {"seat": seat_val}))["room"]
 
-        if ready:
-            already_ready = any(
-                p.get("name") == self.username and bool(p.get("ready"))
-                for p in (room.get("players") or [])
-                if isinstance(p, dict)
-            )
-            if not already_ready:
-                ready_res = await net.request("room.ready")
-                room = ready_res["room"]
+        if ready and not any(
+            isinstance(p, dict) and p.get("name") == self.username and bool(p.get("ready"))
+            for p in (room.get("players") or [])
+        ):
+            room = (await net.request("room.ready"))["room"]
 
         await asyncio.sleep(0.05)
-        action_msg = (
-            f"Seated at Seat #{seat_val}."
-            if seat_val is not None
-            else "Moved to the spectator area."
-        )
-        return self._format_room_or_board(room, prefix=action_msg)
+        msg = f"Seated at Seat #{seat_val}." if seat_val is not None else "Moved to the spectator area."
+        return self._format_room_or_board(room, prefix=msg)
 
     async def list_bots(self) -> str:
-        net = self._require_net()
-        data = await net.request("bot.list")
-        return _strip_ansi(render_bot_list(data))
+        return strip_ansi(render_bot_list(await self._require_net().request("bot.list")))
 
     async def add_bot(self, target: str) -> str:
         net = self._require_net()
         if self.current_room_id is None:
             return "Error: Not in a room. Call join_or_create_room(...) first."
         res = await net.request("room.bot_add", {"target": str(target).strip()})
-        room = res["room"]
-        bot_name = res.get("bot_name", "bot")
-        model = res.get("model", target)
         await asyncio.sleep(0.05)
         return self._format_room_or_board(
-            room, prefix=f"Added bot '{bot_name}' ({model})."
+            res["room"], prefix=f"Added bot '{res.get('bot_name', 'bot')}' ({res.get('model', target)})."
         )
 
     async def remove_bot(self, name: Optional[str]) -> str:
         net = self._require_net()
         if self.current_room_id is None:
             return "Error: Not in a room. Call join_or_create_room(...) first."
-        payload: Dict[str, Any] = {"name": name.strip()} if name and name.strip() else {}
+        payload = {"name": name.strip()} if name and name.strip() else {}
         res = await net.request("room.bot_remove", payload)
-        room = res["room"]
-        removed = res.get("removed", "bot")
         await asyncio.sleep(0.05)
-        return self._format_room_or_board(room, prefix=f"Removed bot '{removed}'.")
+        return self._format_room_or_board(res["room"], prefix=f"Removed bot '{res.get('removed', 'bot')}'.")
 
     async def wait_for_turn(self, timeout_sec: int) -> str:
         self._require_net()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(1, timeout_sec)
 
-        while True:
-            if self.match_ended_summary is not None:
+        while self.match_ended_summary is None:
+            if self.latest_view is not None and (
+                self.latest_view.get("is_over") or self.latest_view.get("current_player") == self.username
+            ):
                 break
-            if self.latest_view is not None:
-                if self.latest_view.get("is_over"):
-                    break
-                if self.latest_view.get("current_player") == self.username:
-                    break
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
@@ -254,50 +214,29 @@ class _MCPGameBridge:
             except asyncio.TimeoutError:
                 break
 
-        parts: List[str] = []
-        logs = self._drain_logs()
-        if logs:
-            parts.append("Recent Events:\n" + "\n".join(logs))
-        parts.append(self._format_board())
-        parts.append(self._turn_hint())
-        return "\n\n".join(parts)
+        return self._format_turn_report(label="Recent Events")
 
     async def submit_move(self, command: str) -> str:
         net = self._require_net()
         if not self.active_game:
             return "Error: Not in an active game."
-        tokens = command.strip().split()
-        renderer = RENDERER_REGISTRY.get(self.active_game)
         try:
-            action = renderer.parse_command(tokens, self.latest_view)
+            action = RENDERER_REGISTRY.get(self.active_game).parse_command(command.strip().split(), self.latest_view)
         except CommandParseError as exc:
             return f"Syntax Error: {exc}"
-
         try:
             res = await net.request("game.action", {"action": action})
         except ServerError as exc:
             return f"Illegal Move Rejected: {exc.message}\n{self._turn_hint()}"
 
         await asyncio.sleep(0.05)
-        parts: List[str] = []
-        logs = self._drain_logs()
-        if logs:
-            parts.append("Events:\n" + "\n".join(logs))
-        elif res.get("events"):
-            parts.append(
-                "Events:\n"
-                + "\n".join(f"* {e.get('message', '')}" for e in res["events"])
-            )
-        parts.append(self._format_board())
-        parts.append(self._turn_hint())
-        return "\n\n".join(parts)
+        return self._format_turn_report(label="Events", fallback_events=res.get("events"))
 
     async def send_chat(self, message: str, to: Optional[str]) -> str:
-        net = self._require_net()
         payload: Dict[str, Any] = {"message": message}
         if to:
             payload["to"] = to
-        await net.request("chat.send", payload)
+        await self._require_net().request("chat.send", payload)
         return f"Sent chat{f' to {to}' if to else ''}: {message}"
 
     async def leave_and_disconnect(self) -> str:
@@ -310,9 +249,7 @@ class _MCPGameBridge:
             pass
         await self.net.close()
         self.net = None
-        self.current_room_id = None
-        self.active_game = None
-        self.latest_view = None
+        self._reset_session()
         return "Left room and disconnected cleanly."
 
 
@@ -321,11 +258,7 @@ mcp = MCPServer("splendor-boardgame")
 
 
 @mcp.tool()
-async def connect_and_login(
-    name: str = "AI_Bot",
-    host: str = "127.0.0.1",
-    port: int = 26104,
-) -> str:
+async def connect_and_login(name: str = "AI_Bot", host: str = "127.0.0.1", port: int = 26104) -> str:
     """Connect to the online board game server and log in as a player."""
     return await bridge.connect_and_login(name=name, host=host, port=port)
 
@@ -355,10 +288,7 @@ async def join_or_create_room(
 
 
 @mcp.tool()
-async def select_seat(
-    seat: Optional[int] = None,
-    ready: bool = False,
-) -> str:
+async def select_seat(seat: Optional[int] = None, ready: bool = False) -> str:
     """Sit in a numbered seat (1-4) inside the current waiting room, or stand up to spectate (seat=null or 0).
 
     Args:

@@ -24,11 +24,7 @@ def encode_frame(payload: Dict[str, Any]) -> bytes:
 class JsonStream:
     """Async framed JSON reader/writer over an asyncio TCP connection."""
 
-    def __init__(
-        self,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-    ) -> None:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._reader = reader
         self._writer = writer
         self._write_lock = asyncio.Lock()
@@ -59,29 +55,19 @@ class JsonStream:
                 return False
 
     async def recv(self) -> Optional[Dict[str, Any]]:
-        """Read exactly one framed JSON message. Returns None on clean EOF / disconnect."""
+        """Read one framed JSON message. Returns None on clean EOF / disconnect."""
         try:
             header = await self._reader.readexactly(HEADER_STRUCT.size)
-        except asyncio.IncompleteReadError as exc:
-            if not exc.partial:
+            (length,) = HEADER_STRUCT.unpack(header)
+            if length == 0 or length > MAX_FRAME_BYTES:
                 self._closed = True
-                return None
-            self._closed = True
-            raise ProtocolError("Truncated frame header") from exc
-        except (ConnectionError, OSError):
-            self._closed = True
-            return None
-
-        (length,) = HEADER_STRUCT.unpack(header)
-        if length == 0 or length > MAX_FRAME_BYTES:
-            self._closed = True
-            raise ProtocolError(f"Invalid frame length: {length}")
-
-        try:
+                raise ProtocolError(f"Invalid frame length: {length}")
             body = await self._reader.readexactly(length)
         except asyncio.IncompleteReadError as exc:
             self._closed = True
-            raise ProtocolError("Truncated frame body") from exc
+            if not exc.partial:
+                return None
+            raise ProtocolError("Truncated frame") from exc
         except (ConnectionError, OSError):
             self._closed = True
             return None
@@ -96,7 +82,6 @@ class JsonStream:
         return obj
 
     async def close(self) -> None:
-        """Gracefully close the underlying stream."""
         if self._closed:
             return
         self._closed = True

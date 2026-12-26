@@ -11,35 +11,13 @@ from .cli import BoardGameCLI
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Online TUI Board Game Client")
-    parser.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="Server IP/hostname (default: 127.0.0.1)",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=DEFAULT_PORT,
-        help=f"Server port (default: {DEFAULT_PORT})",
-    )
-    parser.add_argument(
-        "--name",
-        default=None,
-        help="Player username (1-15 chars, no spaces)",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=("cli", "tui"),
-        default="cli",
-        help="Frontend UI mode: 'cli' (default command mode) or 'tui' (interactive Textual UI)",
-    )
-    parser.add_argument(
-        "--tui",
-        action="store_true",
-        help="Shortcut for '--mode tui'",
-    )
-    return parser.parse_args()
+    p = argparse.ArgumentParser(description="Online Board Game Client (CLI / Textual TUI)")
+    p.add_argument("--host", default="127.0.0.1", help="Server IP/hostname (default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Server port (default: {DEFAULT_PORT})")
+    p.add_argument("--name", default=None, help="Player username (1-15 chars, no spaces)")
+    p.add_argument("--mode", choices=("cli", "tui"), default="cli", help="UI mode: cli or tui")
+    p.add_argument("--tui", action="store_true", help="Shortcut for '--mode tui'")
+    return p.parse_args()
 
 
 def main() -> int:
@@ -63,9 +41,8 @@ def main() -> int:
 
         return run_tui(host=args.host, port=args.port, username=name)
 
-    cli = BoardGameCLI(host=args.host, port=args.port, username=name)
     try:
-        return asyncio.run(cli.run())
+        return asyncio.run(BoardGameCLI(host=args.host, port=args.port, username=name).run())
     except KeyboardInterrupt:
         print("\nBye!")
         return 0

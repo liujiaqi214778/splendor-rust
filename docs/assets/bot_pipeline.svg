@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" width="920" height="390" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="4" y="4" width="912" height="382" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="460" y="34" text-anchor="middle" font-size="15.5" font-weight="700" fill="#0F172A">Game-Agnostic Bot Discovery &amp; Lock-Free Turn Dispatch</text>
+
+  <!-- Left Panel: Discovery -->
+  <rect x="26" y="52" width="318" height="314" rx="11" fill="#F5F3FF" stroke="#A78BFA" stroke-width="1.4"/>
+  <text x="185" y="75" text-anchor="middle" font-size="13" font-weight="700" fill="#4C1D95">1. BotCatalog (Discovery &amp; Factory)</text>
+
+  <g filter="url(#sh)">
+    <rect x="46" y="92" width="278" height="58" rx="8" fill="#FFFFFF" stroke="#C4B5FD"/>
+    <text x="185" y="114" text-anchor="middle" font-size="12" font-weight="700" fill="#0F172A">id=0 · HeuristicBot</text>
+    <text x="185" y="133" text-anchor="middle" font-size="10.5" fill="#475569">Delegates to GameMatch::heuristic_pick()</text>
+
+    <rect x="46" y="164" width="278" height="68" rx="8" fill="#FFFFFF" stroke="#93C5FD"/>
+    <text x="185" y="186" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">models/*.onnx · OnnxMctsBot</text>
+    <text x="185" y="204" text-anchor="middle" font-size="10.5" fill="#475569">Pure-Rust tract-onnx (cached weights)</text>
+    <text x="185" y="220" text-anchor="middle" font-size="10" fill="#2563EB">Generic MCTS via NeuralState trait</text>
+
+    <rect x="46" y="246" width="278" height="68" rx="8" fill="#FFFFFF" stroke="#6EE7B7"/>
+    <text x="185" y="268" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">Ollama /api/tags · OllamaBot</text>
+    <text x="185" y="286" text-anchor="middle" font-size="10.5" fill="#475569">JSON-Schema choice + 1-line plan memo</text>
+    <text x="185" y="302" text-anchor="middle" font-size="10" fill="#059669">Retry once, fallback to Heuristic on error</text>
+  </g>
+  <text x="185" y="346" text-anchor="middle" font-size="10.5" font-weight="600" fill="#5B21B6">Client RPC sees clean model list only</text>
+
+  <!-- Connector -->
+  <line x1="344" y1="208" x2="378" y2="208" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Right Panel: 3-Phase Lock-Free Execution -->
+  <rect x="382" y="52" width="512" height="314" rx="11" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.4"/>
+  <text x="638" y="75" text-anchor="middle" font-size="13" font-weight="700" fill="#1E3A8A">2. Lock-Free Turn Dispatch (Per Bot / Delegated Turn)</text>
+
+  <g filter="url(#sh)">
+    <!-- Phase 1 -->
+    <rect x="404" y="92" width="468" height="72" rx="9" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.5"/>
+    <rect x="416" y="102" width="128" height="22" rx="11" fill="#FEF3C7"/>
+    <text x="480" y="117" text-anchor="middle" font-size="10.5" font-weight="700" fill="#92400E">Phase 1 · Locked (µs)</text>
+    <text x="556" y="117" font-size="11.5" font-weight="700" fill="#0F172A">Snapshot BotTurnContext &amp; Bump bot_gen</text>
+    <text x="418" y="140" font-size="10.5" fill="#475569">Build legal_actions + heuristic_choice; clone NeuralState or prompt only if needed.</text>
+    <text x="418" y="155" font-size="10.5" font-weight="600" fill="#B45309">Drop Room Mutex immediately before spawning async task.</text>
+
+    <!-- Phase 2 -->
+    <rect x="404" y="186" width="468" height="72" rx="9" fill="#FFFFFF" stroke="#10B981" stroke-width="1.5"/>
+    <rect x="416" y="196" width="138" height="22" rx="11" fill="#D1FAE5"/>
+    <text x="485" y="211" text-anchor="middle" font-size="10.5" font-weight="700" fill="#065F46">Phase 2 · Unlocked</text>
+    <text x="566" y="211" font-size="11.5" font-weight="700" fill="#0F172A">tokio::spawn → agent.decide(ctx, &amp;compute)</text>
+    <text x="418" y="234" font-size="10.5" fill="#475569">ONNX + MCTS runs on Rayon ComputePool; Ollama runs async HTTP /api/chat.</text>
+    <text x="418" y="249" font-size="10.5" font-weight="600" fill="#047857">Chat, spectators, other rooms, and leave/cancel stay 100% responsive.</text>
+
+    <!-- Phase 3 -->
+    <rect x="404" y="280" width="468" height="68" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5"/>
+    <rect x="416" y="290" width="138" height="22" rx="11" fill="#DBEAFE"/>
+    <text x="485" y="305" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1D4ED8">Phase 3 · Re-Locked</text>
+    <text x="566" y="305" font-size="11.5" font-weight="700" fill="#0F172A">Commit Decision &amp; Broadcast State</text>
+    <text x="418" y="328" font-size="10.5" fill="#475569">Verify bot_gen == expected &amp;&amp; Playing → apply_action() → views → next turn.</text>
+  </g>
+
+  <line x1="638" y1="164" x2="638" y2="183" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+  <line x1="638" y1="258" x2="638" y2="277" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+</svg>

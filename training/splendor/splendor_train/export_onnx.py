@@ -9,13 +9,7 @@ from pathlib import Path
 import onnx
 import torch
 
-from splendor_train.model import (
-    ACTION_DIM,
-    OBS_DIM,
-    VALUE_DIM,
-    OnnxExportWrapper,
-    SplendorActorCritic,
-)
+from splendor_train.model import OnnxExportWrapper, load_checkpoint
 
 
 def export_to_onnx(
@@ -24,33 +18,15 @@ def export_to_onnx(
     description: str | None = None,
     opset: int = 17,
 ) -> Path:
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    cfg = ckpt.get("config", {})
-    num_players = int(cfg.get("num_players", 2))
-    value_dim = int(cfg.get("value_dim", VALUE_DIM))
-
-    if onnx_output_path is None:
-        onnx_output_path = f"../../models/splendor_ppo_{num_players}.onnx"
-
-    core = SplendorActorCritic(
-        obs_dim=cfg.get("obs_dim", OBS_DIM),
-        action_dim=cfg.get("action_dim", ACTION_DIM),
-        hidden_dim=cfg.get("hidden_dim", 256),
-        num_blocks=cfg.get("num_blocks", 2),
-        value_dim=value_dim,
-    )
-    core.load_state_dict(ckpt["model_state"])
-    core.eval()
-
-    wrapper = OnnxExportWrapper(core)
-    wrapper.eval()
-
-    out_path = Path(onnx_output_path)
+    core, ckpt = load_checkpoint(checkpoint_path, torch.device("cpu"))
+    num_players = int(ckpt.get("config", {}).get("num_players", 2))
+    out_path = Path(onnx_output_path or f"../../models/splendor_ppo_{num_players}.onnx")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    wrapper = OnnxExportWrapper(core).eval()
     dummy_obs = torch.randn(1, core.obs_dim, dtype=torch.float32)
 
-    # Export with static batch=1 for maximum compatibility & optimization inside Rust `tract-onnx`
+    # Static batch=1 maximizes graph optimization in pure-Rust `tract-onnx`
     torch.onnx.export(
         wrapper,
         (dummy_obs,),
@@ -62,52 +38,35 @@ def export_to_onnx(
         output_names=["logits", "value"],
         dynamo=False,
     )
-
-    model_proto = onnx.load(str(out_path))
-    onnx.checker.check_model(model_proto)
-
-    eval_info = ckpt.get("eval", {})
-    if description is None:
-        description = f"Splendor {num_players}P Neural+MCTS · Maskable PPO"
+    onnx.checker.check_model(onnx.load(str(out_path)))
 
     meta = {
         "game": "Splendor",
         "num_players": num_players,
         "obs_dim": core.obs_dim,
         "action_dim": core.action_dim,
-        "value_dim": value_dim,
+        "value_dim": core.value_dim,
         "parameters": core.count_parameters(),
         "stage": ckpt.get("stage", "unknown"),
         "total_hero_steps": ckpt.get("total_hero_steps", 0),
-        "description": description,
-        "eval": eval_info,
+        "description": description or f"Splendor {num_players}P Neural+MCTS · Maskable PPO",
+        "eval": ckpt.get("eval", {}),
     }
     meta_path = out_path.with_suffix(".meta.json")
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    size_kb = out_path.stat().st_size / 1024.0
-    print(
-        f"[ONNX] Exported {out_path} ({size_kb:.1f} KB, {core.count_parameters():,} params, "
-        f"{num_players}P, value_dim={value_dim})"
-    )
-    print(f"[ONNX] Wrote metadata -> {meta_path}")
+    print(f"[ONNX] Exported {out_path} ({out_path.stat().st_size / 1024:.1f} KB, {core.count_parameters():,} params) + {meta_path}")
     return out_path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export Splendor PyTorch checkpoint to ONNX")
-    parser.add_argument("--checkpoint", type=str, required=True)
-    parser.add_argument("--output", type=str, default=None)
-    parser.add_argument("--description", type=str, default=None)
-    parser.add_argument("--opset", type=int, default=17)
-    args = parser.parse_args()
-
-    export_to_onnx(
-        checkpoint_path=args.checkpoint,
-        onnx_output_path=args.output,
-        description=args.description,
-        opset=args.opset,
-    )
+    p = argparse.ArgumentParser(description="Export Splendor PyTorch checkpoint to ONNX")
+    p.add_argument("--checkpoint", type=str, required=True)
+    p.add_argument("--output", type=str, default=None)
+    p.add_argument("--description", type=str, default=None)
+    p.add_argument("--opset", type=int, default=17)
+    args = p.parse_args()
+    export_to_onnx(args.checkpoint, args.output, args.description, args.opset)
 
 
 if __name__ == "__main__":

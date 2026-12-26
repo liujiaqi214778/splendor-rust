@@ -4,14 +4,7 @@ import asyncio
 import socket
 from typing import Any, Awaitable, Callable, Dict, Optional
 
-from protocol import (
-    JsonStream,
-    KIND_EVT,
-    KIND_RES,
-    PROTOCOL_VERSION,
-    ProtocolError,
-    make_request,
-)
+from protocol import JsonStream, KIND_EVT, KIND_RES, PROTOCOL_VERSION, ProtocolError, make_request
 
 EventCallback = Callable[[str, Dict[str, Any]], Awaitable[None]]
 
@@ -40,21 +33,18 @@ class NetworkClient:
     def is_connected(self) -> bool:
         return self._stream is not None and not self._stream.is_closed
 
-    async def connect(self, host: str, port: int) -> None:
-        reader, writer = await asyncio.open_connection(host, port)
+    def _attach_stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._stream = JsonStream(reader, writer)
         self._reader_task = asyncio.create_task(self._read_loop())
+
+    async def connect(self, host: str, port: int) -> None:
+        self._attach_stream(*(await asyncio.open_connection(host, port)))
 
     async def connect_sock(self, sock: socket.socket) -> None:
-        reader, writer = await asyncio.open_connection(sock=sock)
-        self._stream = JsonStream(reader, writer)
-        self._reader_task = asyncio.create_task(self._read_loop())
+        self._attach_stream(*(await asyncio.open_connection(sock=sock)))
 
     async def login(self, name: str) -> Dict[str, Any]:
-        data = await self.request(
-            "auth.login",
-            {"version": PROTOCOL_VERSION, "name": name},
-        )
+        data = await self.request("auth.login", {"version": PROTOCOL_VERSION, "name": name})
         self.username = str(data["name"])
         return data
 
@@ -69,13 +59,11 @@ class NetworkClient:
 
         req = make_request(action, data)
         req_id = req["id"]
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+        fut: asyncio.Future[Dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = fut
 
         try:
-            sent = await self._stream.send(req)
-            if not sent:
+            if not await self._stream.send(req):
                 raise ConnectionError("Connection closed while sending request")
             res = await asyncio.wait_for(fut, timeout=timeout)
         finally:
@@ -111,8 +99,7 @@ class NetworkClient:
                     break
                 kind = msg.get("kind")
                 if kind == KIND_RES:
-                    req_id = str(msg.get("id", ""))
-                    fut = self._pending.get(req_id)
+                    fut = self._pending.get(str(msg.get("id", "")))
                     if fut is not None and not fut.done():
                         fut.set_result(msg)
                 elif kind == KIND_EVT:

@@ -1,29 +1,20 @@
-# `client-py/` — Standalone Reusable Python Thin Client (CLI + Textual TUI + MCP)
+# `client-py/` — Python Thin Client (CLI, Textual TUI & MCP)
 
-This directory contains a completely standalone Python client (managed by `uv` + Python 3.14) comprising only `protocol/` and `client/` — **no server or game rule logic** — connecting directly to the Rust `boardgame-server` in either pure CLI mode or interactive full-screen Textual TUI mode.
+Standalone Python client (`protocol/` + `client/`) with zero game-rule logic, connecting directly to `boardgame-server` over Wire Protocol v2.0.
 
 ## Usage
 
 ```bash
-cd client-py
-uv sync
-
-# Default pure CLI mode against the Rust server
-uv run client.py --host 127.0.0.1 --port 26104 --name alice
-
-# Interactive Textual TUI mode against the Rust server
-uv run client.py --host 127.0.0.1 --port 26104 --name alice --tui
+cd client-py && uv sync
+uv run client.py --host 127.0.0.1 --port 26104 --name alice        # CLI
+uv run client.py --host 127.0.0.1 --port 26104 --name alice --tui  # Textual TUI
 ```
 
-## Cross-Language Integration Tests
-
-Build the Rust server from the repository root (`cargo build`), then run:
+## Tests & MCP
 
 ```bash
-cd client-py
+# Build Rust server first (`cargo build -p boardgame-server`)
 uv run pytest -v
 ```
 
-## MCP Server Mode (Play with Desktop AI Agents)
-
-This package includes a standard stdio MCP Server (`boardgame-mcp`). See **[MCP_README.md](MCP_README.md)** for configuration and match instructions.
+For desktop AI agent play via stdio MCP (`boardgame-mcp`), see **[MCP_README.md](MCP_README.md)**.

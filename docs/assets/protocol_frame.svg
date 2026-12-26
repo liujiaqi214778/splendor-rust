@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 220" width="860" height="220" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <rect x="4" y="4" width="852" height="212" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="430" y="32" text-anchor="middle" font-size="15" font-weight="700" fill="#0F172A">Wire Protocol v2.0 — Framing &amp; Envelope Kinds</text>
+
+  <!-- Binary Frame -->
+  <rect x="34" y="50" width="246" height="58" rx="8" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.6"/>
+  <text x="157" y="75" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1E3A8A">Length Header (4 Bytes, !I)</text>
+  <text x="157" y="95" text-anchor="middle" font-size="11" font-family="SFMono-Regular, Menlo, Consolas, monospace" fill="#2563EB">0x00 0x00 0x00 0x3A</text>
+
+  <rect x="280" y="50" width="546" height="58" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+  <text x="553" y="75" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065F46">UTF-8 JSON Payload (N Bytes · max 1 MiB)</text>
+  <text x="553" y="95" text-anchor="middle" font-size="11" font-family="SFMono-Regular, Menlo, Consolas, monospace" fill="#047857">{"kind":"req","id":"a1b2","action":"game.action","data":{...}}</text>
+
+  <!-- Envelope Cards -->
+  <rect x="34" y="130" width="250" height="68" rx="9" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.4"/>
+  <text x="159" y="153" text-anchor="middle" font-size="12" font-weight="700" fill="#1D4ED8">req · Client → Server</text>
+  <text x="159" y="172" text-anchor="middle" font-size="10.5" fill="#475569">id · action · data</text>
+  <text x="159" y="188" text-anchor="middle" font-size="10" fill="#64748B">RPC command (matched by id)</text>
+
+  <rect x="305" y="130" width="250" height="68" rx="9" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.4"/>
+  <text x="430" y="153" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">res · Server → Client</text>
+  <text x="430" y="172" text-anchor="middle" font-size="10.5" fill="#475569">id · ok · data · error</text>
+  <text x="430" y="188" text-anchor="middle" font-size="10" fill="#64748B">Resolves client Future</text>
+
+  <rect x="576" y="130" width="250" height="68" rx="9" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.4"/>
+  <text x="701" y="153" text-anchor="middle" font-size="12" font-weight="700" fill="#6D28D9">evt · Server → Client</text>
+  <text x="701" y="172" text-anchor="middle" font-size="10.5" fill="#475569">event · data</text>
+  <text x="701" y="188" text-anchor="middle" font-size="10" fill="#64748B">Async broadcast (state/chat/timer)</text>
+</svg>

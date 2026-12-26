@@ -452,7 +452,6 @@ dependencies = [
 name = "boardgame-engine"
 version = "0.1.0"
 dependencies = [
- "futures",
  "rand 0.9.5",
  "rayon",
  "serde",
