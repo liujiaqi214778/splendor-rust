@@ -147,6 +147,7 @@ class BoardGameTUIApp(App[int]):
         self.net = NetworkClient(on_event=self._on_server_event)
 
         self.current_room: Optional[Dict[str, Any]] = None
+        self.seat: Optional[int] = None
         self.active_game: Optional[str] = None
         self.game_widget: Optional[GameTUIWidget] = None
         self._room_ids_in_table: List[int] = []
@@ -161,7 +162,7 @@ class BoardGameTUIApp(App[int]):
                         with Horizontal(classes="toolbar"):
                             yield Button("Refresh", id="btn-refresh", variant="primary")
                             yield Button("+ New Room", id="btn-create-room", variant="success")
-                            yield Button("Join Selected", id="btn-join-selected")
+                            yield Button("Enter / Watch", id="btn-join-selected")
                         yield DataTable(id="rooms-table", cursor_type="row")
                         yield Static("Online Players: -", id="online-players")
 
@@ -169,6 +170,12 @@ class BoardGameTUIApp(App[int]):
                     with Vertical(id="pane-room"):
                         yield Static("Room #-", id="room-header")
                         yield Static("", id="room-seats")
+                        with Horizontal(classes="toolbar", id="seat-bar"):
+                            yield Button("Seat 1", id="btn-seat-1")
+                            yield Button("Seat 2", id="btn-seat-2")
+                            yield Button("Seat 3", id="btn-seat-3")
+                            yield Button("Seat 4", id="btn-seat-4")
+                            yield Button("Spectate", id="btn-spectate", variant="default")
                         with Horizontal(id="config-bar"):
                             yield Label("Timeout(s):")
                             yield Input(value="0", id="inp-timeout", placeholder="0=off")
@@ -244,12 +251,16 @@ class BoardGameTUIApp(App[int]):
             rid = int(r["room_id"])
             self._room_ids_in_table.append(rid)
             members = ", ".join(p["name"] for p in r.get("players", [])) or "(empty)"
+            spec_cnt = int(r.get("spectator_count") or 0)
+            seat_col = f"{r['player_count']}/{r['max_players']}" + (
+                f" (+{spec_cnt}s)" if spec_cnt > 0 else ""
+            )
             cfg = format_room_config(r.get("config") or {})
             table.add_row(
                 f"#{rid}",
                 str(r["game"]),
                 str(r["status"]),
-                f"{r['player_count']}/{r['max_players']}",
+                seat_col,
                 cfg,
                 members,
                 key=str(rid),
@@ -268,26 +279,67 @@ class BoardGameTUIApp(App[int]):
 
     def _enter_room_pane(self, room: Dict[str, Any]) -> None:
         self.current_room = room
+        self.seat = None
+        for p in room.get("players") or []:
+            if p.get("name") == self.username:
+                sval = p.get("seat")
+                self.seat = int(sval) if sval is not None else None
+                break
+
         self.query_one("#stage-switcher", ContentSwitcher).current = "pane-room"
         rid = room["room_id"]
         cfg = room.get("config") or {}
         cfg_str = format_room_config(cfg)
+        role_tag = f"Seat #{self.seat}" if self.seat is not None else "SPECTATING"
         self.query_one("#room-header", Static).update(
             f"Room #{rid} \\[{escape(str(room['game']))}]  |  {room['status']} "
-            f"({room['player_count']}/{room['max_players']}, min {room['min_players']})  |  {escape(cfg_str)}"
+            f"({room['player_count']}/{room['max_players']}, min {room['min_players']})  |  "
+            f"[cyan]{role_tag}[/]  |  {escape(cfg_str)}"
         )
 
         seat_lines = []
-        for idx, p in enumerate(room.get("players") or [], 1):
-            badge = "[bold green]READY[/]" if p.get("ready") else "[yellow]WAITING[/]"
-            me = " [cyan](you)[/]" if p.get("name") == self.username else ""
-            btag = (
-                f" [magenta]\\[BOT: {escape(str(p.get('bot_model') or 'bot'))}][/]"
-                if p.get("is_bot")
-                else ""
-            )
-            seat_lines.append(f"Seat {idx}: [bold]{escape(str(p['name']))}[/]{me}{btag} — {badge}")
-        self.query_one("#room-seats", Static).update("\n".join(seat_lines) or "(empty)")
+        seat_slots = room.get("seats")
+        if isinstance(seat_slots, list) and seat_slots:
+            for slot in seat_slots:
+                s_num = slot.get("seat", 1)
+                occ = slot.get("occupant")
+                if isinstance(occ, dict):
+                    badge = "[bold green]READY[/]" if occ.get("ready") else "[yellow]WAITING[/]"
+                    me = " [cyan](you)[/]" if occ.get("name") == self.username else ""
+                    btag = (
+                        f" [magenta]\\[BOT: {escape(str(occ.get('bot_model') or 'bot'))}][/]"
+                        if occ.get("is_bot")
+                        else ""
+                    )
+                    seat_lines.append(
+                        f"Seat {s_num}: [bold]{escape(str(occ['name']))}[/]{me}{btag} — {badge}"
+                    )
+                else:
+                    seat_lines.append(f"Seat {s_num}: [dim](empty — click 'Seat {s_num}' to sit)[/]")
+        else:
+            for idx, p in enumerate(room.get("players") or [], 1):
+                badge = "[bold green]READY[/]" if p.get("ready") else "[yellow]WAITING[/]"
+                me = " [cyan](you)[/]" if p.get("name") == self.username else ""
+                btag = (
+                    f" [magenta]\\[BOT: {escape(str(p.get('bot_model') or 'bot'))}][/]"
+                    if p.get("is_bot")
+                    else ""
+                )
+                seat_lines.append(
+                    f"Seat {idx}: [bold]{escape(str(p['name']))}[/]{me}{btag} — {badge}"
+                )
+
+        spectators = room.get("spectators") or []
+        spec_names = [
+            f"[cyan]{escape(str(s.get('name')))} (you)[/]"
+            if s.get("name") == self.username
+            else escape(str(s.get("name")))
+            for s in spectators
+        ]
+        seat_lines.append(
+            f"[bold cyan]Spectators ({len(spectators)}):[/] " + (", ".join(spec_names) or "(none)")
+        )
+        self.query_one("#room-seats", Static).update("\n".join(seat_lines))
 
         self.query_one("#inp-timeout", Input).value = str(cfg.get("turn_timeout", 0))
         if "target_score" in cfg:
@@ -329,8 +381,14 @@ class BoardGameTUIApp(App[int]):
     async def _join_room_by_id(self, room_id: int) -> None:
         try:
             res = await self.net.request("room.join", {"room_id": room_id})
-            self._enter_room_pane(res["room"])
-            self._log(f"[cyan]Joined Room #{room_id}.[/]")
+            room = res["room"]
+            self.current_room = room
+            if room.get("status") != "PLAYING" or self.game_widget is None:
+                self._enter_room_pane(room)
+            if room.get("status") == "PLAYING":
+                self._log(f"[cyan]Entered Room #{room_id} (spectating live match).[/]")
+            else:
+                self._log(f"[cyan]Entered Room #{room_id} (spectating — pick a seat 1-4 to play).[/]")
         except (ServerError, ConnectionError) as exc:
             self._log(f"[red]{exc}[/]")
 
@@ -409,6 +467,19 @@ class BoardGameTUIApp(App[int]):
                 self._log(f"[red]{escape(str(exc))}[/]")
             return
 
+        if bid in ("btn-seat-1", "btn-seat-2", "btn-seat-3", "btn-seat-4", "btn-spectate"):
+            seat_num = None if bid == "btn-spectate" else int(bid.rsplit("-", 1)[1])
+            try:
+                res = await self.net.request("room.seat", {"seat": seat_num})
+                self._enter_room_pane(res["room"])
+                if seat_num is not None:
+                    self._log(f"[cyan]Seated at Seat #{seat_num}.[/]")
+                else:
+                    self._log("[cyan]Returned to spectator area.[/]")
+            except (ServerError, ConnectionError) as exc:
+                self._log(f"[red]{escape(str(exc))}[/]")
+            return
+
         if bid == "btn-ready":
             try:
                 await self.net.request("room.ready")
@@ -420,6 +491,7 @@ class BoardGameTUIApp(App[int]):
             try:
                 res = await self.net.request("room.leave")
                 self.current_room = None
+                self.seat = None
                 self.active_game = None
                 self.game_widget = None
                 self.query_one("#stage-switcher", ContentSwitcher).current = "pane-lobby"
@@ -491,7 +563,9 @@ class BoardGameTUIApp(App[int]):
                 self._log(f"[cyan]\\[Room][/] {escape(str(data['notice']))}")
             room = data.get("room")
             if isinstance(room, dict) and self.active_game is None:
-                members = {p.get("name") for p in room.get("players", [])}
+                members = {p.get("name") for p in room.get("players", [])} | {
+                    s.get("name") for s in room.get("spectators", [])
+                }
                 if self.username in members:
                     self._enter_room_pane(room)
             return
@@ -513,6 +587,15 @@ class BoardGameTUIApp(App[int]):
                     game_name,
                     int(data.get("turn_timeout_sec") or 0),
                 )
+            is_seated = any(p.get("name") == self.username for p in (view.get("players") or []))
+            if not is_seated:
+                rid = self.current_room["room_id"] if self.current_room else "?"
+                self.query_one("#game-top-title", Static).update(
+                    f"Room #{rid} — {game_name} [cyan]\\[SPECTATING][/]"
+                )
+                self.query_one("#btn-leave-game", Button).label = "Leave Watch"
+            else:
+                self.query_one("#btn-leave-game", Button).label = "Leave / Forfeit"
             for ev in data.get("events") or []:
                 if isinstance(ev, dict) and ev.get("message"):
                     self._log(f"• {escape(str(ev['message']))}")

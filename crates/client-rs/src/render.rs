@@ -129,14 +129,20 @@ pub fn render_lobby(lobby: &Value, viewer: &str) -> String {
             let st = r["status"].as_str().unwrap_or("?");
             let cnt = r["player_count"].as_u64().unwrap_or(0);
             let mx = r["max_players"].as_u64().unwrap_or(0);
+            let scnt = r["spectator_count"].as_u64().unwrap_or(0);
             let members: Vec<&str> = r["players"]
                 .as_array()
                 .map(|arr| arr.iter().filter_map(|p| p["name"].as_str()).collect())
                 .unwrap_or_default();
-            let mem_str = if members.is_empty() {
-                "(empty)".to_string()
+            let spec_suffix = if scnt > 0 {
+                format!(" (+{scnt} spec)")
             } else {
-                members.join(", ")
+                String::new()
+            };
+            let mem_str = if members.is_empty() {
+                format!("(empty){spec_suffix}")
+            } else {
+                format!("{}{spec_suffix}", members.join(", "))
             };
             lines.push(box_line(
                 &format!("  Room #{rid:<2} | {game:<10} | {st:<7} | {cnt}/{mx} | {mem_str}"),
@@ -154,6 +160,7 @@ pub fn render_room_detail(room: &Value) -> String {
     let game = room["game"].as_str().unwrap_or("?");
     let st = room["status"].as_str().unwrap_or("?");
     let cnt = room["player_count"].as_u64().unwrap_or(0);
+    let scnt = room["spectator_count"].as_u64().unwrap_or(0);
     let mn = room["min_players"].as_u64().unwrap_or(2);
     let mx = room["max_players"].as_u64().unwrap_or(4);
     let cfg_str = format_room_config(&room["config"]);
@@ -161,7 +168,9 @@ pub fn render_room_detail(room: &Value) -> String {
     let mut lines = vec![
         box_divider(w, '-'),
         box_line(
-            &format!("Room #{rid} [{game}] - Status: {st} ({cnt}/{mx}, min {mn} to start)"),
+            &format!(
+                "Room #{rid} [{game}] - {st} ({cnt}/{mx} seats, {scnt} spec, min {mn} to start)"
+            ),
             w,
         ),
         box_line(
@@ -171,29 +180,68 @@ pub fn render_room_detail(room: &Value) -> String {
         box_divider(w, '-'),
     ];
 
-    let players = room["players"].as_array().cloned().unwrap_or_default();
-    if players.is_empty() {
-        lines.push(box_line("  (room is empty)", w));
+    if let Some(seats) = room["seats"].as_array() {
+        for slot in seats {
+            let snum = slot["seat"].as_u64().unwrap_or(1);
+            if let Some(p) = slot.get("occupant").filter(|v| v.is_object()) {
+                let name = p["name"].as_str().unwrap_or("?");
+                let badge = if p["ready"].as_bool().unwrap_or(false) {
+                    "\x1b[32;1m[READY]\x1b[0m"
+                } else {
+                    "\x1b[33m[WAITING]\x1b[0m"
+                };
+                let bot_tag = if p["is_bot"].as_bool().unwrap_or(false) {
+                    let model = p["bot_model"].as_str().unwrap_or("bot");
+                    format!(" \x1b[36m[BOT: {model}]\x1b[0m")
+                } else {
+                    String::new()
+                };
+                lines.push(box_line(
+                    &format!("  Seat {snum}: {name:<16} {badge}{bot_tag}"),
+                    w,
+                ));
+            } else {
+                lines.push(box_line(
+                    &format!("  Seat {snum}: \x1b[90m(empty)          <- type 'cd {snum}' to sit\x1b[0m"),
+                    w,
+                ));
+            }
+        }
     } else {
-        for (idx, p) in players.iter().enumerate() {
-            let name = p["name"].as_str().unwrap_or("?");
-            let badge = if p["ready"].as_bool().unwrap_or(false) {
-                "\x1b[32;1m[READY]\x1b[0m"
-            } else {
-                "\x1b[33m[WAITING]\x1b[0m"
-            };
-            let bot_tag = if p["is_bot"].as_bool().unwrap_or(false) {
-                let model = p["bot_model"].as_str().unwrap_or("bot");
-                format!(" \x1b[36m[BOT: {model}]\x1b[0m")
-            } else {
-                String::new()
-            };
-            lines.push(box_line(
-                &format!("  Seat {}: {name:<16} {badge}{bot_tag}", idx + 1),
-                w,
-            ));
+        let players = room["players"].as_array().cloned().unwrap_or_default();
+        if players.is_empty() {
+            lines.push(box_line("  (no seated players)", w));
+        } else {
+            for (idx, p) in players.iter().enumerate() {
+                let name = p["name"].as_str().unwrap_or("?");
+                let badge = if p["ready"].as_bool().unwrap_or(false) {
+                    "\x1b[32;1m[READY]\x1b[0m"
+                } else {
+                    "\x1b[33m[WAITING]\x1b[0m"
+                };
+                lines.push(box_line(&format!("  Seat {}: {name:<16} {badge}", idx + 1), w));
+            }
         }
     }
+
+    let specs: Vec<&str> = room["spectators"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|s| s["name"].as_str()).collect())
+        .unwrap_or_default();
+    let spec_list = if specs.is_empty() {
+        "(none)".to_string()
+    } else {
+        specs.join(", ")
+    };
+    lines.push(box_divider(w, '-'));
+    lines.push(box_line(
+        &format!("Spectators ({}): {spec_list}", specs.len()),
+        w,
+    ));
+    lines.push(box_line(
+        &format!("Tip: 'cd 1-{mx}' sit | 'cd 0' spectate | 'cd ..' lobby | 'ready' ready/start"),
+        w,
+    ));
     lines.push(box_divider(w, '-'));
     lines.join("\n")
 }
@@ -258,7 +306,13 @@ pub fn render_splendor_board(view: &Value, viewer: &str) -> String {
     let current = view["current_player"].as_str().unwrap_or("-");
     let phase = view["phase"].as_str().unwrap_or("MAIN");
     let is_over = view["is_over"].as_bool().unwrap_or(false);
-    let turn_banner = if current == viewer && !is_over {
+    let is_seated_viewer = view["players"]
+        .as_array()
+        .map(|arr| arr.iter().any(|p| p["name"].as_str() == Some(viewer)))
+        .unwrap_or(false);
+    let turn_banner = if !is_seated_viewer {
+        format!("\x1b[36;1mSPECTATING\x1b[0m | Turn: {current}")
+    } else if current == viewer && !is_over {
         "\x1b[32;1mYOUR TURN\x1b[0m".to_string()
     } else {
         format!("Turn: {current}")
@@ -543,13 +597,14 @@ pub fn lobby_help() -> &'static str {
     "Lobby & Room Commands (append '-h' to any command for detailed usage):\n\
   refresh / ls           Show online players and rooms\n\
   create [game]          Create and join a new room (default: Splendor)\n\
-  join / cd <room_id>    Join a waiting room ('cd ..' leaves room)\n\
-  info [room_id]         Show seats, settings, and ready status of a room\n\
+  join / cd <room_id>    Enter room spectator area (works for WAITING or PLAYING rooms)\n\
+  cd <1-4> / cd 0        Inside room: pick Seat 1-4, or any other number to spectate ('cd ..' leaves)\n\
+  info [room_id]         Show seats, spectators, settings, and ready status of a room\n\
   set [key value]        View or change room settings before game (e.g. 'set timeout 60')\n\
   bot list               List available bots (<id, bot_name>) discovered by server\n\
   bot add <id|name>      Add a bot to the current waiting room\n\
   bot rm [bot_name]      Remove a bot from the current waiting room\n\
-  ready                  Toggle ready status (game starts when all ready)\n\
+  ready / start          Toggle ready (seated) or start an all-bot exhibition match (spectator)\n\
   leave / quit           Leave current room back to lobby\n\
   chat <msg>             Chat in current room (or lobby)\n\
   send <user> <msg>      Send private message to an online player\n\
@@ -565,7 +620,7 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
             "Usage: create [game_name]\n  Create a new waiting room and auto-join it (default game: Splendor).",
         ),
         "join" | "cd" => Some(
-            "Usage: join <room_id> | cd <room_id>\n  Join a waiting room by ID. Use 'cd ..' or 'join -1' to return to lobby.",
+            "Usage:\n  In lobby: cd <room_id>  Enter room spectator area (also watches active games)\n  In room:  cd <1-4>      Sit in Seat 1..4\n            cd <other>    Return to spectator area (e.g. 'cd 0' or 'cd 9')\n            cd ..         Leave room back to lobby",
         ),
         "info" | "ginfo" => Some(
             "Usage: info [room_id]\n  Show seats, bots, settings, and ready statuses of a room (defaults to current room).",
@@ -579,8 +634,8 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
         "auto" | "delegate" => Some(
             "Usage (during an active match):\n  auto list             List available bots (<id, bot_name>)\n  auto <id|name>        Delegate your turns to a bot (e.g. 'auto 0', 'auto 1', 'auto qwen3:8b')\n  auto off              Stop auto-play and resume manual control",
         ),
-        "ready" => Some(
-            "Usage: ready\n  Toggle READY / WAITING status in your current room. Match starts when all seated players are ready.",
+        "ready" | "start" => Some(
+            "Usage: ready | start\n  Seated player: toggle READY / WAITING (match starts when all seated players are ready).\n  Spectator: starts an all-bot match when 2+ bots are seated.",
         ),
         "leave" | "quit" => Some(
             "Usage: leave | quit\n  Leave the current room back to lobby (in-game: forfeits match and returns to lobby).",

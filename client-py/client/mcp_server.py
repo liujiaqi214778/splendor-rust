@@ -135,12 +135,20 @@ class _MCPGameBridge:
         room_id: Optional[int],
         game: str,
         ready: bool,
+        seat: Optional[int] = None,
     ) -> str:
         net = self._require_net()
+        seat_param: Any = seat if seat is not None else ("auto" if ready else None)
         if room_id is None:
-            res = await net.request("room.create", {"game": game})
+            payload: Dict[str, Any] = {"game": game}
+            if seat_param is not None:
+                payload["seat"] = seat_param
+            res = await net.request("room.create", payload)
         else:
-            res = await net.request("room.join", {"room_id": room_id})
+            payload = {"room_id": room_id}
+            if seat_param is not None:
+                payload["seat"] = seat_param
+            res = await net.request("room.join", payload)
         room = res["room"]
         self.current_room_id = int(room["room_id"])
         self.latest_view = None
@@ -270,9 +278,10 @@ async def join_or_create_room(
     room_id: Optional[int] = 0,
     game: str = "Splendor",
     ready: bool = True,
+    seat: Optional[int] = None,
 ) -> str:
-    """Join a room by ID (or create one if room_id is null) and optionally mark ready."""
-    return await bridge.join_or_create_room(room_id=room_id, game=game, ready=ready)
+    """Join a room by ID (or create one if room_id is null), optionally pick a seat (1-4) and mark ready."""
+    return await bridge.join_or_create_room(room_id=room_id, game=game, ready=ready, seat=seat)
 
 
 @mcp.tool()

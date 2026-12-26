@@ -41,6 +41,7 @@ struct Args {
 struct CliState {
     username: String,
     current_room: Option<Value>,
+    seat: Option<usize>,
     ready: bool,
     delegated_model: Option<String>,
     active_game: Option<String>,
@@ -52,6 +53,16 @@ impl CliState {
         if let (Some(game), Some(view)) = (&self.active_game, &self.current_view) {
             let turn = view["current_player"].as_str().unwrap_or("-");
             let is_over = view["is_over"].as_bool().unwrap_or(false);
+            let is_seated_player = view["players"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .any(|p| p["name"].as_str() == Some(self.username.as_str()))
+                })
+                .unwrap_or(false);
+            if !is_seated_player {
+                return format!("[{game} | \x1b[36;1mSPECTATING\x1b[0m | turn: {turn}] > ");
+            }
             if !is_over {
                 if let Some(model) = &self.delegated_model {
                     return format!("[{game} | \x1b[36;1mAUTO: {model}\x1b[0m | turn: {turn}] > ");
@@ -70,17 +81,25 @@ impl CliState {
         }
         if let Some(room) = &self.current_room {
             let rid = room["room_id"].as_u64().unwrap_or(0);
-            let st = if self.ready { "READY" } else { "WAITING" };
-            return format!("[Room #{rid} | {} ({st})] > ", self.username);
+            return match self.seat {
+                Some(s) => {
+                    let st = if self.ready { "READY" } else { "WAITING" };
+                    format!("[Room #{rid} | {} (Seat {s} | {st})] > ", self.username)
+                }
+                None => format!("[Room #{rid} | {} (SPECTATING)] > ", self.username),
+            };
         }
         format!("[Lobby | {}] > ", self.username)
     }
 
     fn sync_room(&mut self, room: Value) {
+        self.seat = None;
+        self.ready = false;
         self.delegated_model = None;
         if let Some(arr) = room["players"].as_array() {
-            for p in arr {
+            for (idx, p) in arr.iter().enumerate() {
                 if p["name"].as_str() == Some(self.username.as_str()) {
+                    self.seat = Some(p["seat"].as_u64().map(|n| n as usize).unwrap_or(idx + 1));
                     self.ready = p["ready"].as_bool().unwrap_or(false);
                     self.delegated_model = p["delegate_model"].as_str().map(|s| s.to_string());
                 }
@@ -91,6 +110,7 @@ impl CliState {
 
     fn clear_room_and_game(&mut self) {
         self.current_room = None;
+        self.seat = None;
         self.ready = false;
         self.delegated_model = None;
         self.active_game = None;
@@ -181,6 +201,7 @@ async fn run_cli(args: Args) {
     let mut state = CliState {
         username: username.clone(),
         current_room: None,
+        seat: None,
         ready: false,
         delegated_model: None,
         active_game: None,
@@ -229,14 +250,21 @@ fn handle_server_event(state: &mut CliState, event: &str, data: Value) -> bool {
         "room.updated" => {
             let room = data.get("room").cloned();
             if let Some(r) = &room {
-                let is_member = r["players"]
+                let in_players = r["players"]
                     .as_array()
                     .map(|arr| {
                         arr.iter()
                             .any(|p| p["name"].as_str() == Some(state.username.as_str()))
                     })
                     .unwrap_or(false);
-                if is_member {
+                let in_specs = r["spectators"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .any(|p| p["name"].as_str() == Some(state.username.as_str()))
+                    })
+                    .unwrap_or(false);
+                if in_players || in_specs {
                     state.sync_room(r.clone());
                 }
             }
@@ -462,10 +490,22 @@ async fn handle_user_line(net: &NetworkClient, state: &mut CliState, line: &str)
                     println!("In-game: use 'auto list' / 'auto <id|name>' / 'auto off' for bot delegation.");
                 }
             }
+            "cd" | "join" => {
+                if args.first().copied().map(|a| matches!(a, ".." | "-" | "/")).unwrap_or(false) {
+                    leave_room(net, state).await;
+                } else {
+                    println!("Match is in progress. Use 'leave' or 'cd ..' to return to lobby.");
+                }
+            }
             "leave" | "quit" => match net.request("room.leave", json!({})).await {
                 Ok(res) => {
+                    let was_spec = state.seat.is_none();
                     state.clear_room_and_game();
-                    println!("Left the game and returned to lobby.");
+                    if was_spec {
+                        println!("Stopped spectating and returned to lobby.");
+                    } else {
+                        println!("Left the game and returned to lobby.");
+                    }
                     println!("{}", render_lobby(&res["lobby"], &state.username));
                 }
                 Err(e) => println!("[Rejected] {e}"),
@@ -505,27 +545,58 @@ async fn handle_user_line(net: &NetworkClient, state: &mut CliState, line: &str)
         }
         "join" | "cd" => {
             if args.is_empty() {
-                println!("Usage: join/cd <room_id>");
+                if state.current_room.is_some() {
+                    println!("Usage (in room): cd <1-4> to sit, cd 0 (or other number) to spectate, cd .. to leave.");
+                } else {
+                    println!("Usage (in lobby): join/cd <room_id>");
+                }
                 return false;
             }
             if matches!(args[0], ".." | "-" | "/") {
                 leave_room(net, state).await;
                 return false;
             }
-            let Ok(rid) = args[0].parse::<i64>() else {
-                println!("Room ID must be an integer.");
+            let Ok(num) = args[0].parse::<i64>() else {
+                println!("Argument must be an integer (or '..' to return to lobby).");
                 return false;
             };
-            if rid < 0 {
-                leave_room(net, state).await;
-                return false;
-            }
-            match net.request("room.join", json!({ "room_id": rid })).await {
-                Ok(res) => {
-                    state.sync_room(res["room"].clone());
-                    println!("{}", render_room_detail(&res["room"]));
+            if state.current_room.is_some() {
+                // Inside a room: `cd 1..=max` picks a seat; any other integer returns to spectator area.
+                let max_seats = state
+                    .current_room
+                    .as_ref()
+                    .and_then(|r| r["max_players"].as_u64())
+                    .unwrap_or(4) as i64;
+                let payload = if num >= 1 && num <= max_seats {
+                    json!({ "seat": num })
+                } else {
+                    json!({ "seat": Value::Null })
+                };
+                match net.request("room.seat", payload).await {
+                    Ok(res) => {
+                        state.sync_room(res["room"].clone());
+                        if let Some(s) = res["seat"].as_u64() {
+                            println!("Seated at Seat #{s}.");
+                        } else {
+                            println!("Moved to the spectator area.");
+                        }
+                    }
+                    Err(e) => println!("[Rejected] {e}"),
                 }
-                Err(e) => println!("[Rejected] {e}"),
+            } else {
+                if num < 0 {
+                    println!("Room ID must be a non-negative integer.");
+                    return false;
+                }
+                match net.request("room.join", json!({ "room_id": num })).await {
+                    Ok(res) => {
+                        state.sync_room(res["room"].clone());
+                        if res["room"]["status"].as_str() != Some("PLAYING") {
+                            println!("{}", render_room_detail(&res["room"]));
+                        }
+                    }
+                    Err(e) => println!("[Rejected] {e}"),
+                }
             }
         }
         "leave" | "quit" => {
@@ -554,7 +625,7 @@ async fn handle_user_line(net: &NetworkClient, state: &mut CliState, line: &str)
                 Err(e) => println!("[Rejected] {e}"),
             }
         }
-        "ready" => match net.request("room.ready", json!({})).await {
+        "ready" | "start" => match net.request("room.ready", json!({})).await {
             Ok(res) => state.sync_room(res["room"].clone()),
             Err(e) => println!("[Rejected] {e}"),
         },

@@ -116,9 +116,13 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
                 lambda: switcher.current == "pane-lobby" and bool(app._room_ids_in_table),
             )
 
-            # Alice joins Room #0 and configures target_score=12
+            # Alice enters Room #0 (spectator area first), sits at Seat #1, configures target_score=12
             app.query_one("#btn-join-selected", Button).press()
             await self._wait_until(pilot, lambda: switcher.current == "pane-room")
+            self.assertIsNone(app.seat)
+
+            app.query_one("#btn-seat-1", Button).press()
+            await self._wait_until(pilot, lambda: app.seat == 1)
 
             app.query_one("#inp-target-score", Input).value = "12"
             app.query_one("#btn-apply-config", Button).press()
@@ -127,8 +131,9 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
                 lambda: (app.current_room or {}).get("config", {}).get("target_score") == 12,
             )
 
-            # Bob joins Room #0 & readies; Alice clicks Ready -> Rust server starts Splendor!
+            # Bob joins Room #0, takes Seat #2 & readies; Alice clicks Ready -> Rust server starts Splendor!
             await bob.request("room.join", {"room_id": 0})
+            await bob.request("room.seat", {"seat": 2})
             await bob.request("room.ready")
             app.query_one("#btn-ready", Button).press()
             await self._wait_until(
@@ -138,6 +143,15 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
 
             bob_state = await self._wait_event(bob, "game.state")
             self.assertEqual(bob_state["view"]["winning_score"], 12)
+
+            # A 3rd client enters Room #0 mid-game as a live spectator!
+            watcher = await self._connect_py_client("watcher")
+            watch_res = await watcher.request("room.join", {"room_id": 0})
+            self.assertEqual(watch_res["room"]["status"], "PLAYING")
+            watcher_init = await self._wait_event(watcher, "game.state")
+            self.assertEqual(watcher_init["view"]["winning_score"], 12)
+            with self.assertRaises(ServerError):
+                await watcher.request("game.action", {"action": {"type": "pass"}})
 
             if bob_state["view"]["current_player"] == "bob":
                 await bob.request("game.action", {"action": {"type": "pass"}})
@@ -189,6 +203,17 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
             )["reserved"][0]
             self.assertTrue(alice_res_for_bob["hidden"])
 
+            # Spectator also receives blind-reserved card with hidden=True and leaves without forfeiting match
+            while True:
+                w_ev = await self._wait_event(watcher, "game.state")
+                w_alice = next(
+                    p for p in w_ev["view"]["players"] if p["name"] == "alice"
+                )
+                if w_alice["reserved"]:
+                    self.assertTrue(w_alice["reserved"][0]["hidden"])
+                    break
+            await watcher.request("room.leave")
+
             # Alice leaves via TUI button -> Bob receives forfeit game.ended from Rust server
             app.query_one("#btn-leave-game", Button).press()
             ended = await self._wait_event(bob, "game.ended")
@@ -210,14 +235,23 @@ class RustServerPythonClientE2ETests(unittest.IsolatedAsyncioTestCase):
             await cli._dispatch_line("take -h")
             await cli._dispatch_line("bot list")
             await cli._dispatch_line("cd 1")
+            self.assertIsNone(cli.seat)
+            await cli._dispatch_line("cd 2")
+            self.assertEqual(cli.seat, 2)
+            await cli._dispatch_line("cd 99")
+            self.assertIsNone(cli.seat)
             await cli._dispatch_line("bot add 0")
             await cli._dispatch_line("bot rm")
+            await cli._dispatch_line("cd ..")
+            self.assertIsNone(cli.current_room)
 
         out = buf.getvalue()
         self.assertIn("bot list", out)
         self.assertIn("Take 3 distinct gems", out)
         self.assertIn("heuristic", out)
         self.assertNotIn("Ollama", out)
+        self.assertIn("Seated at Seat #2", out)
+        self.assertIn("Moved to the spectator area", out)
         self.assertIn("Added bot Bot_heuristic", out)
         self.assertIn("Removed bot Bot_heuristic", out)
 

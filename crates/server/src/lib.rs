@@ -271,7 +271,7 @@ mod tests {
         let res = bob.recv().await.unwrap().unwrap();
         assert!(matches!(res, Envelope::Response { ok: true, .. }));
 
-        // Alice joins Room #0 & sets turn_timeout=1, target_score=12
+        // Alice joins Room #0 (enters spectator area first), sits at Seat #1 & configures room
         alice
             .send(&Envelope::request_with_id(
                 "j1",
@@ -284,6 +284,19 @@ mod tests {
         assert!(matches!(join_res, Envelope::Response { id, ok: true, .. } if id == "j1"));
 
         alice
+            .send(&Envelope::request_with_id("s1", "room.seat", json!({"seat": 1})))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "s1"
+            {
+                assert!(ok);
+                break;
+            }
+        }
+
+        alice
             .send(&Envelope::request_with_id(
                 "c1",
                 "room.config",
@@ -291,16 +304,18 @@ mod tests {
             ))
             .await
             .unwrap();
-        let cfg_res = alice.recv().await.unwrap().unwrap();
-        if let Envelope::Response { ok, data, .. } = cfg_res {
-            assert!(ok);
-            assert_eq!(data["room"]["config"]["turn_timeout"], json!(1));
-            assert_eq!(data["room"]["config"]["target_score"], json!(12));
-        } else {
-            panic!("Expected response for room.config");
+        loop {
+            if let Envelope::Response { id, ok, data, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "c1"
+            {
+                assert!(ok);
+                assert_eq!(data["room"]["config"]["turn_timeout"], json!(1));
+                assert_eq!(data["room"]["config"]["target_score"], json!(12));
+                break;
+            }
         }
 
-        // Bob joins Room #0 & both ready
+        // Bob joins Room #0, sits at Seat #2 & both ready
         bob.send(&Envelope::request_with_id(
             "j2",
             "room.join",
@@ -309,6 +324,18 @@ mod tests {
         .await
         .unwrap();
         let _ = bob.recv().await.unwrap().unwrap();
+
+        bob.send(&Envelope::request_with_id("s2", "room.seat", json!({"seat": 2})))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, .. } = bob.recv().await.unwrap().unwrap()
+                && id == "s2"
+            {
+                assert!(ok);
+                break;
+            }
+        }
 
         alice
             .send(&Envelope::request_with_id("r1", "room.ready", json!({})))
@@ -468,7 +495,7 @@ mod tests {
         let blocked = server.execute_admin_command("ollama serve").await;
         assert!(blocked.contains("blocked"));
 
-        // 2. Join Room #0, add bot by numeric ID "1" (qwen3:8b), and ready up -> starts match
+        // 2. Join Room #0, sit at Seat #1, add bot by numeric ID "1" (qwen3:8b), and ready up -> starts match
         alice
             .send(&Envelope::request_with_id("j1", "room.join", json!({"room_id": 0})))
             .await
@@ -476,14 +503,30 @@ mod tests {
         let _ = alice.recv().await.unwrap().unwrap();
 
         alice
+            .send(&Envelope::request_with_id("s1", "room.seat", json!({"seat": 1})))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "s1"
+            {
+                assert!(ok);
+                break;
+            }
+        }
+
+        alice
             .send(&Envelope::request_with_id("ba", "room.bot_add", json!({"target": "1"})))
             .await
             .unwrap();
-        if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
-            assert!(ok);
-            assert_eq!(data["model"], json!("qwen3:8b"));
-        } else {
-            panic!("Expected room.bot_add response");
+        loop {
+            if let Envelope::Response { id, ok, data, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "ba"
+            {
+                assert!(ok);
+                assert_eq!(data["model"], json!("qwen3:8b"));
+                break;
+            }
         }
 
         alice
@@ -686,12 +729,25 @@ mod tests {
         assert!(rep_b.contains("ONNX Models:"));
         assert!(rep_b.contains("splendor_ppo"));
 
-        // 2. Join Room #0, add `splendor_ppo` by name, ready up, and verify bot plays legally
+        // 2. Join Room #0, sit at Seat #1, add `splendor_ppo` by name, ready up, and verify bot plays legally
         alice
             .send(&Envelope::request_with_id("j1", "room.join", json!({"room_id": 0})))
             .await
             .unwrap();
         let _ = alice.recv().await.unwrap().unwrap();
+
+        alice
+            .send(&Envelope::request_with_id("s1", "room.seat", json!({"seat": 1})))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "s1"
+            {
+                assert!(ok);
+                break;
+            }
+        }
 
         alice
             .send(&Envelope::request_with_id(
@@ -701,11 +757,14 @@ mod tests {
             ))
             .await
             .unwrap();
-        if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
-            assert!(ok);
-            assert_eq!(data["model"], json!("splendor_ppo"));
-        } else {
-            panic!("Expected room.bot_add response");
+        loop {
+            if let Envelope::Response { id, ok, data, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "ba"
+            {
+                assert!(ok);
+                assert_eq!(data["model"], json!("splendor_ppo"));
+                break;
+            }
         }
 
         alice
@@ -746,6 +805,306 @@ mod tests {
             }
         }
         assert!(onnx_turns >= 2);
+
+        server.shutdown_handle().notify_waiters();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_spectator_mode_seat_selection_live_watch_and_bot_exhibition() {
+        let pool = ComputePool::new(2).unwrap();
+        let catalog = crate::bot::BotCatalog::new(
+            "http://127.0.0.1:1",
+            std::time::Duration::from_secs(2),
+        )
+        .with_models_dir("__nonexistent_test_models_dir__", 0);
+        let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+        let server = Arc::new(GameServer::new(lobby.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = server.clone();
+        let srv_task = tokio::spawn(async move {
+            srv.serve_listener(listener).await.unwrap();
+        });
+
+        async fn recv_resp(
+            stream: &mut JsonStream<TcpStream>,
+            target_id: &str,
+        ) -> (bool, serde_json::Value) {
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                {
+                    Envelope::Response { id, ok, data, .. } if id == target_id => {
+                        return (ok, data);
+                    }
+                    _ => continue,
+                }
+            }
+        }
+
+        let mut alice = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+        let mut bob = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+        let mut watcher = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+
+        for (stream, id, name) in [
+            (&mut alice, "la", "alice"),
+            (&mut bob, "lb", "bob"),
+            (&mut watcher, "lw", "watcher"),
+        ] {
+            stream
+                .send(&Envelope::request_with_id(
+                    id,
+                    "auth.login",
+                    json!({"version": PROTOCOL_VERSION, "name": name}),
+                ))
+                .await
+                .unwrap();
+            let (ok, _) = recv_resp(stream, id).await;
+            assert!(ok);
+        }
+
+        // 1. Joining a room puts the player in the spectator area first
+        alice
+            .send(&Envelope::request_with_id("ja", "room.join", json!({"room_id": 0})))
+            .await
+            .unwrap();
+        let (ok, data) = recv_resp(&mut alice, "ja").await;
+        assert!(ok);
+        assert_eq!(data["room"]["player_count"], json!(0));
+        assert_eq!(data["room"]["spectator_count"], json!(1));
+        assert_eq!(data["room"]["spectators"][0]["name"], json!("alice"));
+        assert_eq!(data["room"]["seats"].as_array().unwrap().len(), 4);
+
+        // 2. Fixed numbered seat selection: sit at #2, reject occupied #2, switch to #4, stand up via null
+        alice
+            .send(&Envelope::request_with_id("sa2", "room.seat", json!({"seat": 2})))
+            .await
+            .unwrap();
+        let (ok, data) = recv_resp(&mut alice, "sa2").await;
+        assert!(ok);
+        assert_eq!(data["seat"], json!(2));
+        assert_eq!(data["room"]["seats"][1]["occupant"]["name"], json!("alice"));
+
+        bob.send(&Envelope::request_with_id("jb", "room.join", json!({"room_id": 0})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut bob, "jb").await;
+        assert!(ok);
+
+        // Seat 2 is occupied -> rejected
+        bob.send(&Envelope::request_with_id("sb2", "room.seat", json!({"seat": 2})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut bob, "sb2").await;
+        assert!(!ok);
+
+        // Bob sits at Seat 1
+        bob.send(&Envelope::request_with_id("sb1", "room.seat", json!({"seat": 1})))
+            .await
+            .unwrap();
+        let (ok, data) = recv_resp(&mut bob, "sb1").await;
+        assert!(ok);
+        assert_eq!(data["seat"], json!(1));
+
+        // Alice switches to Seat 4, stands up back to spectator area, then sits at Seat 3
+        alice
+            .send(&Envelope::request_with_id("sa4", "room.seat", json!({"seat": 4})))
+            .await
+            .unwrap();
+        let (ok, data) = recv_resp(&mut alice, "sa4").await;
+        assert!(ok);
+        assert!(data["room"]["seats"][1]["occupant"].is_null());
+        assert_eq!(data["room"]["seats"][3]["occupant"]["name"], json!("alice"));
+
+        alice
+            .send(&Envelope::request_with_id("sa0", "room.seat", json!({"seat": null})))
+            .await
+            .unwrap();
+        let (ok, data) = recv_resp(&mut alice, "sa0").await;
+        assert!(ok);
+        assert!(data["seat"].is_null());
+        assert_eq!(data["room"]["player_count"], json!(1));
+        assert_eq!(data["room"]["spectator_count"], json!(1));
+
+        alice
+            .send(&Envelope::request_with_id("sa3", "room.seat", json!({"seat": 3})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut alice, "sa3").await;
+        assert!(ok);
+
+        // 3. Ready up -> match starts; watcher enters mid-game and sees live state with blind cards hidden
+        alice
+            .send(&Envelope::request_with_id("ra", "room.ready", json!({})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut alice, "ra").await;
+        assert!(ok);
+        bob.send(&Envelope::request_with_id("rb", "room.ready", json!({})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut bob, "rb").await;
+        assert!(ok);
+
+        let first_turn = loop {
+            if let Envelope::Event { event, data } = alice.recv().await.unwrap().unwrap()
+                && event == "game.state"
+            {
+                break data["view"]["current_player"].as_str().unwrap().to_string();
+            }
+        };
+
+        // Watcher joins Room #0 while PLAYING
+        watcher
+            .send(&Envelope::request_with_id("jw", "room.join", json!({"room_id": 0})))
+            .await
+            .unwrap();
+        let mut saw_join_ok = false;
+        let mut saw_live_state = false;
+        while !(saw_join_ok && saw_live_state) {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), watcher.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                Envelope::Response { id, ok, data, .. } if id == "jw" => {
+                    assert!(ok);
+                    assert_eq!(data["room"]["status"], json!("PLAYING"));
+                    saw_join_ok = true;
+                }
+                Envelope::Event { event, data } if event == "game.state" => {
+                    assert_eq!(data["view"]["game"], json!("Splendor"));
+                    saw_live_state = true;
+                }
+                _ => {}
+            }
+        }
+
+        // Watcher cannot submit actions or sit down while PLAYING
+        watcher
+            .send(&Envelope::request_with_id(
+                "wa",
+                "game.action",
+                json!({"action": {"type": "pass"}}),
+            ))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "wa").await;
+        assert!(!ok);
+
+        watcher
+            .send(&Envelope::request_with_id("ws", "room.seat", json!({"seat": 2})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "ws").await;
+        assert!(!ok);
+
+        // Active player blind-reserves Tier 1 -> watcher receives live push with hidden=true
+        let active_stream = if first_turn == "alice" { &mut alice } else { &mut bob };
+        active_stream
+            .send(&Envelope::request_with_id(
+                "br",
+                "game.action",
+                json!({"action": {"type": "reserve", "tier": 1, "slot": null}}),
+            ))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(active_stream, "br").await;
+        assert!(ok);
+
+        let watcher_view = loop {
+            if let Envelope::Event { event, data } =
+                tokio::time::timeout(std::time::Duration::from_secs(5), watcher.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                && event == "game.state"
+            {
+                break data["view"].clone();
+            }
+        };
+        let active_p = watcher_view["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == json!(first_turn))
+            .unwrap();
+        assert_eq!(active_p["reserved"][0]["hidden"], json!(true));
+
+        // Watcher leaving does NOT forfeit Room #0's active match
+        watcher
+            .send(&Envelope::request_with_id("lw0", "room.leave", json!({})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "lw0").await;
+        assert!(ok);
+        let snap = lobby.lobby_snapshot().await;
+        assert_eq!(snap["rooms"][0]["status"], json!("PLAYING"));
+
+        // 4. Spectator launches an all-bot exhibition match in Room #1 and watches live moves
+        watcher
+            .send(&Envelope::request_with_id("jw1", "room.join", json!({"room_id": 1})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "jw1").await;
+        assert!(ok);
+
+        for bid in ["b1", "b2"] {
+            watcher
+                .send(&Envelope::request_with_id(
+                    bid,
+                    "room.bot_add",
+                    json!({"target": "0"}),
+                ))
+                .await
+                .unwrap();
+            let (ok, _) = recv_resp(&mut watcher, bid).await;
+            assert!(ok);
+        }
+
+        watcher
+            .send(&Envelope::request_with_id("start_bots", "room.ready", json!({})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "start_bots").await;
+        assert!(ok);
+
+        // Watcher receives live bot move events in Room #1
+        let mut bot_events = 0usize;
+        while bot_events < 2 {
+            if let Envelope::Event { event, data } =
+                tokio::time::timeout(std::time::Duration::from_secs(5), watcher.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                && event == "game.state"
+                && data["events"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+            {
+                bot_events += 1;
+            }
+        }
+
+        // Last human spectator leaves Room #1 -> bots & match are auto-cleaned
+        watcher
+            .send(&Envelope::request_with_id("lw1", "room.leave", json!({})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "lw1").await;
+        assert!(ok);
+        let snap = lobby.lobby_snapshot().await;
+        assert_eq!(snap["rooms"][1]["player_count"], json!(0));
+        assert_eq!(snap["rooms"][1]["status"], json!("WAITING"));
 
         server.shutdown_handle().notify_waiters();
         srv_task.await.unwrap();

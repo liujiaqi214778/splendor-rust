@@ -62,10 +62,11 @@ class MCPServerEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.proc.kill()
 
     async def test_mcp_tools_play_turn_against_human_on_rust_server(self) -> None:
-        # 1. Human joins Room #0 and readies
+        # 1. Human joins Room #0, sits at Seat #1, and readies
         await self.human.connect("127.0.0.1", self.port)
         await self.human.login("human")
         await self.human.request("room.join", {"room_id": 0})
+        await self.human.request("room.seat", {"seat": 1})
         await self.human.request("room.ready")
 
         # 2. Desktop AI (via MCP tools) connects, joins Room #0, readies -> match starts!

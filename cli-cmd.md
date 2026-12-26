@@ -52,15 +52,18 @@ Run directly in the interactive `boardgame-server` terminal:
 | Command | Alias(es) | Description |
 |---|---|---|
 | `refresh` | `ls` | Refresh online players and room list |
-| `create [game]` | — | Create and join a new room (default `Splendor`) |
-| `join <room_id>` | `cd <room_id>` | Join a waiting room (`cd ..` returns to lobby) |
-| `info [room_id]` | — | Show room seats, bots, settings, and ready states |
+| `create [game]` | — | Create and enter a new room as a spectator (default `Splendor`) |
+| `join <room_id>` | `cd <room_id>` | (In Lobby) Enter a room as a spectator (works for both `WAITING` and `PLAYING` rooms) |
+| `cd <1..4>` | `join <1..4>` | (In Room) Sit in Seat `#1..#4` or switch to another empty seat |
+| `cd <other num>` | `cd 0`, `cd 5`, ... | (In Room) Stand up from your seat and return to the spectator area |
+| `cd ..` | `cd -`, `cd /` | Leave the current room and return to the lobby |
+| `info [room_id]` | — | Show fixed seats, spectators, bots, settings, and ready states |
 | `set [key val ...]` | — | Inspect or update pre-game settings (e.g. `set timeout 60`, `set timeout off`, `set target_score 15`) |
 | `bot list` | — | List available server bots (`<id, name, description>`) |
 | `bot add <id\|name>` | — | Add a bot to the current waiting room (auto-ready) |
 | `bot rm [bot_name]` | — | Remove a bot from the room (omitting name removes the last bot) |
-| `ready` | — | Toggle ready state (match starts automatically when all seats are ready) |
-| `leave` | `quit` | Leave the current room or forfeit the active match |
+| `ready` | `start` | Seated: toggle ready state; Spectator in an all-bot room (≥ 2 bots): launch a Bot-vs-Bot match to watch |
+| `leave` | `quit`, `cd ..` | Leave the current room (spectators leave without affecting an active match; seated players forfeit) |
 | `chat <msg>` | — | Send chat message to current room or lobby |
 | `send <user> <msg>` | — | Send private whisper to an online player |
 | `help` | — | Show command summary |
@@ -83,6 +86,6 @@ See [Splendor Rules & Board Guide](crates/engine/src/splendor/README.md) for ful
 | `auto <id\|name>` | — | Delegate your seat to a server bot live while watching its moves |
 | `auto off` | — | Cancel auto-play delegation and resume manual control |
 | `board` | — | Re-render the current board state |
-| `leave` | `quit` | Forfeit and leave the match |
+| `leave` | `quit`, `cd ..` | Leave the match (spectators stop watching cleanly; seated players forfeit) |
 
-> In Python Textual TUI (`--tui`), gameplay & delegation commands are also available via `/` slash input (e.g. `/auto 1`, `/auto off`) or interactive UI buttons; in Rust `iced` GUI (`--features gui -- --gui`), room management, bot selection, live auto-play delegation, and board moves are all clickable.
+> In Python Textual TUI (`--tui`), seat selection (`Seat 1..4` / `Spectate`), gameplay, and delegation commands are available via interactive buttons or `/` slash input (e.g. `/auto 1`, `/auto off`); in Rust `iced` GUI (`--features gui -- --gui`), room entry/watching (`Enter` / `Watch`), seat selection (`Sit Here` / `Stand Up`), bot exhibition start, live auto-play delegation, and board moves are all clickable.

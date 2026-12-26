@@ -112,9 +112,11 @@ def render_lobby_overview(
             rid = r["room_id"]
             cnt = r["player_count"]
             mx = r["max_players"]
+            spec = int(r.get("spectator_count") or 0)
             st = r["status"]
             members = ", ".join(p["name"] for p in r.get("players", [])) or "(empty)"
-            summary = f"Room #{rid:<2} | {r['game']:<10} | {st:<7} | {cnt}/{mx} | {members}"
+            spec_tag = f" (+{spec} spec)" if spec > 0 else ""
+            summary = f"Room #{rid:<2} | {r['game']:<10} | {st:<7} | {cnt}/{mx}{spec_tag} | {members}"
             lines.append(box_line("  " + summary, width))
 
     lines.append(box_divider(width, "="))
@@ -135,23 +137,43 @@ def format_room_config(config: Dict[str, Any]) -> str:
 
 
 def render_room_detail(room: Dict[str, Any], width: int = 88) -> str:
-    """Render waiting-room seats, settings, and ready statuses."""
+    """Render waiting-room fixed seats, spectators, settings, and ready statuses."""
     rid = room["room_id"]
+    max_p = int(room.get("max_players") or 4)
+    spec_cnt = int(room.get("spectator_count") or len(room.get("spectators") or []))
     cfg_str = format_room_config(room.get("config") or {})
     lines = [
         box_divider(width, "-"),
         box_line(
             f"Room #{rid} [{room['game']}] - Status: {room['status']} "
-            f"({room['player_count']}/{room['max_players']}, min {room['min_players']} to start)",
+            f"({room['player_count']}/{max_p} seats, {spec_cnt} watching, min {room['min_players']} to start)",
             width,
         ),
         box_line(f"Settings: {cfg_str}  (use 'set <key> <val>' before game)", width),
         box_divider(width, "-"),
     ]
-    players = room.get("players") or []
-    if not players:
-        lines.append(box_line("  (room is empty)", width))
+    seat_slots = room.get("seats")
+    if isinstance(seat_slots, list) and seat_slots:
+        for slot in seat_slots:
+            s_num = slot.get("seat", 1)
+            occ = slot.get("occupant")
+            if isinstance(occ, dict):
+                badge = "\033[32;1m[READY]\033[0m" if occ.get("ready") else "\033[33m[WAITING]\033[0m"
+                bot_tag = (
+                    f" \033[36m[BOT: {occ.get('bot_model') or 'bot'}]\033[0m"
+                    if occ.get("is_bot")
+                    else ""
+                )
+                lines.append(box_line(f"  Seat {s_num}: {occ['name']:<16} {badge}{bot_tag}", width))
+            else:
+                lines.append(
+                    box_line(
+                        f"  Seat {s_num}: \033[90m(empty)  <- type 'cd {s_num}' to sit\033[0m",
+                        width,
+                    )
+                )
     else:
+        players = room.get("players") or []
         for idx, p in enumerate(players, 1):
             badge = "\033[32;1m[READY]\033[0m" if p.get("ready") else "\033[33m[WAITING]\033[0m"
             bot_tag = (
@@ -160,6 +182,16 @@ def render_room_detail(room: Dict[str, Any], width: int = 88) -> str:
                 else ""
             )
             lines.append(box_line(f"  Seat {idx}: {p['name']:<16} {badge}{bot_tag}", width))
+    spectators = room.get("spectators") or []
+    spec_names = ", ".join(str(s.get("name", "?")) for s in spectators) or "(none)"
+    lines.append(box_divider(width, "-"))
+    lines.append(box_line(f"  Spectators ({len(spectators)}): {spec_names}", width))
+    lines.append(
+        box_line(
+            f"  Tip: 'cd 1-{max_p}' sit/switch seat | 'cd 0' (or other number) spectate | 'cd ..' leave",
+            width,
+        )
+    )
     lines.append(box_divider(width, "-"))
     return "\n".join(lines)
 

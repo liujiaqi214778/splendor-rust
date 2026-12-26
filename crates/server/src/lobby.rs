@@ -115,7 +115,7 @@ impl LobbyManager {
         };
 
         let mut room_summaries = Vec::with_capacity(rooms_vec.len());
-        let mut seat_states: HashMap<String, (bool, bool)> = HashMap::new();
+        let mut seat_states: HashMap<String, (bool, bool, bool)> = HashMap::new();
         for room in &rooms_vec {
             let summary = room.summary().await;
             if let Some(arr) = summary.get("players").and_then(|v| v.as_array()) {
@@ -123,7 +123,16 @@ impl LobbyManager {
                     if let Some(name) = p.get("name").and_then(|v| v.as_str()) {
                         let ready = p.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
                         let in_game = p.get("status").and_then(|v| v.as_str()) == Some("PLAYING");
-                        seat_states.insert(name.to_string(), (ready, in_game));
+                        seat_states.insert(name.to_string(), (true, ready, in_game));
+                    }
+                }
+            }
+            if let Some(arr) = summary.get("spectators").and_then(|v| v.as_array()) {
+                for sp in arr {
+                    if let Some(name) = sp.get("name").and_then(|v| v.as_str()) {
+                        seat_states
+                            .entry(name.to_string())
+                            .or_insert((false, false, false));
                     }
                 }
             }
@@ -133,11 +142,18 @@ impl LobbyManager {
         let players_json: Vec<Value> = players_meta
             .into_iter()
             .map(|(name, room_id)| {
-                let (ready, in_game) = seat_states.get(&name).copied().unwrap_or((false, false));
+                let (is_seated, ready, in_game) =
+                    seat_states.get(&name).copied().unwrap_or((false, false, false));
                 let status = if in_game {
                     "PLAYING"
                 } else if room_id.is_some() {
-                    if ready { "READY" } else { "IN_ROOM" }
+                    if !is_seated {
+                        "SPECTATING"
+                    } else if ready {
+                        "READY"
+                    } else {
+                        "IN_ROOM"
+                    }
                 } else {
                     "LOBBY"
                 };
@@ -197,6 +213,7 @@ impl LobbyManager {
             }
             "room.create" => self.handle_room_create(&name, handle, req_id, obj).await,
             "room.join" => self.handle_room_join(&name, handle, req_id, obj).await,
+            "room.seat" => self.handle_room_seat(&name, handle, req_id, obj).await,
             "room.leave" => self.handle_room_leave(&name, handle, req_id).await,
             "room.info" => self.handle_room_info(&name, handle, req_id, obj).await,
             "room.config" => self.handle_room_config(&name, handle, req_id, obj).await,
@@ -344,11 +361,11 @@ impl LobbyManager {
                 .and_then(|p| p.room_id)
                 .and_then(|rid| guard.rooms.get(&rid).cloned())
         };
-        if let Some(r) = &prev_room {
-            if r.is_playing().await {
-                handle.reply_error(req_id, ERR_ROOM_STATE, "Leave your active game first");
-                return;
-            }
+        if let Some(r) = &prev_room
+            && r.is_user_actively_playing(name).await
+        {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "Leave your active game first");
+            return;
         }
 
         let new_room = {
@@ -377,8 +394,13 @@ impl LobbyManager {
             old.remove_player(name, "left").await;
         }
 
-        match new_room.add_player(name.to_string(), handle.clone()).await {
-            Ok(summary) => {
+        match new_room.add_spectator(name.to_string(), handle.clone()).await {
+            Ok((mut summary, _)) => {
+                if let Some((seat_opt, auto_sit)) = parse_optional_seat_param(data)
+                    && let Ok((_, updated)) = new_room.select_seat(name, seat_opt, auto_sit).await
+                {
+                    summary = updated;
+                }
                 let mut guard = self.inner.lock().await;
                 if let Some(p) = guard.players.get_mut(name) {
                     p.room_id = Some(new_room.room_id);
@@ -421,26 +443,96 @@ impl LobbyManager {
 
         if let Some(prev) = &prev_room {
             if prev.room_id == room_id {
-                let summary = target.summary().await;
+                let mut summary = target.summary().await;
+                if let Some((seat_opt, auto_sit)) = parse_optional_seat_param(data) {
+                    match target.select_seat(name, seat_opt, auto_sit).await {
+                        Ok((_, updated)) => summary = updated,
+                        Err((code, msg)) => {
+                            handle.reply_error(req_id, code, msg);
+                            return;
+                        }
+                    }
+                }
                 handle.reply(req_id, json!({ "room": summary }));
                 return;
             }
-            if prev.is_playing().await {
+            if prev.is_user_actively_playing(name).await {
                 handle.reply_error(req_id, ERR_ROOM_STATE, "Cannot switch rooms during a game");
                 return;
             }
         }
 
-        match target.add_player(name.to_string(), handle.clone()).await {
-            Ok(summary) => {
+        match target.add_spectator(name.to_string(), handle.clone()).await {
+            Ok((mut summary, live_state)) => {
                 if let Some(prev) = prev_room {
                     prev.remove_player(name, "left").await;
                 }
-                let mut guard = self.inner.lock().await;
-                if let Some(p) = guard.players.get_mut(name) {
-                    p.room_id = Some(room_id);
+                {
+                    let mut guard = self.inner.lock().await;
+                    if let Some(p) = guard.players.get_mut(name) {
+                        p.room_id = Some(room_id);
+                    }
+                }
+                if let Some((seat_opt, auto_sit)) = parse_optional_seat_param(data)
+                    && let Ok((_, updated)) = target.select_seat(name, seat_opt, auto_sit).await
+                {
+                    summary = updated;
                 }
                 handle.reply(req_id, json!({ "room": summary }));
+                if let Some(state_payload) = live_state {
+                    let _ = handle.push("game.state", state_payload);
+                }
+            }
+            Err((code, msg)) => {
+                handle.reply_error(req_id, code, msg);
+            }
+        }
+    }
+
+    async fn handle_room_seat(
+        &self,
+        name: &str,
+        handle: &ClientHandle,
+        req_id: &str,
+        data: &serde_json::Map<String, Value>,
+    ) {
+        let Some(room) = self.current_room_of(name).await else {
+            handle.reply_error(req_id, ERR_ROOM_STATE, "Join a room before selecting a seat");
+            return;
+        };
+
+        let (seat_opt, auto_sit) = match data.get("seat") {
+            None | Some(Value::Null) => (None, false),
+            Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("auto") => (None, true),
+            Some(Value::String(s)) => match s.trim().parse::<i64>() {
+                Ok(n) if n > 0 => (Some(n as usize), false),
+                Ok(_) => (None, false),
+                Err(_) => {
+                    handle.reply_error(
+                        req_id,
+                        ERR_INVALID_REQ,
+                        "'seat' must be an integer, 'auto', or null",
+                    );
+                    return;
+                }
+            },
+            Some(Value::Number(n)) => match n.as_i64() {
+                Some(v) if v > 0 => (Some(v as usize), false),
+                _ => (None, false),
+            },
+            _ => {
+                handle.reply_error(
+                    req_id,
+                    ERR_INVALID_REQ,
+                    "'seat' must be an integer, 'auto', or null",
+                );
+                return;
+            }
+        };
+
+        match room.select_seat(name, seat_opt, auto_sit).await {
+            Ok((assigned, summary)) => {
+                handle.reply(req_id, json!({ "seat": assigned, "room": summary }));
             }
             Err((code, msg)) => {
                 handle.reply_error(req_id, code, msg);
@@ -983,13 +1075,44 @@ impl LobbyManager {
                 let status = s["status"].as_str().unwrap_or("?");
                 let pcnt = s["player_count"].as_u64().unwrap_or(0);
                 let maxp = s["max_players"].as_u64().unwrap_or(0);
+                let specs: Vec<&str> = s["spectators"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|sp| sp["name"].as_str()).collect())
+                    .unwrap_or_default();
+                let spec_suffix = if specs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | Spectators: {}", specs.join(", "))
+                };
                 lines.push(format!(
-                    "  Room #{rid} [{game}] - {status} ({pcnt}/{maxp}) | {mem_str}"
+                    "  Room #{rid} [{game}] - {status} ({pcnt}/{maxp}) | {mem_str}{spec_suffix}"
                 ));
             }
             sections.push(lines.join("\n"));
         }
 
         sections.join("\n")
+    }
+}
+
+fn parse_optional_seat_param(data: &serde_json::Map<String, Value>) -> Option<(Option<usize>, bool)> {
+    match data.get("seat")? {
+        Value::Null => None,
+        Value::String(s) if s.trim().eq_ignore_ascii_case("auto") => Some((None, true)),
+        Value::String(s) => s.trim().parse::<i64>().ok().map(|n| {
+            if n > 0 {
+                (Some(n as usize), false)
+            } else {
+                (None, false)
+            }
+        }),
+        Value::Number(n) => n.as_i64().map(|v| {
+            if v > 0 {
+                (Some(v as usize), false)
+            } else {
+                (None, false)
+            }
+        }),
+        _ => None,
     }
 }

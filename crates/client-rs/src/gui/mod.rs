@@ -60,6 +60,7 @@ struct App {
     lobby: Option<Value>,
     // Room state
     current_room: Option<Value>,
+    seat: Option<usize>,
     ready: bool,
     delegated_model: Option<String>,
     timeout_input: String,
@@ -96,6 +97,8 @@ enum Message {
     // Room
     LeaveRoom,
     LeftRoom(Result<Value, String>),
+    SelectSeat(Option<u64>),
+    SeatUpdated(Result<Value, String>),
     ToggleReady,
     ReadyToggled(Result<Value, String>),
     TimeoutInputChanged(String),
@@ -149,6 +152,7 @@ impl App {
             session_gen: 0,
             lobby: None,
             current_room: None,
+            seat: None,
             ready: false,
             delegated_model: None,
             timeout_input: "0".to_string(),
@@ -224,11 +228,13 @@ impl App {
                 self.target_score_input = s.to_string();
             }
         }
+        self.seat = None;
         self.ready = false;
         self.delegated_model = None;
         if let Some(players) = room["players"].as_array() {
             for p in players {
                 if p["name"].as_str() == Some(self.username.as_str()) {
+                    self.seat = p["seat"].as_u64().map(|n| n as usize);
                     self.ready = p["ready"].as_bool().unwrap_or(false);
                     self.delegated_model = p["delegate_model"].as_str().map(|s| s.to_string());
                 }
@@ -339,6 +345,8 @@ impl App {
                 self.screen = Screen::Login;
                 self.lobby = None;
                 self.current_room = None;
+                self.seat = None;
+                self.ready = false;
                 self.delegated_model = None;
                 self.active_game = None;
                 self.game_view = None;
@@ -399,19 +407,33 @@ impl App {
             }
             Message::RoomEntered(res) => match res {
                 Ok(data) => {
-                    self.sync_room_state(data["room"].clone());
-                    self.screen = Screen::Room;
-                    self.active_game = None;
-                    self.game_view = None;
-                    self.game_over_summary = None;
-                    self.selected_gems.clear();
-                    self.status_error = None;
+                    let room_val = data["room"].clone();
+                    let is_playing = room_val["status"].as_str() == Some("PLAYING");
+                    self.sync_room_state(room_val);
                     let rid = self
                         .current_room
                         .as_ref()
                         .and_then(|r| r["room_id"].as_u64())
                         .unwrap_or(0);
-                    self.push_log(format!("Entered Room #{rid}."));
+                    self.game_over_summary = None;
+                    self.selected_gems.clear();
+                    self.status_error = None;
+                    if is_playing {
+                        // A live game.state push arrives immediately (or may already have arrived).
+                        if self.game_view.is_some() {
+                            self.screen = Screen::Game;
+                        } else {
+                            self.screen = Screen::Room;
+                        }
+                        self.push_log(format!("Entered Room #{rid} (spectating live match)."));
+                    } else {
+                        self.screen = Screen::Room;
+                        self.active_game = None;
+                        self.game_view = None;
+                        self.push_log(format!(
+                            "Entered Room #{rid} (spectating — pick an empty seat 1-4 to play)."
+                        ));
+                    }
                     self.update(Message::FetchBots)
                 }
                 Err(e) => {
@@ -436,6 +458,7 @@ impl App {
                 match res {
                     Ok(data) => {
                         self.current_room = None;
+                        self.seat = None;
                         self.ready = false;
                         self.delegated_model = None;
                         self.active_game = None;
@@ -449,6 +472,36 @@ impl App {
                             "Left Room #{}.",
                             data["left_room_id"].as_u64().unwrap_or(0)
                         ));
+                    }
+                    Err(e) => self.status_error = Some(e),
+                }
+                Task::none()
+            }
+            Message::SelectSeat(seat_opt) => {
+                let Some(net) = self.net.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        net.request("room.seat", json!({ "seat": seat_opt }))
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::SeatUpdated,
+                )
+            }
+            Message::SeatUpdated(res) => {
+                match res {
+                    Ok(data) => {
+                        if let Some(r) = data.get("room") {
+                            self.sync_room_state(r.clone());
+                        }
+                        if let Some(s) = data["seat"].as_u64() {
+                            self.push_log(format!("Seated at Seat #{s}."));
+                        } else {
+                            self.push_log("Returned to the spectator area.");
+                        }
+                        self.status_error = None;
                     }
                     Err(e) => self.status_error = Some(e),
                 }
@@ -1034,6 +1087,7 @@ impl App {
                 let status = r["status"].as_str().unwrap_or("WAITING");
                 let pcnt = r["player_count"].as_u64().unwrap_or(0);
                 let maxp = r["max_players"].as_u64().unwrap_or(4);
+                let spec_cnt = r["spectator_count"].as_u64().unwrap_or(0);
                 let cfg_str = format_room_config(&r["config"]);
                 let members: Vec<String> = r["players"]
                     .as_array()
@@ -1056,7 +1110,12 @@ impl App {
                 } else {
                     members.join(", ")
                 };
-                let joinable = status == "WAITING" && pcnt < maxp;
+                let is_playing = status == "PLAYING";
+                let spec_label = if spec_cnt > 0 {
+                    format!("{pcnt}/{maxp} seats · {spec_cnt} watching")
+                } else {
+                    format!("{pcnt}/{maxp} seats")
+                };
 
                 let status_pill = container(text(status).size(11))
                     .padding([3, 9])
@@ -1081,7 +1140,7 @@ impl App {
                                 text(format!("Room #{rid}")).size(16).color(GOLD_BRIGHT),
                                 text(format!("[{game}]")).size(14).color(CYAN),
                                 status_pill,
-                                text(format!("{pcnt}/{maxp} seats")).size(13).color(TEXT_MUTED),
+                                text(spec_label).size(13).color(TEXT_MUTED),
                             ]
                             .spacing(10)
                             .align_y(Alignment::Center),
@@ -1090,10 +1149,14 @@ impl App {
                         ]
                         .spacing(5)
                         .width(Length::Fill),
-                        button(text(if joinable { "Join" } else { "Full / Busy" }).size(13))
+                        button(text(if is_playing { "Watch" } else { "Enter" }).size(13))
                             .padding([8, 18])
-                            .style(gold_button_style)
-                            .on_press_maybe(joinable.then_some(Message::JoinRoom(rid))),
+                            .style(if is_playing {
+                                secondary_button_style
+                            } else {
+                                gold_button_style
+                            })
+                            .on_press(Message::JoinRoom(rid)),
                     ]
                     .align_y(Alignment::Center)
                     .spacing(12),
@@ -1198,11 +1261,26 @@ impl App {
             .as_ref()
             .and_then(|r| r["player_count"].as_u64())
             .unwrap_or(0);
+        let minp = self
+            .current_room
+            .as_ref()
+            .and_then(|r| r["min_players"].as_u64())
+            .unwrap_or(2);
         let maxp = self
             .current_room
             .as_ref()
             .and_then(|r| r["max_players"].as_u64())
             .unwrap_or(4);
+
+        let role_pill = if let Some(s) = self.seat {
+            container(text(format!("SEAT #{s}")).size(12))
+                .padding([4, 10])
+                .style(pill_style(GOLD_DARK, GOLD_BRIGHT, GOLD))
+        } else {
+            container(text("SPECTATING").size(12))
+                .padding([4, 10])
+                .style(pill_style(Color::from_rgb(0.08, 0.21, 0.29), CYAN, CYAN))
+        };
 
         let header = container(
             row![
@@ -1211,6 +1289,7 @@ impl App {
                 text(format!("Room #{rid} [{game}]  ·  {pcnt}/{maxp} Seats"))
                     .size(14)
                     .color(TEXT_MUTED),
+                role_pill,
                 Space::with_width(Length::Fill),
                 button(text("Leave Room").size(13))
                     .padding([7, 14])
@@ -1224,60 +1303,137 @@ impl App {
         .width(Length::Fill)
         .style(header_style);
 
-        // Seats panel
-        let seats = self
+        // Fixed numbered seats panel (Seat 1..=max_players)
+        let seat_slots = self
+            .current_room
+            .as_ref()
+            .and_then(|r| r["seats"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let players_arr = self
             .current_room
             .as_ref()
             .and_then(|r| r["players"].as_array())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+
         let mut seat_col = Column::new().spacing(8);
-        for (idx, p) in seats.iter().enumerate() {
-            let pname = p["name"].as_str().unwrap_or("?");
-            let is_ready = p["ready"].as_bool().unwrap_or(false);
-            let is_bot = p["is_bot"].as_bool().unwrap_or(false);
-            let is_me = pname == self.username;
-            let bot_tag = if is_bot {
-                format!(" [BOT: {}]", p["bot_model"].as_str().unwrap_or("bot"))
+        for s_num in 1..=maxp {
+            let occ_opt = seat_slots
+                .iter()
+                .find(|slot| slot["seat"].as_u64() == Some(s_num))
+                .and_then(|slot| {
+                    let o = &slot["occupant"];
+                    if o.is_object() { Some(o) } else { None }
+                });
+
+            if let Some(p) = occ_opt {
+                let pname = p["name"].as_str().unwrap_or("?");
+                let is_ready = p["ready"].as_bool().unwrap_or(false);
+                let is_bot = p["is_bot"].as_bool().unwrap_or(false);
+                let is_me = pname == self.username;
+                let bot_tag = if is_bot {
+                    format!(" [BOT: {}]", p["bot_model"].as_str().unwrap_or("bot"))
+                } else {
+                    String::new()
+                };
+
+                let badge = container(text(if is_ready { "READY" } else { "WAITING" }).size(11))
+                    .padding([3, 9])
+                    .style(pill_style(
+                        if is_ready { EMERALD_BG } else { GOLD_DARK },
+                        if is_ready { EMERALD } else { GOLD_BRIGHT },
+                        if is_ready { EMERALD } else { GOLD },
+                    ));
+
+                let mut s_row = row![
+                    text(format!("Seat {s_num}")).size(13).color(TEXT_MUTED),
+                    text(format!(
+                        "{pname}{}{bot_tag}",
+                        if is_me { " (YOU)" } else { "" }
+                    ))
+                    .size(14)
+                    .color(if is_me {
+                        GOLD_BRIGHT
+                    } else if is_bot {
+                        CYAN
+                    } else {
+                        TEXT_PRIMARY
+                    }),
+                    Space::with_width(Length::Fill),
+                    badge,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center);
+
+                if is_me {
+                    s_row = s_row.push(
+                        button(text("Stand Up").size(12))
+                            .padding([4, 10])
+                            .style(secondary_button_style)
+                            .on_press(Message::SelectSeat(None)),
+                    );
+                }
+
+                seat_col = seat_col.push(
+                    container(s_row)
+                        .padding([9, 14])
+                        .width(Length::Fill)
+                        .style(player_card_style(false, is_me)),
+                );
             } else {
-                String::new()
-            };
-
-            let badge = container(text(if is_ready { "READY" } else { "WAITING" }).size(11))
-                .padding([3, 9])
-                .style(pill_style(
-                    if is_ready { EMERALD_BG } else { GOLD_DARK },
-                    if is_ready { EMERALD } else { GOLD_BRIGHT },
-                    if is_ready { EMERALD } else { GOLD },
-                ));
-
-            seat_col = seat_col.push(
-                container(
-                    row![
-                        text(format!("Seat {}", idx + 1)).size(13).color(TEXT_MUTED),
-                        text(format!(
-                            "{pname}{}{bot_tag}",
-                            if is_me { " (YOU)" } else { "" }
-                        ))
-                        .size(14)
-                        .color(if is_me {
-                            GOLD_BRIGHT
-                        } else if is_bot {
-                            CYAN
-                        } else {
-                            TEXT_PRIMARY
-                        }),
-                        Space::with_width(Length::Fill),
-                        badge,
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                )
-                .padding([10, 14])
-                .width(Length::Fill)
-                .style(player_card_style(false, is_me)),
-            );
+                seat_col = seat_col.push(
+                    container(
+                        row![
+                            text(format!("Seat {s_num}")).size(13).color(TEXT_MUTED),
+                            text("(Empty)").size(13).color(TEXT_MUTED),
+                            Space::with_width(Length::Fill),
+                            button(text("Sit Here").size(12))
+                                .padding([4, 14])
+                                .style(emerald_button_style)
+                                .on_press(Message::SelectSeat(Some(s_num))),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 14])
+                    .width(Length::Fill)
+                    .style(player_card_style(false, false)),
+                );
+            }
         }
+
+        // Spectators strip
+        let spectators = self
+            .current_room
+            .as_ref()
+            .and_then(|r| r["spectators"].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let spec_names: Vec<String> = spectators
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .map(|n| {
+                if n == self.username {
+                    format!("{n} (YOU)")
+                } else {
+                    n.to_string()
+                }
+            })
+            .collect();
+        let spec_summary = if spec_names.is_empty() {
+            "(none)".to_string()
+        } else {
+            spec_names.join(", ")
+        };
+        let spectators_row = row![
+            text(format!("SPECTATORS ({}):", spectators.len()))
+                .size(12)
+                .color(CYAN),
+            text(spec_summary).size(13).color(TEXT_PRIMARY),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
 
         // Settings row
         let settings_box = container(
@@ -1378,28 +1534,63 @@ impl App {
         .width(Length::Fill)
         .style(panel_style);
 
-        let ready_btn = button(
-            text(if self.ready {
-                "Cancel Ready"
-            } else {
-                "READY TO PLAY"
-            })
-            .size(15)
+        let all_seated_are_bots =
+            !players_arr.is_empty() && players_arr.iter().all(|p| p["is_bot"].as_bool().unwrap_or(false));
+        let can_start_bot_match = self.seat.is_none() && pcnt >= minp && all_seated_are_bots;
+
+        let ready_btn = if self.seat.is_some() {
+            button(
+                text(if self.ready {
+                    "Cancel Ready"
+                } else {
+                    "READY TO PLAY"
+                })
+                .size(15)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center),
+            )
             .width(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center),
-        )
-        .width(Length::Fill)
-        .padding(13)
-        .style(if self.ready {
-            secondary_button_style
+            .padding(13)
+            .style(if self.ready {
+                secondary_button_style
+            } else {
+                gold_button_style
+            })
+            .on_press(Message::ToggleReady)
+        } else if can_start_bot_match {
+            button(
+                text("Start Bot Match (Spectate)")
+                    .size(15)
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
+            .width(Length::Fill)
+            .padding(13)
+            .style(emerald_button_style)
+            .on_press(Message::ToggleReady)
         } else {
-            gold_button_style
-        })
-        .on_press(Message::ToggleReady);
+            button(
+                text("Pick an empty seat (1-4) to play, or add 2+ bots to watch")
+                    .size(14)
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
+            .width(Length::Fill)
+            .padding(13)
+            .style(secondary_button_style)
+        };
 
         let left_main = column![
             container(
-                column![text("ROOM SEATS").size(13).color(TEXT_MUTED), seat_col].spacing(8)
+                column![
+                    text("ROOM SEATS (Click 'Sit Here' to join a seat)")
+                        .size(13)
+                        .color(TEXT_MUTED),
+                    seat_col,
+                    horizontal_rule(1),
+                    spectators_row,
+                ]
+                .spacing(8)
             )
             .padding(14)
             .width(Length::Fill)
@@ -1453,10 +1644,13 @@ impl App {
         let me_opt = view["players"]
             .as_array()
             .and_then(|arr| arr.iter().find(|p| p["name"].as_str() == Some(self.username.as_str())));
+        let is_spectator = me_opt.is_none();
 
         // 1. Top Header Bar (matching concept art)
         let turn_text = if is_over {
             "MATCH FINISHED".to_string()
+        } else if is_spectator {
+            format!("SPECTATING  ·  Turn: {curr} ({phase})")
         } else if let Some(model) = &self.delegated_model {
             format!("AUTO-PLAY: {model}  (Turn: {curr})")
         } else if my_turn {
@@ -1469,7 +1663,7 @@ impl App {
             .style(pill_style(
                 if is_over {
                     EMERALD_BG
-                } else if is_delegated {
+                } else if is_spectator || is_delegated {
                     Color::from_rgb(0.08, 0.21, 0.29)
                 } else if my_turn {
                     GOLD
@@ -1478,14 +1672,14 @@ impl App {
                 },
                 if is_over {
                     EMERALD
-                } else if is_delegated {
+                } else if is_spectator || is_delegated {
                     CYAN
                 } else if my_turn {
                     TEXT_DARK
                 } else {
                     TEXT_PRIMARY
                 },
-                if is_delegated {
+                if is_spectator || is_delegated {
                     CYAN
                 } else if my_turn {
                     GOLD_BRIGHT
@@ -1520,7 +1714,7 @@ impl App {
                 container(text(timer_badge).size(12).color(TEXT_MUTED))
                     .padding([5, 10])
                     .style(pill_style(BG_CARD, TEXT_MUTED, BORDER_SUBTLE)),
-                button(text("Leave").size(12))
+                button(text(if is_spectator { "Leave Watch" } else { "Leave" }).size(12))
                     .padding([6, 12])
                     .style(danger_button_style)
                     .on_press(Message::LeaveRoom),
@@ -1786,7 +1980,7 @@ impl App {
 
         // 4. Optional Sub-Phase Banner (DISCARD_GEMS or CHOOSE_NOBLE or Game Over)
         let mut board_col = column![nobles_strip, tiers_col].spacing(10);
-        if !is_over {
+        if !is_over && !is_spectator {
             board_col = board_col.push(
                 container(auto_row)
                     .padding([6, 12])
@@ -1904,38 +2098,54 @@ impl App {
             )),
         );
 
-        let sel_preview = if self.selected_gems.is_empty() {
-            "Take Gems".to_string()
-        } else {
-            let picked: Vec<&str> = self.selected_gems.iter().map(|&i| GEM_CODES[i]).collect();
-            format!("Take [{}]", picked.join(" "))
-        };
-
-        bank_row = bank_row
-            .push(Space::with_width(Length::Fill))
-            .push(
-                button(text(sel_preview).size(13))
-                    .padding([10, 18])
-                    .style(gold_button_style)
-                    .on_press_maybe(
-                        (can_pick_gems && !self.selected_gems.is_empty())
-                            .then_some(Message::ConfirmTakeGems),
-                    ),
-            )
-            .push(
-                button(text("Clear").size(12))
-                    .padding([10, 12])
-                    .style(secondary_button_style)
-                    .on_press_maybe(
-                        (!self.selected_gems.is_empty()).then_some(Message::ClearSelectedGems),
-                    ),
-            )
-            .push(
-                button(text("Pass").size(13))
-                    .padding([10, 14])
-                    .style(secondary_button_style)
-                    .on_press_maybe(can_pick_gems.then_some(Message::PassTurn)),
+        if is_spectator {
+            bank_row = bank_row.push(Space::with_width(Length::Fill)).push(
+                container(
+                    text("Spectating live match (read-only)")
+                        .size(12)
+                        .color(CYAN),
+                )
+                .padding([8, 14])
+                .style(pill_style(
+                    Color::from_rgb(0.08, 0.21, 0.29),
+                    CYAN,
+                    CYAN,
+                )),
             );
+        } else {
+            let sel_preview = if self.selected_gems.is_empty() {
+                "Take Gems".to_string()
+            } else {
+                let picked: Vec<&str> = self.selected_gems.iter().map(|&i| GEM_CODES[i]).collect();
+                format!("Take [{}]", picked.join(" "))
+            };
+
+            bank_row = bank_row
+                .push(Space::with_width(Length::Fill))
+                .push(
+                    button(text(sel_preview).size(13))
+                        .padding([10, 18])
+                        .style(gold_button_style)
+                        .on_press_maybe(
+                            (can_pick_gems && !self.selected_gems.is_empty())
+                                .then_some(Message::ConfirmTakeGems),
+                        ),
+                )
+                .push(
+                    button(text("Clear").size(12))
+                        .padding([10, 12])
+                        .style(secondary_button_style)
+                        .on_press_maybe(
+                            (!self.selected_gems.is_empty()).then_some(Message::ClearSelectedGems),
+                        ),
+                )
+                .push(
+                    button(text("Pass").size(13))
+                        .padding([10, 14])
+                        .style(secondary_button_style)
+                        .on_press_maybe(can_pick_gems.then_some(Message::PassTurn)),
+                );
+        }
 
         let bank_bar = container(bank_row)
             .padding([10, 14])
@@ -2096,17 +2306,47 @@ impl App {
             );
         }
 
-        let players_panel = container(
-            column![
-                text("PLAYERS").size(12).color(TEXT_MUTED),
-                scrollable(players_col).height(Length::FillPortion(5)),
-            ]
-            .spacing(6),
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .height(Length::FillPortion(55))
-        .style(panel_style);
+        let game_spectators: Vec<String> = self
+            .current_room
+            .as_ref()
+            .and_then(|r| r["spectators"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s["name"].as_str())
+                    .map(|n| {
+                        if n == self.username {
+                            format!("{n} (YOU)")
+                        } else {
+                            n.to_string()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut players_panel_col = column![
+            text("PLAYERS").size(12).color(TEXT_MUTED),
+            scrollable(players_col).height(Length::FillPortion(5)),
+        ]
+        .spacing(6);
+
+        if !game_spectators.is_empty() {
+            players_panel_col = players_panel_col.push(
+                text(format!(
+                    "Spectators ({}): {}",
+                    game_spectators.len(),
+                    game_spectators.join(", ")
+                ))
+                .size(11)
+                .color(CYAN),
+            );
+        }
+
+        let players_panel = container(players_panel_col)
+            .padding(12)
+            .width(Length::Fill)
+            .height(Length::FillPortion(55))
+            .style(panel_style);
 
         let right_sidebar = column![players_panel, self.view_chat_panel()]
             .spacing(10)

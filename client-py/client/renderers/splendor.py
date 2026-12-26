@@ -56,11 +56,13 @@ class SplendorRenderer(GameRenderer):
         final_flag = " \033[31;1m[FINAL ROUND]\033[0m" if view.get("final_round") else ""
         current = view.get("current_player") or "-"
         phase = view.get("phase", "MAIN")
-        turn_banner = (
-            "\033[32;1mYOUR TURN\033[0m"
-            if current == viewer_name and not view.get("is_over")
-            else f"Turn: {current}"
-        )
+        is_seated = any(p.get("name") == viewer_name for p in (view.get("players") or []))
+        if not is_seated and not view.get("is_over"):
+            turn_banner = f"\033[36;1mSPECTATING\033[0m | Turn: {current}"
+        elif current == viewer_name and not view.get("is_over"):
+            turn_banner = "\033[32;1mYOUR TURN\033[0m"
+        else:
+            turn_banner = f"Turn: {current}"
 
         lines: List[str] = [
             box_divider(w, "="),

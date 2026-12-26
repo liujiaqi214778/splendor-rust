@@ -22,8 +22,8 @@ _COMMAND_HELP: Dict[str, str] = {
     "rooms": "Usage: refresh | ls\n  Fetch and print the latest online players and rooms list.",
     "groups": "Usage: refresh | ls\n  Fetch and print the latest online players and rooms list.",
     "create": "Usage: create [game_name]\n  Create a new waiting room and auto-join it (default game: Splendor).",
-    "join": "Usage: join <room_id> | cd <room_id>\n  Join a waiting room by ID. Use 'cd ..' or 'join -1' to return to lobby.",
-    "cd": "Usage: join <room_id> | cd <room_id>\n  Join a waiting room by ID. Use 'cd ..' or 'join -1' to return to lobby.",
+    "join": "Usage:\n  In Lobby: join/cd <room_id>          Enter a room as a spectator (works for WAITING & PLAYING rooms)\n  In Room:  cd <1..4>                  Sit in Seat #1..#4 (or switch seats)\n            cd <other number>          Stand up and return to the spectator area (e.g. 'cd 0' or 'cd 5')\n            cd .. | cd - | cd /        Leave the room and return to lobby",
+    "cd": "Usage:\n  In Lobby: cd <room_id>               Enter a room as a spectator (works for WAITING & PLAYING rooms)\n  In Room:  cd <1..4>                  Sit in Seat #1..#4 (or switch seats)\n            cd <other number>          Stand up and return to the spectator area (e.g. 'cd 0' or 'cd 5')\n            cd .. | cd - | cd /        Leave the room and return to lobby",
     "info": "Usage: info [room_id]\n  Show seats, bots, settings, and ready statuses of a room (defaults to current room).",
     "ginfo": "Usage: info [room_id]\n  Show seats, bots, settings, and ready statuses of a room (defaults to current room).",
     "set": "Usage: set [key value] | set <k1>=<v1> ...\n  View or modify pre-game room settings.\n  Examples: 'set', 'set timeout 60', 'set timeout off', 'set target_score 20'.",
@@ -31,9 +31,10 @@ _COMMAND_HELP: Dict[str, str] = {
     "bot": "Usage:\n  bot list              List all server-supported bots (<id, bot_name>)\n  bot add <id|name>     Add a bot to the current waiting room (auto-ready)\n  bot rm [bot_name]     Remove a bot by name (or remove the last added bot)",
     "auto": "Usage (during an active match):\n  auto list             List available bots (<id, bot_name>)\n  auto <id|name>        Delegate your turns to a bot (e.g. 'auto 0', 'auto 1', 'auto qwen3:8b')\n  auto off              Stop auto-play and resume manual control",
     "delegate": "Usage (during an active match):\n  auto list | auto <id|name> | auto off",
-    "ready": "Usage: ready\n  Toggle READY / WAITING status in your current room. Match starts when all seated players are ready.",
-    "leave": "Usage: leave | quit\n  Leave the current room back to lobby (in-game: forfeits match and returns to lobby).",
-    "quit": "Usage: leave | quit\n  Leave the current room back to lobby (in-game: forfeits match and returns to lobby).",
+    "ready": "Usage: ready | start\n  Seated player: toggle READY / WAITING status.\n  Spectator: if 2+ bots are seated and no humans are seated, starts a Bot-vs-Bot exhibition match.",
+    "start": "Usage: ready | start\n  Alias for 'ready'. Starts an all-bot exhibition match when spectating.",
+    "leave": "Usage: leave | quit | cd ..\n  Leave the current room back to lobby (spectators leave without affecting an active match; seated players forfeit).",
+    "quit": "Usage: leave | quit | cd ..\n  Leave the current room back to lobby (spectators leave without affecting an active match; seated players forfeit).",
     "chat": "Usage: chat <message>\n  Broadcast a chat message to your current room (or lobby if not in a room).",
     "say": "Usage: chat <message>\n  Broadcast a chat message to your current room (or lobby if not in a room).",
     "send": "Usage: send <username> <message>\n  Send a private whisper message to an online player.",
@@ -72,6 +73,7 @@ class BoardGameCLI:
         self.net = NetworkClient(on_event=self._on_server_event)
 
         self.current_room: Optional[Dict[str, Any]] = None
+        self.seat: Optional[int] = None
         self.ready: bool = False
         self.active_game: Optional[str] = None
         self.renderer: Optional[GameRenderer] = None
@@ -85,6 +87,12 @@ class BoardGameCLI:
     def prompt(self) -> str:
         if self.active_game and self.current_view is not None:
             turn = self.current_view.get("current_player")
+            is_seated = any(
+                p.get("name") == self.username
+                for p in (self.current_view.get("players") or [])
+            )
+            if not is_seated:
+                return f"[{self.active_game} | \033[36;1mSPECTATING\033[0m | turn: {turn}] > "
             if turn == self.username and not self.current_view.get("is_over"):
                 phase = self.current_view.get("phase", "MAIN")
                 suffix = f" ({phase})" if phase != "MAIN" else ""
@@ -92,8 +100,10 @@ class BoardGameCLI:
             return f"[{self.active_game} | turn: {turn}] > "
         if self.current_room is not None:
             rid = self.current_room["room_id"]
-            st = "READY" if self.ready else "WAITING"
-            return f"[Room #{rid} | {self.username} ({st})] > "
+            if self.seat is not None:
+                st = "READY" if self.ready else "WAITING"
+                return f"[Room #{rid} | Seat {self.seat} | {st}] > "
+            return f"[Room #{rid} | \033[36mSPECTATING\033[0m] > "
         return f"[Lobby | {self.username}] > "
 
     def _emit(self, text: str, redraw_prompt: bool = True) -> None:
@@ -264,10 +274,16 @@ class BoardGameCLI:
             else:
                 print("In-game: use 'auto list' / 'auto <id|name>' / 'auto off' for bot delegation.")
             return
-        if cmd in ("leave", "quit"):
+        if cmd in ("leave", "quit") or (
+            cmd in ("cd", "join") and args and args[0] in ("..", "-", "/")
+        ):
+            was_spectating = self.seat is None
             res = await self.net.request("room.leave")
             self._clear_room_and_game()
-            print("Left the game and returned to lobby.")
+            if was_spectating:
+                print(f"Stopped spectating Room #{res['left_room_id']} and returned to lobby.")
+            else:
+                print("Left the game and returned to lobby.")
             print(render_lobby_overview(res["lobby"], self.username))
             return
 
@@ -289,7 +305,13 @@ class BoardGameCLI:
 
         if cmd in ("join", "cd"):
             if not args:
-                print("Usage: join/cd <room_id>")
+                if self.current_room is not None:
+                    max_p = int(self.current_room.get("max_players") or 4)
+                    print(
+                        f"Usage: cd <1..{max_p}> (sit) | cd 0 (spectate) | cd .. (leave room)"
+                    )
+                else:
+                    print("Usage: join/cd <room_id>")
                 return
             if args[0] in ("..", "-", "/"):
                 if self.current_room is not None:
@@ -298,19 +320,33 @@ class BoardGameCLI:
                     print("You are already in the lobby.")
                 return
             try:
-                room_id = int(args[0])
+                target = int(args[0])
             except ValueError:
-                print("Room ID must be an integer.")
+                print(
+                    "Seat number must be an integer."
+                    if self.current_room is not None
+                    else "Room ID must be an integer."
+                )
                 return
-            if room_id < 0:
-                if self.current_room is not None:
-                    await self._leave_current_room()
+            if self.current_room is not None:
+                max_p = int(self.current_room.get("max_players") or 4)
+                if 1 <= target <= max_p:
+                    res = await self.net.request("room.seat", {"seat": target})
+                    self._sync_room(res["room"])
+                    print(f"Seated at Seat #{target}.")
                 else:
-                    print("You are already in the lobby.")
+                    res = await self.net.request("room.seat", {"seat": None})
+                    self._sync_room(res["room"])
+                    print("Moved to the spectator area.")
+                print(render_room_detail(res["room"]))
                 return
-            res = await self.net.request("room.join", {"room_id": room_id})
+            if target < 0:
+                print("You are already in the lobby.")
+                return
+            res = await self.net.request("room.join", {"room_id": target})
             self._sync_room(res["room"])
-            print(render_room_detail(res["room"]))
+            if res["room"].get("status") != "PLAYING":
+                print(render_room_detail(res["room"]))
             return
 
         if cmd in ("leave", "quit"):
@@ -340,7 +376,7 @@ class BoardGameCLI:
             print(render_room_detail(res["room"]))
             return
 
-        if cmd == "ready":
+        if cmd in ("ready", "start"):
             res = await self.net.request("room.ready")
             self._sync_room(res["room"])
             return
@@ -425,15 +461,17 @@ class BoardGameCLI:
                 [
                     "Lobby & Room Commands (append '-h' to any command for detailed usage):",
                     "  refresh / ls           Show online players and rooms",
-                    "  create [game]          Create and join a new room (default: Splendor)",
-                    "  join / cd <room_id>    Join a waiting room",
-                    "  info [room_id]         Show seats, settings, and ready status of a room",
+                    "  create [game]          Create and enter a new room as spectator (default: Splendor)",
+                    "  join / cd <room_id>    Enter a room as spectator (works for WAITING & PLAYING rooms)",
+                    "  cd <1..4>              (Inside room) Sit in Seat #1..#4 or switch seats",
+                    "  cd <other number>      (Inside room) Stand up and return to the spectator area (e.g. 'cd 0')",
+                    "  cd .. / leave / quit   Leave current room back to lobby",
+                    "  info [room_id]         Show seats, spectators, settings, and ready status",
                     "  set [key value]        View or change room settings before game (e.g. 'set timeout 60')",
                     "  bot list               List available bots (<id, bot_name>) discovered by server",
                     "  bot add <id|name>      Add a bot to the current waiting room",
                     "  bot rm [bot_name]      Remove a bot from the current waiting room",
-                    "  ready                  Toggle ready status (game starts when all ready)",
-                    "  leave / quit           Leave current room back to lobby",
+                    "  ready / start          Toggle ready (or start an all-bot match when spectating)",
                     "  chat <msg>             Chat in current room (or lobby)",
                     "  send <user> <msg>      Send private message to an online player",
                     "  exit                   Disconnect and quit client",
@@ -449,7 +487,9 @@ class BoardGameCLI:
         if event == "room.updated":
             room = data.get("room")
             if isinstance(room, dict):
-                member_names = {p.get("name") for p in room.get("players", [])}
+                member_names = {p.get("name") for p in room.get("players", [])} | {
+                    s.get("name") for s in room.get("spectators", [])
+                }
                 if self.username in member_names:
                     self._sync_room(room)
             lines = []
@@ -526,13 +566,18 @@ class BoardGameCLI:
 
     def _sync_room(self, room: Dict[str, Any]) -> None:
         self.current_room = room
+        self.seat = None
+        self.ready = False
         for p in room.get("players", []):
             if p.get("name") == self.username:
+                seat_val = p.get("seat")
+                self.seat = int(seat_val) if seat_val is not None else None
                 self.ready = bool(p.get("ready", False))
                 break
 
     def _clear_room_and_game(self) -> None:
         self.current_room = None
+        self.seat = None
         self.ready = False
         self.active_game = None
         self.renderer = None

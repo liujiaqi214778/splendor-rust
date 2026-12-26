@@ -1,5 +1,6 @@
 //! Per-room isolated async state machine with its own Tokio Mutex,
-//! lock-free BotAgent turn scheduling, and generation-guarded turn timers.
+//! fixed numbered seats (1..=max_players), spectator area, lock-free BotAgent
+//! turn scheduling, and generation-guarded turn timers.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Weak};
@@ -56,6 +57,12 @@ pub struct RoomSeat {
     pub delegate: Option<DelegatedBot>,
 }
 
+#[derive(Clone)]
+pub struct Spectator {
+    pub name: String,
+    pub handle: ClientHandle,
+}
+
 impl RoomSeat {
     pub fn is_human(&self) -> bool {
         matches!(self.kind, SeatKind::Human(_))
@@ -72,7 +79,7 @@ impl RoomSeat {
         }
     }
 
-    pub fn to_summary(&self, room_id: u32) -> Value {
+    pub fn to_summary(&self, room_id: u32, seat_num: usize) -> Value {
         let status = if self.in_game {
             "PLAYING"
         } else if self.ready {
@@ -86,6 +93,7 @@ impl RoomSeat {
         };
         let delegate_model = self.delegate.as_ref().map(|d| d.model.clone());
         json!({
+            "seat": seat_num,
             "name": self.name,
             "status": status,
             "room_id": room_id,
@@ -102,13 +110,45 @@ pub struct RoomInner {
     pub factory: Arc<dyn GameFactory>,
     pub config: BTreeMap<String, Value>,
     pub status: RoomStatus,
-    pub seats: Vec<RoomSeat>,
+    /// Fixed-length seat slots (`0..max_players`, displayed as Seat 1..=max_players).
+    pub seats: Vec<Option<RoomSeat>>,
+    /// Human observers currently in the room's spectator area.
+    pub spectators: Vec<Spectator>,
     pub active_match: Option<Box<dyn GameMatch>>,
     pub recent_events: VecDeque<String>,
     pub timer_gen: u64,
     pub timer_task: Option<JoinHandle<()>>,
     pub bot_gen: u64,
     pub bot_task: Option<JoinHandle<()>>,
+}
+
+impl RoomInner {
+    fn seated_count(&self) -> usize {
+        self.seats.iter().filter(|s| s.is_some()).count()
+    }
+
+    fn has_any_human(&self) -> bool {
+        !self.spectators.is_empty()
+            || self
+                .seats
+                .iter()
+                .flatten()
+                .any(RoomSeat::is_human)
+    }
+
+    fn has_seated_human(&self) -> bool {
+        self.seats.iter().flatten().any(RoomSeat::is_human)
+    }
+
+    fn find_seat_index(&self, name: &str) -> Option<usize> {
+        self.seats
+            .iter()
+            .position(|slot| slot.as_ref().map(|s| s.name == name).unwrap_or(false))
+    }
+
+    fn find_spectator_index(&self, name: &str) -> Option<usize> {
+        self.spectators.iter().position(|sp| sp.name == name)
+    }
 }
 
 pub struct Room {
@@ -128,6 +168,7 @@ impl Room {
         let timeout = turn_timeout_override.unwrap_or_else(|| factory.default_turn_timeout());
         let mut config = factory.default_config();
         config.insert("turn_timeout".to_string(), json!(timeout));
+        let max_seats = factory.max_players();
 
         Arc::new(Self {
             room_id,
@@ -138,7 +179,8 @@ impl Room {
                 factory,
                 config,
                 status: RoomStatus::Waiting,
-                seats: Vec::new(),
+                seats: vec![None; max_seats],
+                spectators: Vec::new(),
                 active_match: None,
                 recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
                 timer_gen: 0,
@@ -158,53 +200,223 @@ impl Room {
         self.inner.lock().await.status == RoomStatus::Playing
     }
 
-    /// Add a human player to a waiting room (excludes joiner from push broadcast).
-    pub async fn add_player(
+    /// Returns `true` only if `name` is currently an active seated player in a running match.
+    pub async fn is_user_actively_playing(&self, name: &str) -> bool {
+        let guard = self.inner.lock().await;
+        guard.status == RoomStatus::Playing && guard.find_seat_index(name).is_some()
+    }
+
+    /// Enter a room into the spectator area (allowed in both WAITING and PLAYING rooms).
+    /// Returns `(room_summary, optional_live_game_state_payload)` so spectators joining an
+    /// active match immediately receive the current board view (with hidden blind cards).
+    pub async fn add_spectator(
         self: &Arc<Self>,
         name: String,
         handle: ClientHandle,
-    ) -> Result<Value, (&'static str, String)> {
+    ) -> Result<(Value, Option<Value>), (&'static str, String)> {
         let mut guard = self.inner.lock().await;
-        if guard.status != RoomStatus::Waiting {
-            return Err((
-                boardgame_protocol::ERR_ROOM_STATE,
-                format!("Room #{} is already in game", guard.room_id),
-            ));
-        }
-        if guard.seats.iter().any(|s| s.name == name) {
-            return Ok(build_room_summary(&guard));
-        }
-        if guard.seats.len() >= guard.factory.max_players() {
-            return Err((
-                boardgame_protocol::ERR_FULL,
-                format!("Room #{} is full", guard.room_id),
-            ));
-        }
+        let already_in =
+            guard.find_seat_index(&name).is_some() || guard.find_spectator_index(&name).is_some();
 
         let joiner_conn = handle.conn_id;
-        let notice = format!("{name} joined Room #{}.", guard.room_id);
-        guard.seats.push(RoomSeat {
-            name,
-            kind: SeatKind::Human(handle),
-            ready: false,
-            in_game: false,
-            delegate: None,
-        });
+        if !already_in {
+            guard.spectators.push(Spectator {
+                name: name.clone(),
+                handle,
+            });
+            let notice = format!("{name} entered Room #{} (spectating).", guard.room_id);
+            let summary = build_room_summary(&guard);
+            broadcast_room(
+                &guard,
+                Some(joiner_conn),
+                "room.updated",
+                json!({
+                    "room": summary,
+                    "notice": notice,
+                }),
+            );
+        }
 
         let summary = build_room_summary(&guard);
-        broadcast_seats(
-            &guard.seats,
-            Some(joiner_conn),
-            "room.updated",
-            json!({
-                "room": summary,
-                "notice": notice,
-            }),
-        );
-        Ok(summary)
+        let live_state = if guard.status == RoomStatus::Playing {
+            guard.active_match.as_ref().map(|game| {
+                json!({
+                    "room_id": guard.room_id,
+                    "game": guard.factory.name(),
+                    "view": game.get_view(None),
+                    "events": [],
+                    "turn_timeout_sec": current_turn_timeout(&guard),
+                })
+            })
+        } else {
+            None
+        };
+        Ok((summary, live_state))
     }
 
-    /// Add an AI bot seat into a waiting room. Bots are automatically READY.
+    /// Sit in a numbered seat (`Some(1..=max_players)`), switch seats, or stand up back to
+    /// the spectator area (`None`, or any number outside `1..=max_players`).
+    /// Passing `auto_sit = true` picks the first empty seat automatically.
+    pub async fn select_seat(
+        self: &Arc<Self>,
+        name: &str,
+        seat_num: Option<usize>,
+        auto_sit: bool,
+    ) -> Result<(Option<usize>, Value), (&'static str, String)> {
+        let mut guard = self.inner.lock().await;
+        let max_seats = guard.seats.len();
+        let old_seat_idx = guard.find_seat_index(name);
+        let spec_idx = guard.find_spectator_index(name);
+
+        if old_seat_idx.is_none() && spec_idx.is_none() {
+            return Err((
+                boardgame_protocol::ERR_ROOM_STATE,
+                "You are not in this room".to_string(),
+            ));
+        }
+
+        if guard.status != RoomStatus::Waiting {
+            if old_seat_idx.is_some() {
+                return Err((
+                    boardgame_protocol::ERR_ROOM_STATE,
+                    "Cannot change seat while a match is in progress".to_string(),
+                ));
+            }
+            // Spectator in a playing room
+            let wants_seat = auto_sit
+                || seat_num
+                    .map(|n| n >= 1 && n <= max_seats)
+                    .unwrap_or(false);
+            if wants_seat {
+                return Err((
+                    boardgame_protocol::ERR_ROOM_STATE,
+                    "Match is already in progress; you can watch from the spectator area".to_string(),
+                ));
+            }
+            return Ok((None, build_room_summary(&guard)));
+        }
+
+        let target_idx: Option<usize> = if auto_sit {
+            if let Some(cur) = old_seat_idx {
+                Some(cur)
+            } else {
+                match guard.seats.iter().position(|s| s.is_none()) {
+                    Some(free) => Some(free),
+                    None => {
+                        return Err((
+                            boardgame_protocol::ERR_FULL,
+                            format!("All {} seats in Room #{} are occupied", max_seats, guard.room_id),
+                        ));
+                    }
+                }
+            }
+        } else {
+            seat_num.and_then(|n| {
+                if n >= 1 && n <= max_seats {
+                    Some(n - 1)
+                } else {
+                    None
+                }
+            })
+        };
+
+        match target_idx {
+            Some(dst) => {
+                if old_seat_idx == Some(dst) {
+                    return Ok((Some(dst + 1), build_room_summary(&guard)));
+                }
+                if let Some(occ) = &guard.seats[dst] {
+                    return Err((
+                        boardgame_protocol::ERR_FULL,
+                        format!("Seat #{} is already occupied by {}", dst + 1, occ.name),
+                    ));
+                }
+
+                let handle = if let Some(old) = old_seat_idx {
+                    match guard.seats[old].take() {
+                        Some(RoomSeat {
+                            kind: SeatKind::Human(h),
+                            ..
+                        }) => h,
+                        _ => {
+                            return Err((
+                                boardgame_protocol::ERR_ROOM_STATE,
+                                "Unable to move seat".to_string(),
+                            ));
+                        }
+                    }
+                } else {
+                    guard.spectators.remove(spec_idx.unwrap()).handle
+                };
+
+                guard.seats[dst] = Some(RoomSeat {
+                    name: name.to_string(),
+                    kind: SeatKind::Human(handle),
+                    ready: false,
+                    in_game: false,
+                    delegate: None,
+                });
+
+                let notice = if let Some(old) = old_seat_idx {
+                    format!("{name} moved from Seat #{} to Seat #{}.", old + 1, dst + 1)
+                } else {
+                    format!("{name} sat at Seat #{}.", dst + 1)
+                };
+                let summary = build_room_summary(&guard);
+                broadcast_room(
+                    &guard,
+                    None,
+                    "room.updated",
+                    json!({
+                        "room": summary,
+                        "notice": notice,
+                    }),
+                );
+                Ok((Some(dst + 1), summary))
+            }
+            None => {
+                // Move to spectator area
+                if old_seat_idx.is_none() {
+                    return Ok((None, build_room_summary(&guard)));
+                }
+                let old = old_seat_idx.unwrap();
+                let handle = match guard.seats[old].take() {
+                    Some(RoomSeat {
+                        kind: SeatKind::Human(h),
+                        ..
+                    }) => h,
+                    _ => {
+                        return Err((
+                            boardgame_protocol::ERR_ROOM_STATE,
+                            "Unable to stand up from seat".to_string(),
+                        ));
+                    }
+                };
+                guard.spectators.push(Spectator {
+                    name: name.to_string(),
+                    handle,
+                });
+                let notice = format!(
+                    "{name} left Seat #{} and moved to the spectator area.",
+                    old + 1
+                );
+                let summary = build_room_summary(&guard);
+                broadcast_room(
+                    &guard,
+                    None,
+                    "room.updated",
+                    json!({
+                        "room": summary,
+                        "notice": notice,
+                    }),
+                );
+                maybe_auto_start_locked(Arc::downgrade(self), &self.compute, &mut guard);
+                Ok((None, build_room_summary(&guard)))
+            }
+        }
+    }
+
+    /// Add an AI bot into the first empty seat of a waiting room. Bots are automatically READY.
     pub async fn add_bot(
         self: &Arc<Self>,
         requester_name: &str,
@@ -219,21 +431,28 @@ impl Room {
                 "Bots can only be added before the game starts".to_string(),
             ));
         }
-        if guard.seats.len() >= guard.factory.max_players() {
+        let Some(free_slot) = guard.seats.iter().position(|s| s.is_none()) else {
             return Err((
                 boardgame_protocol::ERR_FULL,
-                format!("Room #{} is full", guard.room_id),
+                format!("Room #{} has no empty seats", guard.room_id),
             ));
-        }
+        };
 
-        let existing: Vec<String> = guard.seats.iter().map(|s| s.name.clone()).collect();
+        let existing: Vec<String> = guard
+            .seats
+            .iter()
+            .flatten()
+            .map(|s| s.name.clone())
+            .collect();
         let bot_name = make_bot_seat_name(&entry.name, &existing);
         let notice = format!(
-            "{requester_name} added bot {bot_name} ({}) to Room #{}.",
-            entry.name, guard.room_id
+            "{requester_name} added bot {bot_name} ({}) at Seat #{} of Room #{}.",
+            entry.name,
+            free_slot + 1,
+            guard.room_id
         );
 
-        guard.seats.push(RoomSeat {
+        guard.seats[free_slot] = Some(RoomSeat {
             name: bot_name.clone(),
             kind: SeatKind::Bot {
                 agent,
@@ -245,8 +464,8 @@ impl Room {
         });
 
         let summary = build_room_summary(&guard);
-        broadcast_seats(
-            &guard.seats,
+        broadcast_room(
+            &guard,
             Some(requester_conn),
             "room.updated",
             json!({
@@ -255,6 +474,8 @@ impl Room {
             }),
         );
 
+        // Auto-start only if at least one human is seated and all seated players are ready.
+        // If only bots are seated (spectator-only room), wait for a spectator to trigger `ready`/`start`.
         maybe_auto_start_locked(Arc::downgrade(self), &self.compute, &mut guard);
         let latest = build_room_summary(&guard);
         Ok((bot_name, latest))
@@ -281,7 +502,11 @@ impl Room {
                 guard
                     .seats
                     .iter()
-                    .position(|s| s.is_bot() && s.name.to_lowercase() == q)
+                    .position(|slot| {
+                        slot.as_ref()
+                            .map(|s| s.is_bot() && s.name.to_lowercase() == q)
+                            .unwrap_or(false)
+                    })
                     .ok_or_else(|| {
                         (
                             boardgame_protocol::ERR_NOT_FOUND,
@@ -292,7 +517,7 @@ impl Room {
             _ => guard
                 .seats
                 .iter()
-                .rposition(RoomSeat::is_bot)
+                .rposition(|slot| slot.as_ref().map(RoomSeat::is_bot).unwrap_or(false))
                 .ok_or_else(|| {
                     (
                         boardgame_protocol::ERR_NOT_FOUND,
@@ -301,14 +526,16 @@ impl Room {
                 })?,
         };
 
-        let removed = guard.seats.remove(pos);
+        let removed = guard.seats[pos].take().unwrap();
         let notice = format!(
-            "{requester_name} removed bot {} from Room #{}.",
-            removed.name, guard.room_id
+            "{requester_name} removed bot {} from Seat #{} of Room #{}.",
+            removed.name,
+            pos + 1,
+            guard.room_id
         );
         let summary = build_room_summary(&guard);
-        broadcast_seats(
-            &guard.seats,
+        broadcast_room(
+            &guard,
             Some(requester_conn),
             "room.updated",
             json!({
@@ -319,23 +546,47 @@ impl Room {
         Ok((removed.name, summary))
     }
 
-    /// Remove a human player (waiting or mid-game). Cleans up all bots if no humans remain.
+    /// Remove a human player (from either spectator area or a seat, waiting or mid-game).
+    /// Cleans up all bots if no humans remain anywhere in the room (neither seated nor spectating).
     pub async fn remove_player(self: &Arc<Self>, name: &str, reason: &str) {
         let mut guard = self.inner.lock().await;
-        let Some(pos) = guard.seats.iter().position(|s| s.name == name) else {
+
+        let was_spectator = if let Some(sp_idx) = guard.find_spectator_index(name) {
+            guard.spectators.remove(sp_idx);
+            true
+        } else if let Some(seat_idx) = guard.find_seat_index(name) {
+            guard.seats[seat_idx] = None;
+            false
+        } else {
             return;
         };
-        guard.seats.remove(pos);
 
-        // If no human players remain, clean up bots and reset room so bots never spin idle
-        let has_human = guard.seats.iter().any(RoomSeat::is_human);
-        if !has_human {
+        // If no human players remain in the room (neither seated nor spectating), reset room
+        if !guard.has_any_human() {
             cancel_timer_locked(&mut guard);
             cancel_bot_task_locked(&mut guard);
             guard.status = RoomStatus::Waiting;
             guard.active_match = None;
             guard.recent_events.clear();
-            guard.seats.clear();
+            for slot in &mut guard.seats {
+                *slot = None;
+            }
+            guard.spectators.clear();
+            return;
+        }
+
+        if was_spectator {
+            let notice = format!("{name} (spectator) {reason} Room #{}.", guard.room_id);
+            let summary = build_room_summary(&guard);
+            broadcast_room(
+                &guard,
+                None,
+                "room.updated",
+                json!({
+                    "room": summary,
+                    "notice": notice,
+                }),
+            );
             return;
         }
 
@@ -359,8 +610,8 @@ impl Room {
         } else {
             let notice = format!("{name} {reason} Room #{}.", guard.room_id);
             let summary = build_room_summary(&guard);
-            broadcast_seats(
-                &guard.seats,
+            broadcast_room(
+                &guard,
                 None,
                 "room.updated",
                 json!({
@@ -425,8 +676,8 @@ impl Room {
             .collect();
 
         let summary = build_room_summary(&guard);
-        broadcast_seats(
-            &guard.seats,
+        broadcast_room(
+            &guard,
             Some(actor_conn),
             "room.updated",
             json!({
@@ -438,6 +689,7 @@ impl Room {
     }
 
     /// Toggle ready status for a seated human player; auto-starts when ready.
+    /// If called by a spectator when only bots (`>= min_players`) are seated, starts the bot match!
     pub async fn toggle_ready(
         self: &Arc<Self>,
         name: &str,
@@ -449,34 +701,50 @@ impl Room {
                 "Game has already started".to_string(),
             ));
         }
-        let seat = guard
-            .seats
-            .iter_mut()
-            .find(|s| s.name == name)
-            .ok_or_else(|| {
-                (
-                    boardgame_protocol::ERR_ROOM_STATE,
-                    "You are not in this room".to_string(),
-                )
-            })?;
-        seat.ready = !seat.ready;
-        let is_ready = seat.ready;
-        let word = if is_ready { "READY" } else { "NOT READY" };
 
-        let summary = build_room_summary(&guard);
-        broadcast_seats(
-            &guard.seats,
-            None,
-            "room.updated",
-            json!({
-                "room": summary,
-                "notice": format!("{name} is now {word}."),
-            }),
-        );
+        if let Some(idx) = guard.find_seat_index(name) {
+            let seat = guard.seats[idx].as_mut().unwrap();
+            seat.ready = !seat.ready;
+            let is_ready = seat.ready;
+            let word = if is_ready { "READY" } else { "NOT READY" };
 
-        maybe_auto_start_locked(Arc::downgrade(self), &self.compute, &mut guard);
-        let latest = build_room_summary(&guard);
-        Ok((is_ready, latest))
+            let summary = build_room_summary(&guard);
+            broadcast_room(
+                &guard,
+                None,
+                "room.updated",
+                json!({
+                    "room": summary,
+                    "notice": format!("{name} is now {word}."),
+                }),
+            );
+
+            maybe_auto_start_locked(Arc::downgrade(self), &self.compute, &mut guard);
+            let latest = build_room_summary(&guard);
+            return Ok((is_ready, latest));
+        }
+
+        if guard.find_spectator_index(name).is_some() {
+            // Allow spectators to launch an all-bot exhibition match when >= min_players bots are seated
+            let seated = guard.seated_count();
+            if !guard.has_seated_human() && seated >= guard.factory.min_players() {
+                start_match_locked(Arc::downgrade(self), &self.compute, &mut guard);
+                let latest = build_room_summary(&guard);
+                return Ok((true, latest));
+            }
+            return Err((
+                boardgame_protocol::ERR_ROOM_STATE,
+                format!(
+                    "You are in the spectator area. Pick a seat first with 'cd 1..{}' before readying up (or add 2+ bots to start a bot match).",
+                    guard.seats.len()
+                ),
+            ));
+        }
+
+        Err((
+            boardgame_protocol::ERR_ROOM_STATE,
+            "You are not in this room".to_string(),
+        ))
     }
 
     /// Apply a human player's game action while holding ONLY this room's Mutex.
@@ -493,10 +761,15 @@ impl Room {
             ));
         }
 
-        if let Some(d) = guard
-            .seats
-            .iter()
-            .find(|s| s.name == name)
+        let Some(seat_idx) = guard.find_seat_index(name) else {
+            return Err((
+                boardgame_protocol::ERR_ROOM_STATE,
+                "You are spectating this match and cannot make moves".to_string(),
+            ));
+        };
+
+        if let Some(d) = guard.seats[seat_idx]
+            .as_ref()
             .and_then(|s| s.delegate.as_ref())
         {
             return Err((
@@ -537,7 +810,7 @@ impl Room {
         Ok(events)
     }
 
-    /// Enable or disable live in-match bot delegation (auto-play) for a human player.
+    /// Enable or disable live in-match bot delegation (auto-play) for a seated human player.
     pub async fn set_delegate(
         self: &Arc<Self>,
         player_name: &str,
@@ -551,16 +824,21 @@ impl Room {
             ));
         }
 
-        let Some(seat) = guard
-            .seats
-            .iter_mut()
-            .find(|s| s.is_human() && s.name == player_name)
-        else {
+        let Some(seat_idx) = guard.find_seat_index(player_name) else {
+            return Err((
+                boardgame_protocol::ERR_ROOM_STATE,
+                "Auto-play delegation is only available to seated players (you are spectating)"
+                    .to_string(),
+            ));
+        };
+
+        let seat = guard.seats[seat_idx].as_mut().unwrap();
+        if !seat.is_human() {
             return Err((
                 boardgame_protocol::ERR_NOT_FOUND,
                 "You are not seated in this room".to_string(),
             ));
-        };
+        }
 
         let (model_opt, notice) = match target {
             Some((model, agent)) => {
@@ -579,8 +857,8 @@ impl Room {
         };
 
         let summary = build_room_summary(&guard);
-        broadcast_seats(
-            &guard.seats,
+        broadcast_room(
+            &guard,
             None,
             "room.updated",
             json!({
@@ -625,8 +903,8 @@ impl Room {
         }
 
         if let Some(notice) = decision.fallback_notice {
-            broadcast_seats(
-                &guard.seats,
+            broadcast_room(
+                &guard,
                 None,
                 "chat.message",
                 json!({
@@ -643,14 +921,16 @@ impl Room {
             let Some(game) = guard.active_match.as_mut() else {
                 return;
             };
-            match game.apply_action(&bot_name, decision.action, &self.compute).await {
+            match game
+                .apply_action(&bot_name, decision.action, &self.compute)
+                .await
+            {
                 Ok(evts) => evts,
                 Err(err) => {
                     warn!(
                         "[Room #{room_id} | {game_name}] Bot '{}' action rejected ({err}); applying first legal fallback",
                         bot_name
                     );
-                    // Safety fallback: pick first legal action if rule check somehow failed
                     let fallback = game
                         .legal_actions(&bot_name)
                         .into_iter()
@@ -666,8 +946,8 @@ impl Room {
         record_events_locked(&mut guard.recent_events, &events);
 
         if let Some(chat_msg) = decision.chat {
-            broadcast_seats(
-                &guard.seats,
+            broadcast_room(
+                &guard,
                 None,
                 "chat.message",
                 json!({
@@ -694,8 +974,8 @@ impl Room {
 
     pub async fn broadcast_chat(&self, from: &str, message: &str) {
         let guard = self.inner.lock().await;
-        broadcast_seats(
-            &guard.seats,
+        broadcast_room(
+            &guard,
             None,
             "chat.message",
             json!({
@@ -712,7 +992,10 @@ impl Room {
         cancel_bot_task_locked(&mut guard);
         guard.active_match = None;
         guard.status = RoomStatus::Waiting;
-        guard.seats.clear();
+        for slot in &mut guard.seats {
+            *slot = None;
+        }
+        guard.spectators.clear();
         guard.recent_events.clear();
     }
 
@@ -770,31 +1053,56 @@ fn build_room_summary(inner: &RoomInner) -> Value {
         "turn_timeout".to_string(),
         "Turn time limit in seconds (0 or 'off' = unlimited, default: 0)".to_string(),
     );
-    let players: Vec<Value> = inner
-        .seats
+
+    let mut players: Vec<Value> = Vec::new();
+    let mut seats_view: Vec<Value> = Vec::with_capacity(inner.seats.len());
+    for (idx, slot) in inner.seats.iter().enumerate() {
+        let seat_num = idx + 1;
+        if let Some(s) = slot {
+            let ps = s.to_summary(inner.room_id, seat_num);
+            players.push(ps.clone());
+            seats_view.push(json!({
+                "seat": seat_num,
+                "occupant": ps,
+            }));
+        } else {
+            seats_view.push(json!({
+                "seat": seat_num,
+                "occupant": Value::Null,
+            }));
+        }
+    }
+
+    let spectators: Vec<Value> = inner
+        .spectators
         .iter()
-        .map(|s| s.to_summary(inner.room_id))
+        .map(|sp| {
+            json!({
+                "name": sp.name,
+                "status": "SPECTATING",
+                "room_id": inner.room_id,
+            })
+        })
         .collect();
+
     json!({
         "room_id": inner.room_id,
         "game": inner.factory.name(),
         "status": inner.status.as_str(),
-        "player_count": inner.seats.len(),
+        "player_count": players.len(),
+        "spectator_count": spectators.len(),
         "min_players": inner.factory.min_players(),
         "max_players": inner.factory.max_players(),
         "config": inner.config,
         "config_help": cfg_help,
         "players": players,
+        "seats": seats_view,
+        "spectators": spectators,
     })
 }
 
-fn broadcast_seats(
-    seats: &[RoomSeat],
-    exclude_conn: Option<u64>,
-    event: &str,
-    data: Value,
-) {
-    for seat in seats {
+fn broadcast_room(inner: &RoomInner, exclude_conn: Option<u64>, event: &str, data: Value) {
+    for seat in inner.seats.iter().flatten() {
         if let SeatKind::Human(handle) = &seat.kind {
             if Some(handle.conn_id) == exclude_conn {
                 continue;
@@ -802,23 +1110,43 @@ fn broadcast_seats(
             let _ = handle.push(event, data.clone());
         }
     }
+    for spec in &inner.spectators {
+        if Some(spec.handle.conn_id) == exclude_conn {
+            continue;
+        }
+        let _ = spec.handle.push(event, data.clone());
+    }
 }
 
 fn maybe_auto_start_locked(weak_room: Weak<Room>, compute: &ComputePool, inner: &mut RoomInner) {
     if inner.status != RoomStatus::Waiting {
         return;
     }
-    if inner.seats.len() < inner.factory.min_players() {
+    if inner.seated_count() < inner.factory.min_players() {
         return;
     }
-    if !inner.seats.iter().any(RoomSeat::is_human) {
+    if !inner.has_seated_human() {
         return;
     }
-    if !inner.seats.iter().all(|s| s.ready) {
+    if !inner.seats.iter().flatten().all(|s| s.ready) {
         return;
     }
+    start_match_locked(weak_room, compute, inner);
+}
 
-    let player_ids: Vec<String> = inner.seats.iter().map(|s| s.name.clone()).collect();
+fn start_match_locked(weak_room: Weak<Room>, compute: &ComputePool, inner: &mut RoomInner) {
+    if inner.status != RoomStatus::Waiting {
+        return;
+    }
+    let player_ids: Vec<String> = inner
+        .seats
+        .iter()
+        .flatten()
+        .map(|s| s.name.clone())
+        .collect();
+    if player_ids.len() < inner.factory.min_players() {
+        return;
+    }
     let Ok(game) = inner.factory.create_match(&player_ids, None, &inner.config) else {
         return;
     };
@@ -826,21 +1154,22 @@ fn maybe_auto_start_locked(weak_room: Weak<Room>, compute: &ComputePool, inner: 
     inner.active_match = Some(game);
     inner.status = RoomStatus::Playing;
     inner.recent_events.clear();
-    for seat in &mut inner.seats {
+    for seat in inner.seats.iter_mut().flatten() {
         seat.in_game = true;
     }
 
     let timeout = current_turn_timeout(inner);
     info!(
-        "[Room #{} | {}] Started with {:?} (config={:?})",
+        "[Room #{} | {}] Started with {:?} ({} spectator(s), config={:?})",
         inner.room_id,
         inner.factory.name(),
         player_ids,
+        inner.spectators.len(),
         inner.config
     );
 
-    broadcast_seats(
-        &inner.seats,
+    broadcast_room(
+        inner,
         None,
         "game.started",
         json!({
@@ -876,7 +1205,7 @@ fn broadcast_game_views_locked(inner: &RoomInner, events: &[DomainEvent]) {
         .map(|e| serde_json::to_value(e).unwrap_or_else(|_| json!({})))
         .collect();
 
-    for seat in &inner.seats {
+    for seat in inner.seats.iter().flatten() {
         if let SeatKind::Human(handle) = &seat.kind {
             let view = game.get_view(Some(&seat.name));
             let _ = handle.push(
@@ -891,6 +1220,20 @@ fn broadcast_game_views_locked(inner: &RoomInner, events: &[DomainEvent]) {
             );
         }
     }
+
+    if !inner.spectators.is_empty() {
+        let spec_view = game.get_view(None);
+        let payload = json!({
+            "room_id": inner.room_id,
+            "game": inner.factory.name(),
+            "view": spec_view,
+            "events": serialized_events,
+            "turn_timeout_sec": timeout,
+        });
+        for spec in &inner.spectators {
+            let _ = spec.handle.push("game.state", payload.clone());
+        }
+    }
 }
 
 fn finish_game_locked(inner: &mut RoomInner, events: Vec<DomainEvent>) {
@@ -903,8 +1246,8 @@ fn finish_game_locked(inner: &mut RoomInner, events: Vec<DomainEvent>) {
         .and_then(|g| g.get_result())
         .unwrap_or_else(|| json!({}));
 
-    broadcast_seats(
-        &inner.seats,
+    broadcast_room(
+        inner,
         None,
         "game.ended",
         json!({
@@ -926,21 +1269,20 @@ fn finish_game_locked(inner: &mut RoomInner, events: Vec<DomainEvent>) {
     inner.status = RoomStatus::Waiting;
     inner.active_match = None;
     inner.recent_events.clear();
-    for seat in &mut inner.seats {
+    for seat in inner.seats.iter_mut().flatten() {
         seat.in_game = false;
         seat.delegate = None;
-        // Bots remain automatically ready for quick rematches; humans reset to unready
         seat.ready = seat.is_bot();
     }
 
     let summary = build_room_summary(inner);
-    broadcast_seats(
-        &inner.seats,
+    broadcast_room(
+        inner,
         None,
         "room.updated",
         json!({
             "room": summary,
-            "notice": "Match finished. Type 'ready' to play again or 'leave' to return to lobby.",
+            "notice": "Match finished. Type 'ready' to play again, 'cd 1-4' to switch seats, or 'leave' to return to lobby.",
         }),
     );
 }
@@ -975,14 +1317,14 @@ fn maybe_trigger_bot_locked(weak_room: Weak<Room>, compute: &ComputePool, inner:
         return;
     };
 
-    let Some(agent) = inner.seats.iter().find_map(|s| {
+    let Some(agent) = inner.seats.iter().flatten().find_map(|s| {
         if s.name == actor {
             s.active_bot_agent()
         } else {
             None
         }
     }) else {
-        return; // Current actor is a non-delegated human player
+        return;
     };
 
     let legal_actions = game.legal_actions(&actor);
@@ -1006,7 +1348,6 @@ fn maybe_trigger_bot_locked(weak_room: Weak<Room>, compute: &ComputePool, inner:
     let pool = compute.clone();
 
     inner.bot_task = Some(tokio::spawn(async move {
-        // Brief pacing pause so human players can follow bot moves cleanly
         tokio::time::sleep(Duration::from_millis(200)).await;
         let decision = agent.decide(ctx, &pool).await;
         if let Some(room) = weak_room.upgrade() {
@@ -1028,11 +1369,11 @@ fn arm_turn_timer_locked(weak_room: Weak<Room>, inner: &mut RoomInner) {
     else {
         return;
     };
-    let actor_handle = inner.seats.iter().find_map(|s| {
-        if s.name == actor {
-            if let SeatKind::Human(h) = &s.kind {
-                return Some(h.clone());
-            }
+    let actor_handle = inner.seats.iter().flatten().find_map(|s| {
+        if s.name == actor
+            && let SeatKind::Human(h) = &s.kind
+        {
+            return Some(h.clone());
         }
         None
     });
