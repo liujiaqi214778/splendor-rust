@@ -14,7 +14,7 @@ Two fully interoperable clients share the same v2.0 TCP/JSON wire protocol:
 - **Rust CLI Client (`crates/client-rs`)**: zero-dependency, single-binary pure command-line client;
 - **Python Thin Client (`client-py/`)**: standalone reusable Python client supporting CLI mode (`--mode cli`), interactive full-screen **Textual TUI** mode (`--tui`), and a standard **MCP Server** (`boardgame-mcp`).
 
-> See **[ARCHITECTURE.md](ARCHITECTURE.md)** for architecture, bot hosting, and `ComputePool` design; **[PROTOCOL.md](PROTOCOL.md)** for the wire protocol; **[ADDING_A_GAME.md](ADDING_A_GAME.md)** for adding new board games; **[CONTRIBUTING.md](CONTRIBUTING.md)** for contribution guidelines; and **[CHANGELOG.md](CHANGELOG.md)** for release history.
+> See **[Splendor Rules & Board Guide](crates/engine/src/splendor/README.md)** ([中文版](crates/engine/src/splendor/README.zh-CN.md)) for full gameplay rules; **[ARCHITECTURE.md](ARCHITECTURE.md)** for architecture, bot hosting, and `ComputePool` design; **[PROTOCOL.md](PROTOCOL.md)** for the wire protocol; **[ADDING_A_GAME.md](ADDING_A_GAME.md)** for adding new board games; **[CONTRIBUTING.md](CONTRIBUTING.md)** for contribution guidelines; and **[CHANGELOG.md](CHANGELOG.md)** for release history.
 
 ---
 
@@ -131,7 +131,7 @@ No need to launch the MCP server manually—your desktop AI client spawns it aut
   - `leave` / `quit` — leave the current room or forfeit the active match
   - `chat <msg>` / `send <user> <msg>` — room/lobby chat and private whisper
   - `help` / `exit` — command overview / disconnect and quit
-- **Splendor Gameplay**:
+- **Splendor Gameplay** (see [full rules, board diagram & commands](crates/engine/src/splendor/README.md)):
   - `take/t <colors>`, `buy/b <tier> <slot>`, `reserve/u <tier> [slot]`, `redeem/r [1-3]`, `discard/d <colors>`, `noble/n <idx>`, `pass/p`, `board`, `leave/quit`
 
 ---
@@ -146,6 +146,18 @@ cargo test
 cargo build -p boardgame-server
 cd client-py && uv run pytest -v
 ```
+
+---
+
+## Roadmap
+
+- [ ] **AlphaZero-Style Dedicated AI Bot (`MCTS + Self-Play RL/DL + ONNX`)**
+  - Encode canonical game states as fixed-shape tensors and reuse `GameMatch::legal_actions` as the Policy/Value network's legal action mask.
+  - Build a self-play reinforcement learning pipeline (PUCT Monte Carlo Tree Search + PyTorch Policy/Value network training) and export quantized **ONNX** models.
+  - Integrate an `OnnxMctsBot` implementing `BotAgent` in `crates/server`, running tree search and ONNX Runtime (`ort`) inference offloaded onto `ComputePool` (Rayon) so it slots cleanly into `bot list` / `bot add` with zero Tokio blocking.
+- [ ] **Native Rust Desktop GUI Client (`crates/client-gui`)**
+  - Build a cross-platform native desktop GUI client (e.g. `iced` / `egui` / `gpui`) sharing the same `boardgame-protocol` v2.0 wire protocol and single-binary distribution philosophy.
+  - Feature visual gem bank stacks, interactive card market & noble tracks, room/bot management panel, live move feed, and match replay.
 
 ---
 

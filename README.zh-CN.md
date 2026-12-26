@@ -14,7 +14,7 @@
 - **Rust CLI 客户端（`crates/client-rs`）**：零依赖单二进制纯命令行客户端；
 - **Python 瘦客户端（`client-py/`）**：独立复用的 Python 客户端，支持默认命令模式（`--mode cli`）、可交互全屏 **Textual TUI** 模式（`--tui`），以及标准 **MCP Server**（`boardgame-mcp`）。
 
-> 架构设计、Bot 托管原理与重计算线程池见 **[ARCHITECTURE.md](ARCHITECTURE.md)**；通信协议见 **[PROTOCOL.md](PROTOCOL.md)**；扩展新游戏开发指南见 **[ADDING_A_GAME.md](ADDING_A_GAME.md)**。
+> **《璀璨宝石》规则与棋盘图解**见 **[crates/engine/src/splendor/README.zh-CN.md](crates/engine/src/splendor/README.zh-CN.md)**（[English](crates/engine/src/splendor/README.md)）；架构设计与 Bot 托管原理见 **[ARCHITECTURE.md](ARCHITECTURE.md)**；通信协议见 **[PROTOCOL.md](PROTOCOL.md)**；扩展新游戏开发指南见 **[ADDING_A_GAME.md](ADDING_A_GAME.md)**。
 
 ---
 
@@ -131,7 +131,7 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
   - `leave` / `quit` — 离开当前房间或退出对局
   - `chat <msg>` / `send <user> <msg>` — 房间/大厅聊天与私聊
   - `help` / `exit` — 查看命令总览 / 断开退出
-- **《璀璨宝石》对局**：
+- **《璀璨宝石》对局**（完整规则、棋盘图解与命令手册见 [Splendor 玩法说明](crates/engine/src/splendor/README.zh-CN.md)）：
   - `take/t <colors>`、`buy/b <tier> <slot>`、`reserve/u <tier> [slot]`、`redeem/r [1-3]`、`discard/d <colors>`、`noble/n <idx>`、`pass/p`、`board`、`leave/quit`
 
 ---
@@ -146,6 +146,18 @@ cargo test
 cargo build -p boardgame-server
 cd client-py && uv run pytest -v
 ```
+
+---
+
+## 开发计划（Roadmap）
+
+- [ ] **训练类 AlphaZero 专用桌游 AI 模型（`MCTS + Self-Play RL/DL + ONNX`）并接入 Bot 体系**
+  - 设计标准盘面张量编码，直接复用 `GameMatch::legal_actions` 作为策略/价值网络（Policy + Value Network）的合法动作掩码（Action Mask）。
+  - 搭建自博弈强化学习训练管线（PUCT 蒙特卡洛树搜索 + PyTorch 神经网络迭代训练），导出量化后的 **ONNX** 轻量模型权重。
+  - 在 `crates/server` 中实现 `OnnxMctsBot`（实现统一 `BotAgent` trait），将 MCTS 搜索与 ONNX Runtime（`ort`）推理卸载到 `ComputePool`（Rayon 独立线程池），不阻塞网络协程，并通过 `BotCatalog` 透明接入 `bot list` / `bot add`。
+- [ ] **原生 Rust 桌面端 GUI 客户端（`crates/client-gui`）**
+  - 基于原生 Rust GUI 框架（如 `iced` / `egui` / `gpui`）构建跨平台桌面客户端，直接复用 `boardgame-protocol` v2.0 通信层并保持单文件分发体验。
+  - 提供可视化宝石银行、三级发展卡市场与贵族轨交互、房间/Bot 管理侧栏、实时战报日志与对局回放功能。
 
 ---
 
