@@ -128,6 +128,7 @@
 ## 4. 服务端管理员控制台（Admin Console）
 
 在服务端 TTY 终端可直接输入管理命令（无需切到其他终端）：
-- `report`：查看在线人数、房间状态、`ComputePool` 线程数，以及 **Ollama 后端实时状态**（`ONLINE/OFFLINE`、地址、已加载模型数）。
+- `report [-h | p/player | b/bot | r/room | a/all]`：空参数等价 `report -h`；可按需分别查看在线玩家、**Ollama 后端状态与可用 Bot 模型**、房间/座位明细或完整汇总报告。
 - `ollama <args...>`：自动注入 `OLLAMA_HOST=<--ollama-url>` 并转发至本机 `ollama` CLI（支持 `ollama list`、`ollama ps`、`ollama pull <model>`、`ollama rm <model>`、`ollama show <model>` 等非交互命令；自动拦截会占用终端的 `ollama serve` / `ollama run`）。
+- **统一房间日志前缀**：所有源自房间的 `info` / `warn` / `error` 日志（包括 Bot 推理超时、降级与非法动作兜底）均由服务端房间框架统一前置 `[Room #<id> | <game>]`，便于多桌并发时快速定位问题。
 - `lock` / `unlock` / `kick <user...>` / `kickall` / `quit`。

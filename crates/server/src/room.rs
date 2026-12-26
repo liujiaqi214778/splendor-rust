@@ -9,7 +9,7 @@ use boardgame_engine::{ComputePool, DomainEvent, GameFactory, GameMatch, RuleErr
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::bot::{BotAgent, BotCatalogEntry, BotDecision, BotTurnContext, make_bot_seat_name};
 use crate::session::ClientHandle;
@@ -515,6 +515,10 @@ impl Room {
             return;
         }
 
+        if let Some(msg) = decision.warn_log {
+            warn!("[Room #{} | {}] {msg}", guard.room_id, guard.factory.name());
+        }
+
         if let Some(notice) = decision.fallback_notice {
             broadcast_seats(
                 &guard.seats,
@@ -528,13 +532,19 @@ impl Room {
             );
         }
 
+        let room_id = guard.room_id;
+        let game_name = guard.factory.name();
         let events = {
             let Some(game) = guard.active_match.as_mut() else {
                 return;
             };
             match game.apply_action(&bot_name, decision.action, &self.compute).await {
                 Ok(evts) => evts,
-                Err(_) => {
+                Err(err) => {
+                    warn!(
+                        "[Room #{room_id} | {game_name}] Bot '{}' action rejected ({err}); applying first legal fallback",
+                        bot_name
+                    );
                     // Safety fallback: pick first legal action if rule check somehow failed
                     let fallback = game
                         .legal_actions(&bot_name)
@@ -717,7 +727,7 @@ fn maybe_auto_start_locked(weak_room: Weak<Room>, compute: &ComputePool, inner: 
 
     let timeout = current_turn_timeout(inner);
     info!(
-        "Room #{} started {} with {:?} (config={:?})",
+        "[Room #{} | {}] Started with {:?} (config={:?})",
         inner.room_id,
         inner.factory.name(),
         player_ids,
@@ -799,8 +809,9 @@ fn finish_game_locked(inner: &mut RoomInner, events: Vec<DomainEvent>) {
         }),
     );
     info!(
-        "Room #{} match ended: {}",
+        "[Room #{} | {}] Match ended: {}",
         inner.room_id,
+        inner.factory.name(),
         result
             .get("summary")
             .and_then(|v| v.as_str())

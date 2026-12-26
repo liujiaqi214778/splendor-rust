@@ -45,7 +45,11 @@ cargo run -p boardgame-server -- --host 127.0.0.1 --port 26104
 - `--ollama-timeout`：Ollama Bot 单步推理超时时间（秒，默认 `30`，超时自动降级启发式选招）
 
 服务端启动后，可在当前终端直接使用管理员命令（无需另开终端）：
-- `report`：查看在线人数、房间状态与 **Ollama 在线状态 / 模型数量**
+- `report` / `report -h`：查看 `report` 子命令帮助
+  - `report p` / `report player`：查看在线玩家与连接统计
+  - `report b` / `report bot`：查看 Ollama 后端在线状态与已发现的 Bot 模型列表
+  - `report r` / `report room`：查看所有房间状态、座位（含 `[BOT:model]`）与对局信息
+  - `report a` / `report all`：输出完整综合报告
 - `ollama <list|ps|pull <model>|rm <model>|show <model>>`：直接管理模型（自动绑定 `--ollama-url`）
 - `lock` / `unlock` / `kick <user...>` / `kickall` / `quit`
 

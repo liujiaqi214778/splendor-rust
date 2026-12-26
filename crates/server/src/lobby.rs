@@ -792,59 +792,137 @@ impl LobbyManager {
         self.bot_catalog.ollama_url()
     }
 
-    pub async fn format_report(&self) -> String {
-        let uptime = self.started_at.elapsed().as_secs();
-        let hours = uptime / 3600;
-        let mins = (uptime % 3600) / 60;
-        let secs = uptime % 60;
+    pub fn report_help() -> &'static str {
+        "Usage: report <scope>\n  \
+         report p | player   Online players & connection summary\n  \
+         report b | bot      Ollama backend status & available bot models\n  \
+         report r | room     Room statuses, seats, and active games\n  \
+         report a | all      Full server report (uptime, players, bots, rooms)\n  \
+         report -h           Show this help"
+    }
 
-        let (online, locked, logins, attempts, rooms_vec) = {
-            let guard = self.inner.lock().await;
-            (
-                guard.players.len(),
-                guard.locked,
-                guard.total_logins,
-                guard.total_attempts,
-                guard.rooms.values().cloned().collect::<Vec<_>>(),
-            )
-        };
-        let snap = self.lobby_snapshot().await;
-        let bot_snap = self.bot_catalog.list_available().await;
-        let mut lines = vec![
-            format!(
-                "Online players: {online}/{} | Locked: {locked} | CPU pool threads: {}",
-                self.max_players,
-                self.compute.num_threads()
-            ),
-            format!("Ollama: {}", bot_snap.format_admin_status()),
-            format!("Connections: {logins} logged in / {attempts} attempted"),
-            format!("Uptime: {hours}h {mins}m {secs}s"),
-            "Players:".to_string(),
-        ];
-
-        let players = snap["players"].as_array().cloned().unwrap_or_default();
-        if players.is_empty() {
-            lines.push("  (none)".to_string());
-        } else {
-            for (idx, p) in players.iter().enumerate() {
-                let pname = p["name"].as_str().unwrap_or("?");
-                let status = p["status"].as_str().unwrap_or("?");
-                let room_tag = p["room_id"]
-                    .as_u64()
-                    .map(|rid| format!(" (Room #{rid})"))
-                    .unwrap_or_default();
-                lines.push(format!("  {}. {pname} [{status}]{room_tag}", idx + 1));
+    pub async fn format_report(&self, scope: Option<&str>) -> String {
+        let mode = match scope.map(|s| s.trim().to_lowercase()).as_deref() {
+            None | Some("") | Some("-h") | Some("--help") | Some("help") => {
+                return Self::report_help().to_string();
             }
-        }
+            Some("p") | Some("player") | Some("players") => "player",
+            Some("b") | Some("bot") | Some("bots") => "bot",
+            Some("r") | Some("room") | Some("rooms") => "room",
+            Some("a") | Some("all") => "all",
+            Some(other) => {
+                return format!("Unknown report scope '{other}'.\n{}", Self::report_help());
+            }
+        };
 
-        lines.push("Rooms:".to_string());
-        for r in rooms_vec {
-            let s = r.summary().await;
-            lines.push(format!(
-                "  Room #{} [{}] - {} ({}/{})",
-                s["room_id"], s["game"], s["status"], s["player_count"], s["max_players"]
+        let mut sections: Vec<String> = Vec::new();
+
+        if mode == "all" {
+            let uptime = self.started_at.elapsed().as_secs();
+            let hours = uptime / 3600;
+            let mins = (uptime % 3600) / 60;
+            let secs = uptime % 60;
+            let (online, locked, logins, attempts) = {
+                let guard = self.inner.lock().await;
+                (
+                    guard.players.len(),
+                    guard.locked,
+                    guard.total_logins,
+                    guard.total_attempts,
+                )
+            };
+            sections.push(format!(
+                "Server: Uptime {hours}h {mins}m {secs}s | Locked: {locked} | CPU pool threads: {}\n\
+                 Connections: {online}/{} online ({logins} logged in / {attempts} attempted)",
+                self.compute.num_threads(),
+                self.max_players
             ));
         }
-        lines.join("\n")
+
+        if mode == "player" || mode == "all" {
+            let (online, locked, logins, attempts) = {
+                let guard = self.inner.lock().await;
+                (
+                    guard.players.len(),
+                    guard.locked,
+                    guard.total_logins,
+                    guard.total_attempts,
+                )
+            };
+            let snap = self.lobby_snapshot().await;
+            let mut lines = Vec::new();
+            if mode == "player" {
+                lines.push(format!(
+                    "Online players: {online}/{} | Locked: {locked} | Connections: {logins} logged in / {attempts} attempted",
+                    self.max_players
+                ));
+            }
+            lines.push("Players:".to_string());
+            let players = snap["players"].as_array().cloned().unwrap_or_default();
+            if players.is_empty() {
+                lines.push("  (none)".to_string());
+            } else {
+                for (idx, p) in players.iter().enumerate() {
+                    let pname = p["name"].as_str().unwrap_or("?");
+                    let status = p["status"].as_str().unwrap_or("?");
+                    let room_tag = p["room_id"]
+                        .as_u64()
+                        .map(|rid| format!(" (Room #{rid})"))
+                        .unwrap_or_default();
+                    lines.push(format!("  {}. {pname} [{status}]{room_tag}", idx + 1));
+                }
+            }
+            sections.push(lines.join("\n"));
+        }
+
+        if mode == "bot" || mode == "all" {
+            let bot_snap = self.bot_catalog.list_available().await;
+            let mut lines = vec![format!("Ollama: {}", bot_snap.format_admin_status())];
+            lines.push("Available Bots:".to_string());
+            for b in &bot_snap.bots {
+                lines.push(format!("  {:>2}: {:<22} {}", b.id, b.name, b.description));
+            }
+            sections.push(lines.join("\n"));
+        }
+
+        if mode == "room" || mode == "all" {
+            let rooms_vec: Vec<Arc<Room>> = self.inner.lock().await.rooms.values().cloned().collect();
+            let mut lines = vec!["Rooms:".to_string()];
+            for r in rooms_vec {
+                let s = r.summary().await;
+                let members: Vec<String> = s["players"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|p| {
+                                let name = p["name"].as_str().unwrap_or("?");
+                                if p["is_bot"].as_bool().unwrap_or(false) {
+                                    let model = p["bot_model"].as_str().unwrap_or("bot");
+                                    format!("{name}[BOT:{model}]")
+                                } else {
+                                    name.to_string()
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mem_str = if members.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    members.join(", ")
+                };
+                let rid = s["room_id"].as_u64().unwrap_or(0);
+                let game = s["game"].as_str().unwrap_or("?");
+                let status = s["status"].as_str().unwrap_or("?");
+                let pcnt = s["player_count"].as_u64().unwrap_or(0);
+                let maxp = s["max_players"].as_u64().unwrap_or(0);
+                lines.push(format!(
+                    "  Room #{rid} [{game}] - {status} ({pcnt}/{maxp}) | {mem_str}"
+                ));
+            }
+            sections.push(lines.join("\n"));
+        }
+
+        sections.join("\n")
     }
 }

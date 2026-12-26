@@ -10,7 +10,6 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tracing::warn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotCatalogEntry {
@@ -76,6 +75,8 @@ pub struct BotDecision {
     pub action: Value,
     pub chat: Option<String>,
     pub fallback_notice: Option<String>,
+    /// Optional diagnostic warning emitted by the server framework with `[Room #<id> | <game>]` prefix.
+    pub warn_log: Option<String>,
 }
 
 /// Unified asynchronous decision interface for all server-hosted bots
@@ -125,6 +126,7 @@ impl BotAgent for HeuristicBot {
                 action: Self::pick_best(&ctx),
                 chat: None,
                 fallback_notice: None,
+                warn_log: None,
             }
         })
     }
@@ -191,19 +193,39 @@ impl OllamaBot {
             "think": false,
             "format": schema,
             "options": {
-                "temperature": 0.2
+                "temperature": 0.2,
+                "num_predict": 256
             },
             "messages": messages,
         });
 
-        let resp = self
-            .http
-            .post(&url)
-            .timeout(self.timeout)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
+        // Retry once on transient non-timeout transport errors (e.g. stale keep-alive FIN from ollama serve)
+        let mut last_transport_err = String::new();
+        let mut resp_opt = None;
+        for net_try in 0..2 {
+            match self
+                .http
+                .post(&url)
+                .timeout(self.timeout)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    let is_timeout = e.is_timeout();
+                    last_transport_err = format_reqwest_error(&e, self.timeout);
+                    if is_timeout || net_try == 1 {
+                        return Err(last_transport_err);
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+        let resp = resp_opt.ok_or(last_transport_err)?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -237,6 +259,7 @@ impl BotAgent for OllamaBot {
                     action: json!({"type": "pass"}),
                     chat: None,
                     fallback_notice: None,
+                    warn_log: None,
                 };
             }
             if ctx.legal_actions.len() == 1 {
@@ -244,6 +267,7 @@ impl BotAgent for OllamaBot {
                     action: ctx.legal_actions[0].action.clone(),
                     chat: None,
                     fallback_notice: None,
+                    warn_log: None,
                 };
             }
 
@@ -288,6 +312,7 @@ impl BotAgent for OllamaBot {
                                 action: ctx.legal_actions[payload.choice as usize].action.clone(),
                                 chat,
                                 fallback_notice: None,
+                                warn_log: None,
                             };
                         }
                         last_err = format!(
@@ -315,16 +340,16 @@ impl BotAgent for OllamaBot {
                 }
             }
 
-            warn!(
-                "Bot '{}' (model={}) failed ({last_err}); falling back to HeuristicBot",
-                ctx.bot_name, self.model
-            );
             BotDecision {
                 action: HeuristicBot::pick_best(&ctx),
                 chat: None,
                 fallback_notice: Some(format!(
                     "{} timed out or errored; used fallback move.",
                     ctx.bot_name
+                )),
+                warn_log: Some(format!(
+                    "Bot '{}' (model={}) failed ({last_err}); falling back to HeuristicBot",
+                    ctx.bot_name, self.model
                 )),
             }
         })
@@ -407,8 +432,12 @@ pub struct BotCatalog {
 
 impl BotCatalog {
     pub fn new(ollama_url: impl Into<String>, ollama_timeout: Duration) -> Self {
+        let http = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
+            http,
             ollama_url: ollama_url.into().trim_end_matches('/').to_string(),
             ollama_timeout,
         }
@@ -573,6 +602,28 @@ fn build_turn_prompt(ctx: &BotTurnContext, prev_plan: Option<&str>) -> String {
     }
 
     out.join("\n")
+}
+
+fn format_reqwest_error(e: &reqwest::Error, timeout: Duration) -> String {
+    use std::error::Error as _;
+    let mut chain = Vec::new();
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        chain.push(src.to_string());
+        cur = src.source();
+    }
+    let detail = if chain.is_empty() {
+        e.to_string()
+    } else {
+        chain.join(" -> ")
+    };
+    if e.is_timeout() {
+        format!("timed out after {}s ({detail})", timeout.as_secs())
+    } else if e.is_connect() {
+        format!("connect failed ({detail})")
+    } else {
+        format!("HTTP request failed ({detail})")
+    }
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

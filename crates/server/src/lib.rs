@@ -82,10 +82,10 @@ impl GameServer {
 
         match cmd.as_str() {
             "help" => {
-                "Admin commands: report | ollama <args...> | lock | unlock | kick <user...> | kickall | quit"
+                "Admin commands: report [-h|p|b|r|a] | ollama <args...> | lock | unlock | kick <user...> | kickall | quit"
                     .to_string()
             }
-            "report" => self.lobby.format_report().await,
+            "report" => self.lobby.format_report(args.first().copied()).await,
             "ollama" => self.run_admin_ollama(args).await,
             "lock" => {
                 self.lobby.set_locked(true).await;
@@ -441,10 +441,29 @@ mod tests {
             panic!("Expected bot.list response");
         }
 
-        // 1b. Admin `report` shows Ollama status; `ollama serve` / `ollama run` are safely blocked
-        let report = server.execute_admin_command("report").await;
-        assert!(report.contains("Ollama: ONLINE"));
-        assert!(report.contains("1 model(s)"));
+        // 1b. Admin `report` subcommands (empty/-h/p/b/r/a) & `ollama serve` guard
+        let rep_empty = server.execute_admin_command("report").await;
+        let rep_h = server.execute_admin_command("report -h").await;
+        assert_eq!(rep_empty, rep_h);
+        assert!(rep_h.contains("report p | player"));
+
+        let rep_p = server.execute_admin_command("report p").await;
+        assert!(rep_p.contains("alice"));
+        assert!(!rep_p.contains("Ollama:"));
+
+        let rep_b = server.execute_admin_command("report b").await;
+        assert!(rep_b.contains("Ollama: ONLINE"));
+        assert!(rep_b.contains("1 model(s)"));
+        assert!(rep_b.contains("qwen3:8b"));
+
+        let rep_r = server.execute_admin_command("report r").await;
+        assert!(rep_r.contains("Room #0 [Splendor]"));
+
+        let rep_a = server.execute_admin_command("report a").await;
+        assert!(rep_a.contains("Ollama: ONLINE"));
+        assert!(rep_a.contains("Players:"));
+        assert!(rep_a.contains("Rooms:"));
+
         let blocked = server.execute_admin_command("ollama serve").await;
         assert!(blocked.contains("blocked"));
 
