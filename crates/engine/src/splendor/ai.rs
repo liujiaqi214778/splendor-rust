@@ -44,6 +44,9 @@ pub const OBS_DIM: usize = 541;
 /// - `67..72`: `choose_noble`          (noble slot 0..5, ChooseNoble sub-phase)
 pub const ACTION_DIM: usize = 72;
 
+/// Maximum supported players in a Splendor match (used for per-seat value vectors).
+pub const MAX_PLAYERS: usize = 4;
+
 /// Number of auxiliary scalar targets predicted alongside policy & value:
 /// `[final_score_margin_norm, remaining_turns_norm]`.
 pub const AUX_DIM: usize = 2;
@@ -1013,8 +1016,14 @@ fn advance_turn_fast(state: &mut SplendorState) {
     state.current_idx = next_idx;
 }
 
-/// Compute terminal payoff in `[-1.0, 1.0]` for each seat index `0..player_order.len()`.
-/// Winner gets `+1.0`, ties share `0.0` (2p) or split top reward, losers get `-1.0`.
+/// Compute zero-mean terminal payoff in `[-1.0, 1.0]` for each seat index `0..player_order.len()`.
+///
+/// Exact zero-sum properties for all player counts `n in 2..=4`:
+/// - Sole winner (`k = 1`): winner gets `+1.0`, each loser gets `-1.0 / (n - 1)`
+///   (`2P: +1/-1`, `3P: +1/-0.5/-0.5`, `4P: +1/-0.333/-0.333/-0.333`).
+/// - Co-winners (`1 < k < n`): each co-winner gets `(n - k) / (k * (n - 1))`,
+///   each loser gets `-1.0 / (n - 1)` (strictly zero-sum).
+/// - All tied (`k == n`): all seats get `0.0`.
 pub fn terminal_values(state: &SplendorState) -> Vec<f32> {
     let n = state.player_order.len();
     if n == 0 {
@@ -1040,23 +1049,80 @@ pub fn terminal_values(state: &SplendorState) -> Vec<f32> {
         .collect();
     let num_winners = winners.iter().filter(|&&w| w).count();
 
-    if num_winners == n {
+    if num_winners == 0 || num_winners == n {
         return vec![0.0; n];
     }
+    let denom = (n - 1) as f32;
+    let win_payoff = if num_winners == 1 {
+        1.0
+    } else {
+        ((n - num_winners) as f32) / ((num_winners as f32) * denom)
+    };
+    let loss_payoff = -1.0 / denom;
+
     winners
         .into_iter()
-        .map(|w| {
-            if w {
-                if num_winners == 1 {
-                    1.0
-                } else {
-                    0.0
-                }
-            } else {
-                -1.0
-            }
-        })
+        .map(|w| if w { win_payoff } else { loss_payoff })
         .collect()
+}
+
+/// Compute zero-mean rank-shaped terminal payoffs blended with pure win/loss (`rank_blend in [0, 1]`).
+///
+/// Ranks players by Splendor rules `(score DESC, purchased_count ASC)`, averages tied rank slots
+/// on `[-1.0, +1.0]`, and returns `(1 - rank_blend) * pure + rank_blend * ranked`.
+/// For 2 players, rank payoff equals pure win/loss identically.
+pub fn ranked_terminal_values(state: &SplendorState, rank_blend: f32) -> Vec<f32> {
+    let pure = terminal_values(state);
+    let n = pure.len();
+    let blend = rank_blend.clamp(0.0, 1.0);
+    if n <= 2 || blend <= 1e-6 {
+        return pure;
+    }
+
+    // Sort seat indices by (score DESC, purchased_count ASC)
+    let mut order: Vec<(usize, u32, u32)> = state
+        .player_order
+        .iter()
+        .enumerate()
+        .map(|(i, pid)| {
+            let p = &state.players[pid];
+            (i, p.score, p.purchased_count)
+        })
+        .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    // Linearly spaced rank rewards from +1.0 (rank 0) down to -1.0 (rank n-1), mean = 0.0
+    let mut rank_payoffs = vec![0.0f32; n];
+    let mut start = 0usize;
+    while start < n {
+        let mut end = start + 1;
+        while end < n && order[end].1 == order[start].1 && order[end].2 == order[start].2 {
+            end += 1;
+        }
+        let avg_slot = ((start + end - 1) as f32) * 0.5;
+        let val = 1.0 - 2.0 * avg_slot / ((n - 1) as f32);
+        for &(seat_i, _, _) in &order[start..end] {
+            rank_payoffs[seat_i] = val;
+        }
+        start = end;
+    }
+
+    pure.into_iter()
+        .zip(rank_payoffs)
+        .map(|(p, r)| (1.0 - blend) * p + blend * r)
+        .collect()
+}
+
+/// Extract relative clockwise 4-seat value vector `[v_actor, v_opp1, v_opp2, v_opp3]`
+/// from an absolute per-seat value slice, zero-padded for unused seats (`n < 4`).
+#[inline]
+pub fn relative_seat_values(abs_values: &[f32], actor_idx: usize) -> [f32; MAX_PLAYERS] {
+    let n = abs_values.len();
+    let mut out = [0.0f32; MAX_PLAYERS];
+    for offset in 0..n.min(MAX_PLAYERS) {
+        out[offset] = abs_values[(actor_idx + offset) % n];
+    }
+    out
 }
 
 // ======================================================================
@@ -1481,14 +1547,59 @@ pub struct MctsConfig {
     pub num_simulations: usize,
     pub num_determinizations: usize,
     pub c_puct: f32,
+    /// Softmax temperature applied to neural policy logits when computing MCTS priors (`> 1.0`
+    /// softens overconfident PPO policies so top-2/3 alternatives actually get explored).
+    pub prior_temp: f32,
+    /// Dynamic First-Play Urgency (KataGo/LeelaZero style): unvisited edges default to
+    /// `parent_q - fpu_reduction` instead of `0.0`, preventing negative-value states from
+    /// letting unvisited moves beat strong defensive moves.
+    pub fpu_reduction: f32,
 }
 
 impl Default for MctsConfig {
     fn default() -> Self {
         Self {
             num_simulations: 64,
-            num_determinizations: 4,
+            num_determinizations: 2,
             c_puct: 1.5,
+            prior_temp: 1.5,
+            fpu_reduction: 0.25,
+        }
+    }
+}
+
+/// Leaf evaluation output returned by a neural network during MCTS expansion.
+#[derive(Debug, Clone, Copy)]
+pub enum LeafValue {
+    /// Legacy 1-dim scalar value in `[-1, 1]` from the acting seat's perspective.
+    Scalar(f32),
+    /// Per-seat 4-dim value vector `[v_self, v_opp1, v_opp2, v_opp3]` in clockwise seat order.
+    PerSeat([f32; MAX_PLAYERS]),
+}
+
+impl LeafValue {
+    #[inline]
+    pub fn to_player_vec(self, actor_idx: usize, num_players: usize) -> Vec<f32> {
+        match self {
+            Self::Scalar(v) => scalar_value_to_player_vec(v, actor_idx, num_players),
+            Self::PerSeat(arr) => {
+                // Zero-sum center across the active seats `0..num_players` so relative seat
+                // advantage is preserved without leaking probability mass to unused empty slots
+                // (crucial when evaluating a 4P model in 2P/3P rooms or under asymmetric pools).
+                let k = num_players.min(MAX_PLAYERS);
+                let mut vals = [0.0f32; MAX_PLAYERS];
+                let mut sum = 0.0f32;
+                for offset in 0..k {
+                    vals[offset] = arr[offset].clamp(-1.0, 1.0);
+                    sum += vals[offset];
+                }
+                let mean = if k > 0 { sum / (k as f32) } else { 0.0 };
+                let mut out = vec![0.0f32; num_players];
+                for offset in 0..k {
+                    out[(actor_idx + offset) % num_players] = (vals[offset] - mean).clamp(-1.0, 1.0);
+                }
+                out
+            }
         }
     }
 }
@@ -1502,12 +1613,15 @@ struct MctsNode {
     value_sum: Vec<f32>,
     children: Vec<Option<Box<MctsNode>>>,
     total_visits: u32,
+    /// Initial leaf evaluation from `actor_idx`'s perspective (used for dynamic FPU).
+    init_q: f32,
 }
 
 impl MctsNode {
     fn new(
         state: SplendorState,
-        eval_fn: &mut impl FnMut(&[f32; OBS_DIM], &[bool; ACTION_DIM]) -> ([f32; ACTION_DIM], f32),
+        prior_temp: f32,
+        eval_fn: &mut impl FnMut(&[f32; OBS_DIM], &[bool; ACTION_DIM]) -> ([f32; ACTION_DIM], LeafValue),
     ) -> (Self, Vec<f32>) {
         let n_players = state.player_order.len();
         let actor_idx = state.current_idx;
@@ -1517,10 +1631,11 @@ impl MctsNode {
         let (logits, leaf_val) = eval_fn(&obs, &mask);
 
         let legal_actions: Vec<usize> = (0..ACTION_DIM).filter(|&a| mask[a]).collect();
-        let priors = masked_softmax(&logits, &legal_actions);
+        let priors = masked_softmax(&logits, &legal_actions, prior_temp);
         let k = legal_actions.len();
 
-        let values = scalar_value_to_player_vec(leaf_val, actor_idx, n_players);
+        let values = leaf_val.to_player_vec(actor_idx, n_players);
+        let init_q = values.get(actor_idx).copied().unwrap_or(0.0);
         let node = Self {
             state,
             actor_idx,
@@ -1530,12 +1645,23 @@ impl MctsNode {
             value_sum: vec![0.0; k],
             children: (0..k).map(|_| None).collect(),
             total_visits: 0,
+            init_q,
         };
         (node, values)
     }
 
-    fn select_edge(&self, c_puct: f32) -> usize {
+    fn select_edge(&self, c_puct: f32, fpu_reduction: f32) -> usize {
         let sqrt_total = ((self.total_visits as f32).max(1.0)).sqrt();
+        // Dynamic parent Q estimate for First-Play Urgency (prevents FPU=0.0 from preferring
+        // unvisited noise edges whenever the current position has negative Q).
+        let parent_q = if self.total_visits > 0 {
+            let child_sum: f32 = self.value_sum.iter().sum();
+            (self.init_q + child_sum) / ((1 + self.total_visits) as f32)
+        } else {
+            self.init_q
+        };
+        let fpu = (parent_q - fpu_reduction).clamp(-1.0, 1.0);
+
         let mut best_i = 0usize;
         let mut best_score = f32::NEG_INFINITY;
         for i in 0..self.legal_actions.len() {
@@ -1543,7 +1669,7 @@ impl MctsNode {
             let q = if n > 0 {
                 self.value_sum[i] / (n as f32)
             } else {
-                0.0
+                fpu
             };
             let u = c_puct * self.priors[i] * sqrt_total / (1.0 + n as f32);
             let s = q + u;
@@ -1556,18 +1682,19 @@ impl MctsNode {
     }
 }
 
-fn masked_softmax(logits: &[f32; ACTION_DIM], legal: &[usize]) -> Vec<f32> {
+fn masked_softmax(logits: &[f32; ACTION_DIM], legal: &[usize], temp: f32) -> Vec<f32> {
     if legal.is_empty() {
         return Vec::new();
     }
+    let inv_t = 1.0 / temp.max(0.1);
     let max_l = legal
         .iter()
-        .map(|&a| logits[a])
+        .map(|&a| logits[a] * inv_t)
         .fold(f32::NEG_INFINITY, f32::max);
     let mut exps = Vec::with_capacity(legal.len());
     let mut sum = 0.0f32;
     for &a in legal {
-        let e = (logits[a] - max_l).exp();
+        let e = (logits[a] * inv_t - max_l).exp();
         exps.push(e);
         sum += e;
     }
@@ -1596,10 +1723,7 @@ fn scalar_value_to_player_vec(val: f32, actor_idx: usize, num_players: usize) ->
     out
 }
 
-/// Run Determinized PUCT MCTS (or pure greedy policy if `config.num_simulations == 0`).
-///
-/// Correctly handles multi-phase same-player turns (`Main -> DiscardGems` / `ChooseNoble`)
-/// and 2-4 player seating by tracking per-seat value vectors during backpropagation.
+/// Run Determinized PUCT MCTS with a scalar leaf evaluator (backward-compatible wrapper).
 pub fn run_determinized_mcts<R, F>(
     state: &SplendorState,
     actor_id: &str,
@@ -1610,6 +1734,27 @@ pub fn run_determinized_mcts<R, F>(
 where
     R: Rng + ?Sized,
     F: FnMut(&[f32; OBS_DIM], &[bool; ACTION_DIM]) -> ([f32; ACTION_DIM], f32),
+{
+    run_determinized_mcts_vec(state, actor_id, config, rng, |obs, mask| {
+        let (logits, v) = eval_fn(obs, mask);
+        (logits, LeafValue::Scalar(v))
+    })
+}
+
+/// Run Determinized PUCT MCTS supporting both legacy scalar values and 4-seat value vectors.
+///
+/// Correctly handles multi-phase same-player turns (`Main -> DiscardGems` / `ChooseNoble`)
+/// and 2-4 player seating by tracking per-seat value vectors during backpropagation.
+pub fn run_determinized_mcts_vec<R, F>(
+    state: &SplendorState,
+    actor_id: &str,
+    config: &MctsConfig,
+    rng: &mut R,
+    mut eval_fn: F,
+) -> usize
+where
+    R: Rng + ?Sized,
+    F: FnMut(&[f32; OBS_DIM], &[bool; ACTION_DIM]) -> ([f32; ACTION_DIM], LeafValue),
 {
     let mask = legal_action_mask(state, actor_id);
     let legal: Vec<usize> = (0..ACTION_DIM).filter(|&a| mask[a]).collect();
@@ -1644,10 +1789,10 @@ where
     for det_i in 0..num_dets {
         let sims_this_det = base_sims + usize::from(det_i < rem_sims);
         let det_state = determinize_for_player(state, actor_id, rng);
-        let (mut root, _) = MctsNode::new(det_state, &mut eval_fn);
+        let (mut root, _) = MctsNode::new(det_state, config.prior_temp, &mut eval_fn);
 
         for _ in 0..sims_this_det {
-            simulate_once(&mut root, config.c_puct, &mut eval_fn);
+            simulate_once(&mut root, config, &mut eval_fn);
         }
 
         for (i, &act) in root.legal_actions.iter().enumerate() {
@@ -1677,9 +1822,9 @@ where
         .unwrap()
 }
 
-fn simulate_once<F>(node: &mut MctsNode, c_puct: f32, eval_fn: &mut F) -> Vec<f32>
+fn simulate_once<F>(node: &mut MctsNode, config: &MctsConfig, eval_fn: &mut F) -> Vec<f32>
 where
-    F: FnMut(&[f32; OBS_DIM], &[bool; ACTION_DIM]) -> ([f32; ACTION_DIM], f32),
+    F: FnMut(&[f32; OBS_DIM], &[bool; ACTION_DIM]) -> ([f32; ACTION_DIM], LeafValue),
 {
     if node.state.is_over {
         return terminal_values(&node.state);
@@ -1688,9 +1833,9 @@ where
         return vec![0.0; node.state.player_order.len()];
     }
 
-    let edge_i = node.select_edge(c_puct);
+    let edge_i = node.select_edge(config.c_puct, config.fpu_reduction);
     let values = if let Some(child) = node.children[edge_i].as_mut() {
-        simulate_once(child, c_puct, eval_fn)
+        simulate_once(child, config, eval_fn)
     } else {
         let mut next_state = node.state.clone();
         let act = node.legal_actions[edge_i];
@@ -1699,7 +1844,7 @@ where
         } else if next_state.is_over {
             terminal_values(&next_state)
         } else {
-            let (child, leaf_vals) = MctsNode::new(next_state, eval_fn);
+            let (child, leaf_vals) = MctsNode::new(next_state, config.prior_temp, eval_fn);
             node.children[edge_i] = Some(Box::new(child));
             leaf_vals
         }
@@ -1905,8 +2050,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(11);
         let cfg = MctsConfig {
             num_simulations: 24,
-            num_determinizations: 3,
-            c_puct: 1.5,
+            num_determinizations: 2,
+            ..MctsConfig::default()
         };
         let mask = legal_action_mask(&m.state, &actor);
         let chosen = run_determinized_mcts(&m.state, &actor, &cfg, &mut rng, |_obs, _mask| {
@@ -1914,5 +2059,49 @@ mod tests {
         });
         assert!(mask[chosen]);
         apply_action_id(&mut m.state, chosen).unwrap();
+    }
+
+    #[test]
+    fn test_multiplayer_zero_mean_payoffs_and_per_seat_mcts() {
+        let mut m = make_match(99, 4);
+        let p0 = m.state.player_order[0].clone();
+        let p1 = m.state.player_order[1].clone();
+        let p2 = m.state.player_order[2].clone();
+        let p3 = m.state.player_order[3].clone();
+
+        // Distinct final scores: p0=16, p1=14, p2=11, p3=7
+        m.state.players.get_mut(&p0).unwrap().score = 16;
+        m.state.players.get_mut(&p1).unwrap().score = 14;
+        m.state.players.get_mut(&p2).unwrap().score = 11;
+        m.state.players.get_mut(&p3).unwrap().score = 7;
+
+        let pure = terminal_values(&m.state);
+        assert!((pure[0] - 1.0).abs() < 1e-5);
+        assert!((pure[1] + 1.0 / 3.0).abs() < 1e-5);
+        assert!(pure.iter().sum::<f32>().abs() < 1e-5);
+
+        let ranked = ranked_terminal_values(&m.state, 1.0);
+        assert!(ranked[0] > ranked[1] && ranked[1] > ranked[2] && ranked[2] > ranked[3]);
+        assert!(ranked.iter().sum::<f32>().abs() < 1e-5);
+
+        // Relative rotation for seat 1 -> [p1, p2, p3, p0]
+        let rel1 = relative_seat_values(&pure, 1);
+        assert!((rel1[3] - 1.0).abs() < 1e-5);
+        assert!((rel1[0] + 1.0 / 3.0).abs() < 1e-5);
+
+        // 4-seat PerSeat LeafValue MCTS produces a valid legal move
+        let fresh = make_match(123, 4);
+        let actor = fresh.state.current_player_id().unwrap().to_string();
+        let mask = legal_action_mask(&fresh.state, &actor);
+        let mut rng = StdRng::seed_from_u64(5);
+        let cfg = MctsConfig {
+            num_simulations: 20,
+            num_determinizations: 2,
+            ..MctsConfig::default()
+        };
+        let chosen = run_determinized_mcts_vec(&fresh.state, &actor, &cfg, &mut rng, |_, _| {
+            ([0.0f32; ACTION_DIM], LeafValue::PerSeat([0.4, -0.1, -0.15, -0.15]))
+        });
+        assert!(mask[chosen]);
     }
 }

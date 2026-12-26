@@ -21,10 +21,11 @@
 ## 核心特性
 
 - **高并发 Rust 服务端（`crates/server`）与纯逻辑引擎（`crates/engine`）**：Tokio 多线程异步网络、房间级 `Mutex` 锁隔离、无阻塞写队列、回合计时器与独立 Rayon `ComputePool` 重计算卸载池。
-- **专用神经网络 + MCTS 对战 AI（`training/splendor/`、`models/splendor_ppo.onnx`）**：
+- **专用神经网络 + MCTS 对战 AI（`training/splendor/`、`models/splendor_ppo_{2,4}.onnx`）**：
   - 训练与推理共用同一份 Rust 特征编码与合法动作掩码（541 维规范化观测、72 维动作空间、5! 颜色置换对称），通过 **PyO3 + Rayon**（`crates/engine-py`）高速采样，零特征漂移。
-  - 采用 **BC 预热 + Maskable PPO + PFSP 自博弈** 训练实体对齐颜色等变 Actor-Critic 网络，导出 3.1 MB ONNX 权重。
-  - 服务端通过纯 Rust **`tract-onnx`** + **Determinized PUCT MCTS** 原生推理（零 C++ 运行时依赖，单步约 46 ms，对内置启发式胜率 ~90%）。
+  - 支持 2–4 人参数化训练（**BC 预热 + Maskable PPO + 分座位异构 PFSP 自博弈 + 零和排名退火**），采用实体对齐 DeepSets 架构与 4 座位价值向量头。
+  - 服务端通过纯 Rust **`tract-onnx`** + **Determinized PUCT MCTS**（动态 FPU + 温度平滑，单步约 44 ms，零 C++ 依赖）原生推理：**`splendor_ppo_2`** 2 人局对 1-ply 胜率 **84%**；**`splendor_ppo_4`** 4 人局对 3× 1-ply 胜率 **74%**（同水平基准 25%）。
+- **观战模式与固定编号座位**：`cd <room_id>` 进入任意房间（含进行中的对局，盲扣牌严格隐藏）默认位于观众席；房内 `cd 1..4` 落座/换座（GUI 点击 `Sit Here`），`cd 0` 等其他数字退回观众席；全 Bot 局观众可直接 `ready` 启动观战表演赛。
 - **本地大模型与桌面 Agent 接入**：自动发现本地 **Ollama** 模型（见 [LLM/Ollama/README.md](LLM/Ollama/README.md)），并提供标准 stdio **MCP Server**（`boardgame-mcp`）供桌面 AI 客户端联机陪玩。
 - **双端互通客户端（v2.0 TCP/JSON 协议）**：
   - **Rust 客户端（`crates/client-rs`）**：默认零依赖纯命令行；可选编译基于 **`iced`** 的原生桌面 GUI（`--features gui -- --gui`）。
@@ -58,11 +59,12 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
 ### 3. 最小联机示例（挑战已训练的神经网络 + MCTS Bot）
 
 ```text
-[Lobby | alice] > bot list                      # 查看可用模型：0: heuristic, 1: splendor_ppo, ...
-[Lobby | alice] > cd 0                          # 进入 0 号房
-[Room #0 | alice (WAITING)] > bot add 1         # 加入 splendor_ppo（自动准备）
-[Room #0 | alice (WAITING)] > ready             # 立即开局！
-[Splendor | alice] > t w u g                    # 拿取宝石（对局中可随时 `auto 1` 托管观战）
+[Lobby | alice] > bot list                      # 查看可用模型：0: heuristic, 1: splendor_ppo_2, 2: splendor_ppo_4, ...
+[Lobby | alice] > cd 0                          # 进入 0 号房（默认进入观众席）
+[Room #0 | SPECTATING] > cd 1                   # 落座 1 号位（cd 0 退回观众席）
+[Room #0 | Seat 1 | WAITING] > bot add 1        # 加入 splendor_ppo_2（自动准备）
+[Room #0 | Seat 1 | WAITING] > ready            # 立即开局！
+[Splendor | YOUR TURN] > t w u g                # 拿取宝石（对局中可随时 `auto 1` 托管观战）
 ```
 
 完整服务端管理命令、大厅/房间命令、对局命令与托管命令请参阅 **[cli-cmd.md](cli-cmd.md)**。

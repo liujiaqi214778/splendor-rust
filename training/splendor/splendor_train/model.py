@@ -1,24 +1,21 @@
-"""Entity-Aligned, Color-Equivariant Actor-Critic for Splendor (AlphaStar / DeepSets style).
+"""Entity-Aligned, Color-Equivariant Actor-Critic for Splendor (2-4 Players, DeepSets + 4-Seat Value).
 
-Instead of flattening all 12 board cards, 3 reserved cards, and 5 nobles into an opaque
-MLP (which forces the policy head to learn 27 separate card evaluators and 35 separate
-gem-combination heads from scratch), this architecture slices the canonical 541-dim
-observation into structured entities and shares weights across:
-  - All 15 cards (12 face-up board cards + 3 self-reserved cards) via `card_encoder`
-  - All 5 noble slots via `noble_encoder`
-  - Per-color gem embeddings (5 colors) built with exact color-equivariant aggregation
-    across bank, self gems/bonuses, opponents, nobles, and board card shortfalls!
-  - Action-aligned heads:
-      * buy_board[0..12]     <- shared BuyCardHead(card_emb[i], global_h)
-      * buy_reserved[12..15] <- shared BuyReservedHead(res_emb[j], global_h)
-      * reserve_board[15..27]<- shared ReserveCardHead(card_emb[i], global_h)
-      * take_gems[30..60]    <- color-equivariant sum of per-color embeddings
-      * discard[61..66]      <- shared DiscardColorHead(color_emb[c], global_h)
-      * choose_noble[67..72] <- shared NobleHead(noble_emb[k], global_h)
+Instead of flattening all 12 board cards, 3 reserved cards, 5 nobles, and 3 opponents into an
+opaque MLP, this architecture slices the canonical 541-dim observation into structured entities
+and shares weights across:
+  - All 15 cards (12 face-up board cards + 3 self-reserved cards) via `card_enc`
+  - All 5 noble slots via `noble_enc`
+  - All 3 opponent slots via shared `opp_enc` + masked DeepSets mean/max pooling (eliminating
+    dead/OOD weights for opp2/opp3 across 2P, 3P, and 4P games while retaining turn-order markers)
+  - Per-color gem embeddings (5 colors) built with exact color-equivariant aggregation across
+    bank, self gems/bonuses, permutation-invariant opponent max/mean + next-seat holdings,
+    nobles, and board/reserved card shortfalls
+  - Action-aligned heads (`buy_board`, `buy_reserved`, `reserve_board`, `take_gems`, `discard`, `noble`)
+  - 4-Seat Value Vector Head `[v_self, v_opp1, v_opp2, v_opp3]` in `[-1, 1]` for accurate
+    multi-player Determinized PUCT MCTS backpropagation!
 
-All operations use pure standard ONNX opset-17 primitives (Slice, Reshape, Linear,
-LayerNorm, SiLU, Mean/Max pooling, Concat) for fast zero-dependency Rust `tract-onnx`
-inference (< 0.2 ms per single-state forward pass on Apple M5).
+All operations use pure standard ONNX opset-17 primitives for fast zero-dependency Rust
+`tract-onnx` inference.
 """
 
 from __future__ import annotations
@@ -33,6 +30,8 @@ from torch.distributions import Categorical
 OBS_DIM = 541
 ACTION_DIM = 72
 AUX_DIM = 2  # [final_score_margin_norm, remaining_turns_norm]
+MAX_PLAYERS = 4
+VALUE_DIM = MAX_PLAYERS  # [v_self, v_opp1, v_opp2, v_opp3] in clockwise seat order
 
 # Exact index tables matching `crates/engine/src/splendor/ai.rs`
 TRIPLES: Tuple[Tuple[int, int, int], ...] = (
@@ -83,7 +82,7 @@ class PreNormResBlock(nn.Module):
 
 
 class SplendorActorCritic(nn.Module):
-    """Entity-Aligned Actor-Critic network consuming the canonical 541-dim observation."""
+    """Entity-Aligned Multi-Player Actor-Critic consuming the canonical 541-dim observation."""
 
     def __init__(
         self,
@@ -91,6 +90,7 @@ class SplendorActorCritic(nn.Module):
         action_dim: int = ACTION_DIM,
         hidden_dim: int = 256,
         num_blocks: int = 2,
+        value_dim: int = VALUE_DIM,
     ) -> None:
         super().__init__()
         assert obs_dim == OBS_DIM and action_dim == ACTION_DIM
@@ -98,13 +98,14 @@ class SplendorActorCritic(nn.Module):
         self.action_dim = action_dim
         self.hidden_dim = hidden_dim
         self.num_blocks = num_blocks
+        self.value_dim = value_dim
 
         card_dim = 128
         noble_dim = 64
+        opp_dim = 64
         color_dim = 96
 
-        # Register static tier one-hot markers for the 12 board slots + 3 reserved slots
-        # [t1, t2, t3, is_reserved] -> shape [15, 4]
+        # Static tier one-hot markers for the 12 board slots + 3 reserved slots: [15, 4]
         slot_meta = torch.zeros(15, 4, dtype=torch.float32)
         for t in range(3):
             for s in range(4):
@@ -113,8 +114,12 @@ class SplendorActorCritic(nn.Module):
             slot_meta[12 + r, 3] = 1.0
         self.register_buffer("slot_meta", slot_meta)
 
+        # Static relative clockwise seat markers for the 3 opponent slots: [3, 3]
+        # (next clockwise seat, across seat, previous clockwise seat)
+        opp_slot_meta = torch.eye(3, dtype=torch.float32)
+        self.register_buffer("opp_slot_meta", opp_slot_meta)
+
         # Static incidence matrices mapping 5 color embeddings -> 10 triples / 10 pairs
-        # Using matmul instead of fancy indexing guarantees ultra-clean ONNX graphs!
         triple_mat = torch.zeros(10, 5, dtype=torch.float32)
         for idx, (a, b, c) in enumerate(TRIPLES):
             triple_mat[idx, a] = 1.0
@@ -128,7 +133,7 @@ class SplendorActorCritic(nn.Module):
             pair_mat[idx, b] = 1.0
         self.register_buffer("pair_mat", pair_mat)
 
-        # 1. Shared Card Encoder (18 raw features + 4 slot_meta + 18 global-color context = 22 raw)
+        # 1. Shared Card Encoder (18 raw features + 4 slot_meta = 22 -> card_dim)
         self.card_enc = nn.Sequential(
             _ortho_init(nn.Linear(18 + 4, card_dim)),
             nn.LayerNorm(card_dim),
@@ -138,7 +143,7 @@ class SplendorActorCritic(nn.Module):
             nn.SiLU(),
         )
 
-        # 2. Shared Noble Encoder (8 raw features -> 64)
+        # 2. Shared Noble Encoder (8 raw features -> noble_dim)
         self.noble_enc = nn.Sequential(
             _ortho_init(nn.Linear(8, noble_dim)),
             nn.LayerNorm(noble_dim),
@@ -148,7 +153,19 @@ class SplendorActorCritic(nn.Module):
             nn.SiLU(),
         )
 
-        # 3. Shared Opponent Reserved Encoder (9 opponent reserved slots x 15 -> 48)
+        # 3a. Shared Opponent Summary Encoder (18 raw features + 3 seat-order markers = 21 -> opp_dim)
+        #     Pooled via masked mean + masked max across present opponents (DeepSets) so
+        #     all opponent slots share gradients and generalize cleanly across 2-4 players!
+        self.opp_enc = nn.Sequential(
+            _ortho_init(nn.Linear(18 + 3, opp_dim)),
+            nn.LayerNorm(opp_dim),
+            nn.SiLU(),
+            _ortho_init(nn.Linear(opp_dim, opp_dim)),
+            nn.LayerNorm(opp_dim),
+            nn.SiLU(),
+        )
+
+        # 3b. Shared Opponent Reserved Encoder (9 opponent reserved slots x 15 -> 48)
         self.opp_res_enc = nn.Sequential(
             _ortho_init(nn.Linear(15, 48)),
             nn.LayerNorm(48),
@@ -157,11 +174,12 @@ class SplendorActorCritic(nn.Module):
 
         # 4. Global Strategic Trunk
         # Inputs:
-        #   - global/bank (22) + self summary (20) + 3 opp summaries (54) = 96
+        #   - global/bank (22) + self summary (20) = 42
+        #   - opponents DeepSets mean+max (2 * opp_dim = 128)
         #   - board cards mean+max (256) + reserved cards mean+max (256) = 512
         #   - nobles mean+max (128) + opp_res max (48) = 176
-        #   Total = 784 -> hidden_dim
-        global_in = 96 + card_dim * 4 + noble_dim * 2 + 48
+        #   Total = 858 -> hidden_dim
+        global_in = 42 + opp_dim * 2 + card_dim * 4 + noble_dim * 2 + 48
         self.global_proj = nn.Sequential(
             _ortho_init(nn.Linear(global_in, hidden_dim)),
             nn.LayerNorm(hidden_dim),
@@ -172,16 +190,8 @@ class SplendorActorCritic(nn.Module):
         )
         self.trunk_norm = nn.LayerNorm(hidden_dim)
 
-        # 5. Per-Color Equivariant Encoder (for gem taking & discarding!)
-        # For each color c in 0..5, gather 20 exact per-color signals:
-        #   bank_gem[c], bank_ge4[c], my_gem[c], my_bonus[c],
-        #   opp1_gem[c], opp1_bonus[c], opp2_gem[c], opp2_bonus[c], opp3_gem[c], opp3_bonus[c],
-        #   sum_board_bonus[c], sum_board_cost[c], sum_board_shortfall[c],
-        #   min_pos_shortfall_proxy(max of 1/(1+sf) weighted by card points)[c],
-        #   sum_res_cost[c], sum_res_shortfall[c],
-        #   sum_noble_cost[c], sum_noble_shortfall[c],
-        #   mean_affordable_bonus[c], near_card_demand[c]
-        # Cleanly built from exact slices: 18 per-color features + global_h -> color_dim!
+        # 5. Per-Color Equivariant Encoder (18 per-color features + global_h -> color_dim)
+        #    Uses permutation-invariant opponent max/mean + next-seat signals (zero dead opp2/opp3 weights).
         color_raw_dim = 18
         self.color_enc = nn.Sequential(
             _ortho_init(nn.Linear(color_raw_dim + hidden_dim, color_dim)),
@@ -193,72 +203,63 @@ class SplendorActorCritic(nn.Module):
         )
 
         # 6. Action-Aligned Policy Heads
-        # 0..12: buy_board (shared over 12 board cards)
         self.buy_board_head = nn.Sequential(
             _ortho_init(nn.Linear(card_dim + hidden_dim, 96)),
             nn.SiLU(),
             _ortho_init(nn.Linear(96, 1), gain=0.01),
         )
-        # 12..15: buy_reserved (shared over 3 reserved cards)
         self.buy_reserved_head = nn.Sequential(
             _ortho_init(nn.Linear(card_dim + hidden_dim, 96)),
             nn.SiLU(),
             _ortho_init(nn.Linear(96, 1), gain=0.01),
         )
-        # 15..27: reserve_board (shared over 12 board cards)
         self.reserve_board_head = nn.Sequential(
             _ortho_init(nn.Linear(card_dim + hidden_dim, 96)),
             nn.SiLU(),
             _ortho_init(nn.Linear(96, 1), gain=0.01),
         )
-        # 27..30: reserve_blind (3 tiers) + 60: pass + 66: discard_gold -> 5 scalar logits from H
+        # 27..30: reserve_blind (3 tiers) + 60: pass + 66: discard_gold -> 5 scalar logits
         self.misc_head = nn.Sequential(
             _ortho_init(nn.Linear(hidden_dim, 64)),
             nn.SiLU(),
             _ortho_init(nn.Linear(64, 5), gain=0.01),
         )
-        # 30..35: take_2_same (shared over 5 colors)
         self.take2_same_head = nn.Sequential(
             _ortho_init(nn.Linear(color_dim, 64)),
             nn.SiLU(),
             _ortho_init(nn.Linear(64, 1), gain=0.01),
         )
-        # 35..45: take_3_diff (shared over 10 triples via sum of 3 color embeddings + H)
         self.take3_diff_head = nn.Sequential(
             _ortho_init(nn.Linear(color_dim + hidden_dim, 96)),
             nn.SiLU(),
             _ortho_init(nn.Linear(96, 1), gain=0.01),
         )
-        # 45..55: take_2_diff (shared over 10 pairs via sum of 2 color embeddings + H)
         self.take2_diff_head = nn.Sequential(
             _ortho_init(nn.Linear(color_dim + hidden_dim, 64)),
             nn.SiLU(),
             _ortho_init(nn.Linear(64, 1), gain=0.01),
         )
-        # 55..60: take_1 (shared over 5 colors)
         self.take1_head = nn.Sequential(
             _ortho_init(nn.Linear(color_dim, 48)),
             nn.SiLU(),
             _ortho_init(nn.Linear(48, 1), gain=0.01),
         )
-        # 61..66: discard_color (shared over 5 colors)
         self.discard_color_head = nn.Sequential(
             _ortho_init(nn.Linear(color_dim, 48)),
             nn.SiLU(),
             _ortho_init(nn.Linear(48, 1), gain=0.01),
         )
-        # 67..72: choose_noble (shared over 5 noble slots)
         self.noble_head = nn.Sequential(
             _ortho_init(nn.Linear(noble_dim + hidden_dim, 64)),
             nn.SiLU(),
             _ortho_init(nn.Linear(64, 1), gain=0.01),
         )
 
-        # 7. Value & Auxiliary Heads
+        # 7. Per-Seat Value Vector Head `[v_self, v_opp1, v_opp2, v_opp3]` & Auxiliary Head
         self.value_head = nn.Sequential(
             _ortho_init(nn.Linear(hidden_dim, 128)),
             nn.SiLU(),
-            _ortho_init(nn.Linear(128, 1), gain=1.0),
+            _ortho_init(nn.Linear(128, value_dim), gain=1.0),
             nn.Tanh(),
         )
         self.aux_head = nn.Sequential(
@@ -275,11 +276,14 @@ class SplendorActorCritic(nn.Module):
         nobles_raw: torch.Tensor,
     ) -> torch.Tensor:
         """Build [B, 5, 18] strictly color-equivariant features for each gem color c in 0..5."""
-        # Global / player color vectors: each [B, 5]
         bank_gems = obs[:, 0:5]
         bank_ge4 = obs[:, 5:10]
         my_gems = obs[:, 280:285]
         my_bonuses = obs[:, 287:292]
+
+        # Opponent presence flags & per-color holdings across up to 3 opponents
+        opp_present = torch.stack([obs[:, 352], obs[:, 415], obs[:, 478]], dim=1)  # [B, 3]
+        opp_cnt = opp_present.sum(dim=1, keepdim=True).clamp(min=1.0)              # [B, 1]
 
         opp1_gems = obs[:, 355:360]
         opp1_bonuses = obs[:, 362:367]
@@ -288,23 +292,29 @@ class SplendorActorCritic(nn.Module):
         opp3_gems = obs[:, 481:486]
         opp3_bonuses = obs[:, 488:493]
 
-        # Board card per-color demand (board_raw: [B, 12, 18])
-        # Card layout: [0]=present, [1]=pts/5, [2:7]=bonus_onehot, [7:12]=cost/7, [12:17]=shortfall/7, [17]=affordable
-        b_present = board_raw[:, :, 0:1]          # [B, 12, 1]
-        b_pts = board_raw[:, :, 1:2]              # [B, 12, 1]
-        b_bonus = board_raw[:, :, 2:7]            # [B, 12, 5]
-        b_cost = board_raw[:, :, 7:12]            # [B, 12, 5]
-        b_sf = board_raw[:, :, 12:17]             # [B, 12, 5]
+        opp_gems_all = torch.stack([opp1_gems, opp2_gems, opp3_gems], dim=1)           # [B, 3, 5]
+        opp_bonuses_all = torch.stack([opp1_bonuses, opp2_bonuses, opp3_bonuses], dim=1)  # [B, 3, 5]
 
-        # Urgency weight per card: cards close to affordable & higher points strongly weight color demand!
-        b_total_sf = b_sf.sum(dim=-1, keepdim=True)  # [B, 12, 1]
-        b_urgency = b_present * (0.4 + b_pts) / (0.15 + b_total_sf)  # [B, 12, 1]
-        # Indicator of whether color c is needed by card (> 0 shortfall)
+        # Permutation-invariant active-opponent aggregations + immediate next-seat holdings
+        opp_max_gems = opp_gems_all.max(dim=1).values             # [B, 5]
+        opp_mean_gems = opp_gems_all.sum(dim=1) / opp_cnt         # [B, 5]
+        opp_max_bonuses = opp_bonuses_all.max(dim=1).values       # [B, 5]
+        opp_mean_bonuses = opp_bonuses_all.sum(dim=1) / opp_cnt   # [B, 5]
+
+        # Board card per-color demand (board_raw: [B, 12, 18])
+        b_present = board_raw[:, :, 0:1]
+        b_pts = board_raw[:, :, 1:2]
+        b_bonus = board_raw[:, :, 2:7]
+        b_cost = board_raw[:, :, 7:12]
+        b_sf = board_raw[:, :, 12:17]
+
+        b_total_sf = b_sf.sum(dim=-1, keepdim=True)
+        b_urgency = b_present * (0.4 + b_pts) / (0.15 + b_total_sf)
         b_need_ind = (b_sf > 0.001).to(obs.dtype)
-        board_urgent_demand = (b_need_ind * b_urgency).sum(dim=1) / 4.0  # [B, 5]
-        board_sf_sum = b_sf.sum(dim=1) / 4.0                             # [B, 5]
-        board_bonus_supply = b_bonus.sum(dim=1) / 4.0                    # [B, 5]
-        board_cost_sum = b_cost.sum(dim=1) / 4.0                         # [B, 5]
+        board_urgent_demand = (b_need_ind * b_urgency).sum(dim=1) / 4.0
+        board_sf_sum = b_sf.sum(dim=1) / 4.0
+        board_bonus_supply = b_bonus.sum(dim=1) / 4.0
+        board_cost_sum = b_cost.sum(dim=1) / 4.0
 
         # Self reserved card per-color demand (res_raw: [B, 3, 18])
         r_present = res_raw[:, :, 0:1]
@@ -313,29 +323,27 @@ class SplendorActorCritic(nn.Module):
         r_total_sf = r_sf.sum(dim=-1, keepdim=True)
         r_urgency = r_present * (0.6 + r_pts) / (0.15 + r_total_sf)
         r_need_ind = (r_sf > 0.001).to(obs.dtype)
-        res_urgent_demand = (r_need_ind * r_urgency).sum(dim=1) / 2.0    # [B, 5]
-        res_sf_sum = r_sf.sum(dim=1) / 2.0                               # [B, 5]
+        res_urgent_demand = (r_need_ind * r_urgency).sum(dim=1) / 2.0
+        res_sf_sum = r_sf.sum(dim=1) / 2.0
 
-        # Noble per-color demand (nobles_raw: [B, 5, 8]: [0]=present, [2:7]=cost/4)
-        n_cost = nobles_raw[:, :, 2:7]  # [B, 5, 5]
-        noble_cost_sum = n_cost.sum(dim=1) / 3.0                         # [B, 5]
-        # Remaining bonus shortfall toward nobles
+        # Noble per-color demand (nobles_raw: [B, 5, 8])
+        n_cost = nobles_raw[:, :, 2:7]
+        noble_cost_sum = n_cost.sum(dim=1) / 3.0
         n_sf = torch.clamp(n_cost * 4.0 - my_bonuses.unsqueeze(1) * 7.0, min=0.0) / 4.0
-        noble_sf_sum = (n_sf * nobles_raw[:, :, 0:1]).sum(dim=1) / 3.0   # [B, 5]
+        noble_sf_sum = (n_sf * nobles_raw[:, :, 0:1]).sum(dim=1) / 3.0
 
-        # Stack 18 per-color features -> [B, 5, 18]
         return torch.stack(
             [
                 bank_gems,
                 bank_ge4,
                 my_gems,
                 my_bonuses,
+                opp_max_gems,
+                opp_mean_gems,
+                opp_max_bonuses,
+                opp_mean_bonuses,
                 opp1_gems,
                 opp1_bonuses,
-                opp2_gems,
-                opp2_bonuses,
-                opp3_gems,
-                opp3_bonuses,
                 board_urgent_demand,
                 board_sf_sum,
                 board_bonus_supply,
@@ -377,9 +385,21 @@ class SplendorActorCritic(nn.Module):
         # Encode 5 nobles with shared weights
         nobles_emb = self.noble_enc(nobles_raw)  # [B, 5, N]
 
+        # Encode 3 opponent summaries via shared DeepSets encoder + masked mean/max pooling
+        opps_raw = torch.stack([opp1_sum, opp2_sum, opp3_sum], dim=1)         # [B, 3, 18]
+        opp_present = opps_raw[:, :, 0:1]                                      # [B, 3, 1]
+        opp_meta = self.opp_slot_meta.unsqueeze(0).expand(B, -1, -1)           # [B, 3, 3]
+        opps_emb = self.opp_enc(torch.cat([opps_raw, opp_meta], dim=-1))       # [B, 3, O]
+
+        opp_count = opp_present.sum(dim=1).clamp(min=1.0)                      # [B, 1]
+        opp_mean = (opps_emb * opp_present).sum(dim=1) / opp_count             # [B, O]
+        neg_big = torch.full_like(opps_emb, -1e4)
+        opp_masked = torch.where(opp_present > 0.5, opps_emb, neg_big)
+        opp_max = opp_masked.max(dim=1).values                                 # [B, O]
+
         # Encode opponents' 9 reserved slots with shared weights
         opp_res_all = torch.cat([opp1_res, opp2_res, opp3_res], dim=1)  # [B, 9, 15]
-        opp_res_emb = self.opp_res_enc(opp_res_all)  # [B, 9, 48]
+        opp_res_emb = self.opp_res_enc(opp_res_all)                     # [B, 9, 48]
 
         # Global strategic representation via set pooling + Residual MLP trunk
         board_mean = board_emb.mean(dim=1)
@@ -394,9 +414,8 @@ class SplendorActorCritic(nn.Module):
             [
                 glob_bank,
                 self_sum,
-                opp1_sum,
-                opp2_sum,
-                opp3_sum,
+                opp_mean,
+                opp_max,
                 board_mean,
                 board_max,
                 res_mean,
@@ -415,7 +434,7 @@ class SplendorActorCritic(nn.Module):
         # Per-color equivariant embeddings [B, 5, color_dim]
         color_raw = self._extract_color_features(obs, board_raw, res_raw, nobles_raw)
         h_for_color = h.unsqueeze(1).expand(-1, 5, -1)
-        color_emb = self.color_enc(torch.cat([color_raw, h_for_color], dim=-1))  # [B, 5, D_c]
+        color_emb = self.color_enc(torch.cat([color_raw, h_for_color], dim=-1))
 
         # Action-aligned policy logits (72 dims total)
         h_12 = h.unsqueeze(1).expand(-1, 12, -1)
@@ -423,37 +442,22 @@ class SplendorActorCritic(nn.Module):
         h_5 = h.unsqueeze(1).expand(-1, 5, -1)
         h_10 = h.unsqueeze(1).expand(-1, 10, -1)
 
-        # 0..12: buy_board
         buy_board_logits = self.buy_board_head(torch.cat([board_emb, h_12], dim=-1)).squeeze(-1)
-        # 12..15: buy_reserved
         buy_res_logits = self.buy_reserved_head(torch.cat([res_emb, h_3], dim=-1)).squeeze(-1)
-        # 15..27: reserve_board
         res_board_logits = self.reserve_board_head(torch.cat([board_emb, h_12], dim=-1)).squeeze(-1)
 
-        # Misc scalar actions: [blind_t1, blind_t2, blind_t3, pass, discard_gold]
         misc_logits = self.misc_head(h)
-        res_blind_logits = misc_logits[:, 0:3]   # 27..30
-        pass_logit = misc_logits[:, 3:4]         # 60
-        discard_gold_logit = misc_logits[:, 4:5] # 66
+        res_blind_logits = misc_logits[:, 0:3]
+        pass_logit = misc_logits[:, 3:4]
+        discard_gold_logit = misc_logits[:, 4:5]
 
-        # 30..35: take_2_same
         take2_same_logits = self.take2_same_head(color_emb).squeeze(-1)
-
-        # 35..45: take_3_diff via equivariant sum of 3 color embeddings
-        triple_emb = torch.matmul(self.triple_mat, color_emb)  # [B, 10, D_c]
+        triple_emb = torch.matmul(self.triple_mat, color_emb)
         take3_diff_logits = self.take3_diff_head(torch.cat([triple_emb, h_10], dim=-1)).squeeze(-1)
-
-        # 45..55: take_2_diff via equivariant sum of 2 color embeddings
-        pair_emb = torch.matmul(self.pair_mat, color_emb)  # [B, 10, D_c]
+        pair_emb = torch.matmul(self.pair_mat, color_emb)
         take2_diff_logits = self.take2_diff_head(torch.cat([pair_emb, h_10], dim=-1)).squeeze(-1)
-
-        # 55..60: take_1
         take1_logits = self.take1_head(color_emb).squeeze(-1)
-
-        # 61..66: discard_color
         discard_color_logits = self.discard_color_head(color_emb).squeeze(-1)
-
-        # 67..72: choose_noble
         noble_logits = self.noble_head(torch.cat([nobles_emb, h_5], dim=-1)).squeeze(-1)
 
         logits = torch.cat(
@@ -474,9 +478,9 @@ class SplendorActorCritic(nn.Module):
             dim=-1,
         )
 
-        value = self.value_head(h).squeeze(-1)
-        aux = self.aux_head(h)
-        return logits, value, aux
+        value_vec = self.value_head(h)  # [B, value_dim]
+        aux = self.aux_head(h)          # [B, 2]
+        return logits, value_vec, aux
 
     @staticmethod
     def mask_logits(logits: torch.Tensor, legal_mask: torch.Tensor) -> torch.Tensor:
@@ -491,7 +495,7 @@ class SplendorActorCritic(nn.Module):
         action: torch.Tensor | None = None,
         deterministic: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        logits, value, aux = self.forward(obs)
+        logits, value_vec, aux = self.forward(obs)
         masked_logits = self.mask_logits(logits, legal_mask)
         dist = Categorical(logits=masked_logits)
         if action is None:
@@ -501,22 +505,22 @@ class SplendorActorCritic(nn.Module):
                 action = dist.sample()
         log_prob = dist.log_prob(action)
         entropy = dist.entropy()
-        return action, log_prob, entropy, value, aux
+        return action, log_prob, entropy, value_vec, aux
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
 
 class OnnxExportWrapper(nn.Module):
-    """Minimal deployment wrapper exporting only `(logits, value)` for Rust inference."""
+    """Minimal deployment wrapper exporting `(logits [1, 72], value [1, 4])` for Rust inference."""
 
     def __init__(self, core: SplendorActorCritic) -> None:
         super().__init__()
         self.core = core
 
     def forward(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        logits, value, _aux = self.core(obs)
-        return logits, value.unsqueeze(-1)
+        logits, value_vec, _aux = self.core(obs)
+        return logits, value_vec
 
 
 def select_device(preferred: str = "auto") -> torch.device:

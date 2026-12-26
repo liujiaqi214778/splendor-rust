@@ -680,9 +680,13 @@ mod tests {
     #[tokio::test]
     async fn test_onnx_mcts_bot_discovery_and_live_match() {
         let models_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
-        if !models_dir.join("splendor_ppo.onnx").is_file() {
+        let target_model = if models_dir.join("splendor_ppo_2.onnx").is_file() {
+            "splendor_ppo_2"
+        } else if models_dir.join("splendor_ppo.onnx").is_file() {
+            "splendor_ppo"
+        } else {
             return;
-        }
+        };
 
         let pool = ComputePool::new(2).unwrap();
         let catalog = crate::bot::BotCatalog::new(
@@ -711,7 +715,7 @@ mod tests {
             .unwrap();
         let _ = alice.recv().await.unwrap().unwrap();
 
-        // 1. bot.list discovers local ONNX model `splendor_ppo` alongside heuristic
+        // 1. bot.list discovers local ONNX model alongside heuristic
         alice
             .send(&Envelope::request_with_id("bl", "bot.list", json!({})))
             .await
@@ -719,7 +723,7 @@ mod tests {
         if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
             assert!(ok);
             let bots = data["bots"].as_array().unwrap();
-            assert!(bots.iter().any(|b| b["name"] == json!("splendor_ppo")));
+            assert!(bots.iter().any(|b| b["name"] == json!(target_model)));
         } else {
             panic!("Expected bot.list response");
         }
@@ -727,9 +731,9 @@ mod tests {
         // Admin `report b` shows ONNX model count
         let rep_b = server.execute_admin_command("report b").await;
         assert!(rep_b.contains("ONNX Models:"));
-        assert!(rep_b.contains("splendor_ppo"));
+        assert!(rep_b.contains(target_model));
 
-        // 2. Join Room #0, sit at Seat #1, add `splendor_ppo` by name, ready up, and verify bot plays legally
+        // 2. Join Room #0, sit at Seat #1, add ONNX model by name, ready up, and verify bot plays legally
         alice
             .send(&Envelope::request_with_id("j1", "room.join", json!({"room_id": 0})))
             .await
@@ -753,7 +757,7 @@ mod tests {
             .send(&Envelope::request_with_id(
                 "ba",
                 "room.bot_add",
-                json!({"target": "splendor_ppo"}),
+                json!({"target": target_model}),
             ))
             .await
             .unwrap();
@@ -762,7 +766,7 @@ mod tests {
                 && id == "ba"
             {
                 assert!(ok);
-                assert_eq!(data["model"], json!("splendor_ppo"));
+                assert_eq!(data["model"], json!(target_model));
                 break;
             }
         }

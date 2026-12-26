@@ -2,7 +2,9 @@
 
 This directory contains the offline reinforcement learning training pipeline for the dedicated **Splendor** neural bot deployed inside `boardgame-server` via pure-Rust ONNX inference (`tract-onnx`) and online **Determinized PUCT MCTS**.
 
-On an **Apple M5 (10-core CPU, 16 GB unified memory)**, the full pipeline trains from scratch in **~13 minutes** and produces a **3.1 MB** ONNX model (`models/splendor_ppo.onnx`) that executes in **~0.8 ms/forward** (**~46 ms/move** with 64-simulation Determinized MCTS) and achieves **~90% win rate vs. the built-in `HeuristicBot`** and **~82% win rate vs. a 1-ply lookahead tactical heuristic (`Strong1Ply`)**.
+On an **Apple M5 (10-core CPU, 16 GB unified memory)**, the parameterized 2–4 player pipeline trains from scratch in **~13–25 minutes** and produces **~3.1–3.2 MB** ONNX models (`models/splendor_ppo_2.onnx`, `models/splendor_ppo_4.onnx`) that execute in **~0.8–1.0 ms/forward** (**~44–45 ms/move** with 64-simulation Determinized MCTS):
+- **`splendor_ppo_2.onnx` (2P)**: **84.0% win rate** vs. 1-ply `Strong1Ply` and **~90% win rate** vs. built-in `HeuristicBot` (equal baseline: 50%).
+- **`splendor_ppo_4.onnx` (4P)**: **74.0% win rate** (MCTS:64, 80.5% eval peak) vs. **3× `Strong1Ply`** and **83%–90.5%** vs. **3× `HeuristicBot`** (equal baseline: 25%).
 
 ---
 
@@ -25,28 +27,28 @@ Both offline training and online serving link the exact same Rust encoder (`crat
 |            Supervised policy + value + KataGo aux heads (score margin/len)  |
 |            │                                                                |
 |            ▼                                                                |
-|  [Stage 2] Maskable PPO + PFSP Self-Play (1.64M Hero decisions in 8.4 min)  |
-|            - Entity-Aligned Color-Equivariant Actor-Critic (800K params)    |
+|  [Stage 2] Maskable PPO + Per-Seat PFSP Self-Play (2P / 3P / 4P)            |
+|            - Entity-Aligned DeepSets Actor-Critic (~825K params, 4-seat V)  |
 |            - Synchronized Hero-turn macro-stepping (exact single-agent GAE) |
-|            - Prioritized Fictitious Self-Play (PFSP) snapshot pool          |
-|            - Annealed Potential-Based Reward Shaping (PBRS -> 0.0)          |
+|            - Independent per-seat PFSP snapshots + built-in 1-ply/0-ply mix |
+|            - Zero-mean terminal payoffs + annealed PBRS & rank shaping      |
 |            │                                                                |
 |            ▼ torch.onnx.export (Opset 17, static batch=1)                   |
-|  models/splendor_ppo.onnx (3.1 MB) + models/splendor_ppo.meta.json          |
+|  models/splendor_ppo_{N}.onnx (~3.2 MB) + .meta.json                        |
 +====================================│========================================+
                                      │ Zero C++ deps, drop-in auto-discovery
                                      ▼
 +=============================================================================+
 |              ONLINE SERVING (crates/server, Pure Rust + Tokio)              |
 |                                                                             |
-|  BotCatalog scans `--models-dir models` -> exposes `splendor_ppo` via       |
-|  `bot list` / `bot add` / `auto` seamlessly alongside Heuristic & Ollama    |
+|  BotCatalog scans `--models-dir models` -> exposes `splendor_ppo_2`,        |
+|  `splendor_ppo_4`, etc. via `bot list` / `bot add` / `auto`                 |
 |            │                                                                |
 |            ▼ OnnxMctsBot::decide() offloaded onto ComputePool (Rayon)       |
-|  tract-onnx runnable plan (~0.8 ms/eval) + Determinized PUCT MCTS           |
+|  tract-onnx runnable plan (~0.9 ms/eval) + Determinized PUCT MCTS           |
 |    - Uniformly resamples hidden decks & opponents' blind reserved cards     |
-|    - 4 determinized worlds x 16 sims = 64 sims (~46 ms/move)                |
-|    - Per-seat value-vector backprop (exact for DiscardGems & 2-4 players)   |
+|    - 2 determinized worlds x 32 sims = 64 sims (~44 ms/move)                |
+|    - Dynamic FPU, prior temperature (T=1.5), zero-sum per-seat value backprop|
 +=============================================================================+
 ```
 
@@ -100,15 +102,16 @@ Because Splendor's five gem colors (`W, U, G, R, B`) are completely symmetric un
 
 A critical finding from our ablation study (see Section 4) is that a flat MLP struggles in Splendor (~49% win ceiling) because it must learn 27 independent card evaluators and 35 independent gem-combination classifiers from flattened slot coordinates.
 
-Our upgraded **Entity-Aligned Color-Equivariant Actor-Critic** (799,601 parameters) slices the 541-dim tensor into structured entities inspired by **AlphaStar** (Vinyals et al., 2019) and **Deep Sets** (Zaheer et al., 2017):
+Our upgraded **Entity-Aligned Color-Equivariant Actor-Critic** (824,756 parameters) slices the 541-dim tensor into structured entities inspired by **AlphaStar** (Vinyals et al., 2019) and **Deep Sets** (Zaheer et al., 2017):
 1. **Shared `CardEncoder`** processes all 15 cards (12 board + 3 self-reserved) with shared weights;
 2. **Shared `NobleEncoder`** processes all 5 noble slots;
-3. **Global Strategic Trunk** aggregates mean+max entity pools with bank/player summaries through 2 Pre-LayerNorm Residual Blocks (`H ∈ R^256`);
-4. **Per-Color Equivariant Encoder** builds 5 color embeddings `color_emb[c]` from exact per-color bank supply, player holdings, urgency-weighted board/reserved shortfalls, and noble requirements;
-5. **Action-Aligned Policy Heads**:
+3. **Shared `OpponentEncoder` (Deep Sets)** processes up to 3 clockwise opponents (with relative seat-order markers) via masked `mean + max` pooling, eliminating dead weights for `opp2`/`opp3` across 2–4 player games;
+4. **Global Strategic Trunk** aggregates entity pools with bank/self summaries through 2 Pre-LayerNorm Residual Blocks (`H ∈ R^256`);
+5. **Per-Color Equivariant Encoder** builds 5 color embeddings `color_emb[c]` from bank supply, self holdings, permutation-invariant opponent `max/mean` + immediate-next-seat holdings, urgency-weighted board/reserved shortfalls, and noble requirements;
+6. **Action-Aligned Policy Heads**:
    - `buy_board[0..12]`, `buy_reserved[12..15]`, `reserve_board[15..27]`, and `choose_noble[67..72]` score each slot by applying a **shared** head to `[entity_emb[i], H]`;
    - `take_3_diff` and `take_2_diff` score each combination by summing the corresponding per-color embeddings via static incidence matrices (`triple_mat @ color_emb`, `pair_mat @ color_emb`), making gem selection structurally permutation-equivariant!
-6. **Multi-Task Value & Auxiliary Heads** (inspired by KataGo): predicts terminal value $v \in [-1, 1]$ alongside auxiliary targets `[final_score_margin_norm, remaining_turns_norm]` during pretraining (dropped at ONNX export for zero serving overhead).
+7. **4-Seat Value Vector & Auxiliary Heads** (inspired by KataGo): outputs a 4-dim clockwise seat value vector `[v_self, v_opp1, v_opp2, v_opp3] ∈ [-1, 1]^4` alongside auxiliary targets `[final_score_margin_norm, remaining_turns_norm]` during pretraining (aux head dropped at ONNX export). Seat 0 trains via clipped PPO GAE; opponent seats `1..N-1` receive unbiased Monte Carlo zero-mean terminal outcome supervision.
 
 ### 3.4 Stage 1: DAgger-Style Behavior Cloning Warm-Start (`bc_pretrain.py`)
 
@@ -119,16 +122,16 @@ Our upgraded **Entity-Aligned Color-Equivariant Actor-Critic** (799,601 paramete
 ### 3.5 Stage 2: Synchronized Maskable PPO + PFSP + Annealed PBRS (`ppo_selfplay.py`)
 
 - **Synchronized Hero-Turn Macro-Stepping**: In multi-agent turn-based self-play, naive rollout buffers corrupt GAE when opponent transitions interleave with Hero transitions. Our `SplendorVecEnv::step_indices` advances all external opponent turns in batched `torch.no_grad()` loops until every environment returns to a Hero decision point, folding any opponent-turn terminal outcomes back into the originating Hero step. Every rollout transition $(s_t, a_t, r_t, s_{t+1})$ strictly connects consecutive decisions of the **same player**, guaranteeing exact GAE ($\gamma=0.99, \lambda=0.95$).
-- **Mixed PFSP Opponent Pool**: 45% frozen historical neural checkpoints (45% latest frontier + 55% prioritized by $(1 - \text{win\_rate})^2 + 0.05$, inspired by AlphaStar PFSP), 40% 1-ply `StrongHeuristic`, and 15% 0-ply `HeuristicBot` to prevent catastrophic forgetting and strategy cycles.
-- **Annealed Potential-Based Reward Shaping (PBRS)**: Adds potential difference $\alpha \cdot (\Phi(s') - \Phi(s))$ (Ng et al., 1999) decaying linearly from $\alpha = 0.12$ to $0.0$ over the first 70% of updates, so the final 30% optimizes pure win probability (plus a tiny decisive-win speed tie-breaker).
+- **Heterogeneous Per-Seat PFSP Opponent Pool**: Each opponent slot `1..N-1` independently samples from frozen historical neural checkpoints (45–50%), 1-ply `StrongHeuristic` (35–40%), and 0-ply `HeuristicBot` (15%)—creating mixed multi-player tables (e.g. `[Hero, LatestSnap, OldSnap, 1-ply]`) that prevent homogeneous clone overfitting.
+- **Zero-Mean Multi-Player Payoffs + Annealed PBRS & Rank Shaping**: Terminal payoffs are strictly zero-sum across all player counts (`2P: +1/-1`, `3P: +1/-0.5/-0.5`, `4P: +1/-⅓/-⅓/-⅓`). Both Potential-Based Reward Shaping (Ng et al., 1999) and multi-player rank shaping (`rank_blend`: `0.35 -> 0.0` for 3P/4P) anneal linearly to `0.0` over the first 70% of updates so the final 30% optimizes pure 1st-place win probability.
 - **CleanRL Stabilization**: Orthogonal initialization, advantage normalization, clipped surrogate & value losses ($\epsilon = 0.2$), linear LR & entropy decay, gradient clipping (`0.5`), and KL early stopping (`target_kl = 0.035`).
 
 ### 3.6 Stage 3: Online Determinized PUCT MCTS (`crates/engine/src/splendor/ai.rs` & `crates/server/src/bot.rs`)
 
 At serving time, `OnnxMctsBot` offloads tree search onto `ComputePool` (Rayon):
-- **Root Determinization (IS-MCTS)**: Samples `K = 4` independent determinized worlds (`determinize_for_player`) that uniformly reshuffle unseen deck cards and opponents' blind-reserved cards while keeping all public facts fixed.
-- **Per-Seat Value-Vector Backpropagation**: Because Splendor allows same-player multi-step turns (`TakeGems -> DiscardGems`, `Buy -> ChooseNoble`) and 2–4 players, leaf evaluations propagate a full per-seat value vector rather than naively negating values at every ply.
-- **Visit-Count Aggregation**: Sums root edge visit counts across all determinized trees (default **64 total simulations** = 4 × 16, **~46 ms/move** on Apple M5) and converts the winning action ID directly to engine JSON.
+- **Root Determinization (IS-MCTS)**: Samples `K = 2` independent determinized worlds (`2 × 32 = 64 sims`, **~44–45 ms/move** on Apple M5) that uniformly reshuffle unseen deck cards and opponents' blind-reserved cards while doubling tree depth per world.
+- **Dynamic First-Play Urgency (FPU) & Prior Temperature**: Unvisited edges initialize to `parent_q - 0.25` (KataGo/LeelaZero style) instead of `0.0`, preventing negative-value positions from preferring unvisited noise edges; neural policy logits are softened by `prior_temp = 1.5` so overconfident PPO priors still explore strong top-2/3 tactical alternatives.
+- **Zero-Sum Per-Seat Value-Vector Backpropagation**: `OnnxMctsBot` automatically supports both legacy 1-dim scalar ONNX models (`splendor_ppo_2.onnx`) and new 4-dim per-seat value-vector models (`splendor_ppo_4.onnx`), zero-sum centering across active seats `0..num_players` so multi-step turns (`DiscardGems` / `ChooseNoble`) and 2–4 player seats backpropagate cleanly.
 
 ---
 
@@ -144,13 +147,21 @@ All win rates are evaluated with fair seat alternation (`color_augment = False`)
 | *Ablation:* Flat Residual MLP (2.0M PPO steps) | 0-sim | ~0.5 ms | — | 49.0% | 33.0% | 28.4 |
 | **Entity-Aligned BC Warm-Start (Stage 1, 5 min)** | 0-sim | ~0.8 ms | — | **47.5%** | **34.4%** | 28.1 |
 | **Entity-Aligned Maskable PPO (Stage 2, 8.4 min, 400 games)** | 0-sim | **0.8 ms** | **99.8%** | **82.0%** | **75.0%** | **26.5** |
-| **Deployed Rust `OnnxMctsBot` (`tract-onnx`, 0-sim, 100 games)** | 0-sim | **0.7 ms** | — | **82.0%** | — | 27.0 |
-| **Deployed Rust `OnnxMctsBot` (`tract-onnx`, 64-sim MCTS, 200 games)** | **64-sim** | **46.3 ms** | — | **86%–94% (~90%)** | **81.5%** | **26.3–27.0** |
+| **Deployed Rust `OnnxMctsBot` (`splendor_ppo_2`, 0-sim)** | 0-sim | **0.7 ms** | — | **82.0%** | **75.0%** | 27.0 |
+| **Deployed Rust `OnnxMctsBot` (`splendor_ppo_2`, 64-sim MCTS)** | **64-sim** | **44.0 ms** | — | **~90%** | **84.0%** | **26.3–27.9** |
+
+#### 4-Player Official Splendor Benchmarks (`models/splendor_ppo_4.onnx`, equal-skill baseline = **25.0%**)
+
+| Model / Bot (4-Player Mode) | Search | Latency / Move | vs 3× `HeuristicBot` | vs 3× `Strong1Ply` | Avg Rounds (vs 1-ply) |
+|---|---|---:|---:|---:|---:|
+| *Cross-mode baseline:* `splendor_ppo_2` (trained on 2P only) | 64-sim | 46.2 ms | — | 25.0% | 27.4 |
+| **`splendor_ppo_4` (4P PPO, 0-sim eval, 200 games)** | 0-sim | **0.9 ms** | **83.0%–90.5%** | **72.0%–80.5%** | **25.4** |
+| **`splendor_ppo_4` (4P PPO + 64-sim MCTS, 100 games)** | **64-sim** | **45.2 ms** | — | **74.0%** *(8.5× single 1-ply)* | **25.8** |
 
 **Key Takeaways**:
-1. **Architecture matters most**: Switching from a flat MLP to an **Entity-Aligned Color-Equivariant** network jumped Stage-1 BC from 22.5% to 47.5% and Stage-2 PPO from 49.0% to **82.0% vs Heuristic / 75.0% vs 1-ply teacher**.
-2. **Zero train/serve drift**: Rust `tract-onnx` (0-sim) reproduces PyTorch's exact **82.0%** win rate in 0.3 seconds for 100 games.
-3. **Online MCTS gives a clear tactical boost**: Adding 64-simulation Determinized PUCT MCTS lifts win rates another **+6.5% to +8%** (**~90% vs HeuristicBot, ~81.5% vs Strong1Ply**) at just **~46 ms per move**.
+1. **Architecture matters most**: Switching from a flat MLP to an **Entity-Aligned Color-Equivariant** network jumped Stage-2 2P PPO from 49.0% to **82.0% vs Heuristic / 75.0% vs 1-ply**, and adding shared DeepSets opponent pooling + 4-seat value supervision lifted 4P win rate from 25.0% (2P-only model) to **74.0%–80.5%** vs 3× 1-ply!
+2. **Dynamic FPU + Prior Temp + Deeper Trees unlock MCTS**: Upgrading from `4×16` / `FPU=0` to `2×32` / dynamic `FPU=parent_q-0.25` / `prior_temp=1.5` lifted 2P `splendor_ppo_2` MCTS(64) from 77% to **84.0%** vs 1-ply at **44 ms/move**.
+3. **Zero train/serve drift**: Both `splendor_ppo_2.onnx` (1-dim value) and `splendor_ppo_4.onnx` (4-dim per-seat value) run natively in pure-Rust `tract-onnx` with zero C++ dependencies.
 
 ---
 
@@ -160,15 +171,19 @@ All win rates are evaluated with fair seat alternation (`color_augment = False`)
 - Rust toolchain (`cargo` / `rustc`, 2024 edition)
 - [`uv`](https://docs.astral.sh/uv/) (manages Python 3.13 + PyTorch automatically)
 
-### One-Command Full Pipeline
+### One-Command Full Pipeline (2P, 3P, or 4P)
 
 ```bash
 cd <path/to/splendor-rust>/training/splendor
 uv sync --python 3.13
-./scripts/train_all.sh
+
+# Train 2-player, 3-player, or 4-player dedicated model:
+./scripts/train_all.sh 2    # -> checkpoints/p2/ + models/splendor_ppo_2.onnx
+./scripts/train_all.sh 3    # -> checkpoints/p3/ + models/splendor_ppo_3.onnx
+./scripts/train_all.sh 4    # -> checkpoints/p4/ + models/splendor_ppo_4.onnx
 ```
 
-### Step-by-Step Commands
+### Step-by-Step Commands (Example: 4-Player Model)
 
 ```bash
 cd <path/to/splendor-rust>/training/splendor
@@ -179,33 +194,32 @@ uv sync --python 3.13
 # 2. Build & install the Rust PyO3 vectorized engine (release mode)
 uv run maturin develop --uv --release --manifest-path ../../crates/engine-py/Cargo.toml
 
-# 3. Stage 1: Behavior Cloning warm-start (~5 min on Apple M5)
+# 3. Stage 1: Behavior Cloning warm-start (4P)
 uv run python -m splendor_train.bc_pretrain \
-  --games 8000 --teacher strong --epsilon 0.08 --epochs 12 \
-  --device cpu --output checkpoints/bc_warmstart.pt
+  --num-players 4 --games 7000 --teacher strong --epsilon 0.08 --epochs 14 \
+  --output checkpoints/p4/bc_warmstart.pt
 
-# 4. Stage 2: Maskable PPO + PFSP Self-Play (~8.5 min on Apple M5)
+# 4. Stage 2: Maskable PPO + Per-Seat PFSP Self-Play (4P)
 uv run python -m splendor_train.ppo_selfplay \
-  --bc-checkpoint checkpoints/bc_warmstart.pt \
-  --output-dir checkpoints --updates 200 --num-envs 128 --rollout-steps 64 \
-  --device cpu
+  --num-players 4 --bc-checkpoint checkpoints/p4/bc_warmstart.pt \
+  --output-dir checkpoints/p4 --updates 260 --num-envs 128 --rollout-steps 64
 
 # 5. Export ONNX model + server metadata to repo models/ directory
 uv run python -m splendor_train.export_onnx \
-  --checkpoint checkpoints/best_ppo.pt \
-  --output ../../models/splendor_ppo.onnx
+  --checkpoint checkpoints/p4/best_ppo.pt \
+  --output ../../models/splendor_ppo_4.onnx
 
 # 6. Evaluate pure policy (Python) and deployed ONNX+MCTS (Rust)
-uv run python -m splendor_train.evaluate --checkpoint checkpoints/best_ppo.pt --games 400 --device cpu
+uv run python -m splendor_train.evaluate --checkpoint checkpoints/p4/best_ppo.pt --num-players 4 --games 200
 
 cd ../..
-BENCH_GAMES=100 BENCH_OPP=heuristic TEST_MCTS_SIMS=64 \
-  cargo test --release -p boardgame-server test_onnx_mcts_bot_loads_and_plays_legal_moves -- --nocapture
+TEST_ONNX_MODEL=models/splendor_ppo_4.onnx BENCH_PLAYERS=4 BENCH_GAMES=100 BENCH_OPP=strong TEST_MCTS_SIMS=64 \
+  cargo test --release -p boardgame-server onnx_tests -- --nocapture
 ```
 
 ### Playing Against Your Trained Bot
 
-Once `models/splendor_ppo.onnx` is present, start `boardgame-server` normally:
+Once `models/splendor_ppo_2.onnx` / `models/splendor_ppo_4.onnx` are present, start `boardgame-server` normally:
 
 ```bash
 cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104 --models-dir models --mcts-sims 64
@@ -214,10 +228,11 @@ cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104 --model
 Then in any Rust CLI, Rust `iced` GUI, or Python CLI/TUI client:
 
 ```text
-[Lobby | alice] > bot list               # Shows 0: heuristic, 1: splendor_ppo, plus any Ollama LLMs
-[Lobby | alice] > cd 0
-[Room #0 | alice (WAITING)] > bot add 1  # Add splendor_ppo (or `bot add splendor_ppo`)
-[Room #0 | alice (WAITING)] > ready
+[Lobby | alice] > bot list                      # Shows 0: heuristic, 1: splendor_ppo_2, 2: splendor_ppo_4, ...
+[Lobby | alice] > cd 0                          # Enter Room #0 (spectator area)
+[Room #0 | SPECTATING] > cd 1                   # Take Seat #1
+[Room #0 | Seat 1 | WAITING] > bot add 1        # Add splendor_ppo_2 (or `bot add splendor_ppo_4`)
+[Room #0 | Seat 1 | WAITING] > ready
 ```
 
 ---

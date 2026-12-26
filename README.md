@@ -21,10 +21,11 @@ A high-concurrency online board game server and pure game engine built with **Ru
 ## Key Features
 
 - **Async Rust Server (`crates/server`) & Pure Engine (`crates/engine`)**: Tokio multi-threaded networking, per-room `Mutex` isolation, non-blocking write queues, turn timers, and a dedicated Rayon `ComputePool` for CPU-heavy bot search.
-- **Dedicated Neural + MCTS AI (`training/splendor/`, `models/splendor_ppo.onnx`)**:
+- **Dedicated Neural + MCTS AI (`training/splendor/`, `models/splendor_ppo_{2,4}.onnx`)**:
   - Single-source-of-truth Rust encoder (`541`-dim canonical state, `72`-dim legal action mask, $5!$ color symmetry) exposed to Python via **PyO3 + Rayon** (`crates/engine-py`) for zero train/serve drift.
-  - Trained with **Behavior Cloning warm-start + Maskable PPO + PFSP Self-Play** using an Entity-Aligned Color-Equivariant Actor-Critic, exported to a 3.1 MB ONNX model.
-  - Served natively inside Rust via pure-Rust **`tract-onnx`** + **Determinized PUCT MCTS** (~90% win rate vs. built-in heuristic, ~46 ms/move, zero C++ runtime dependencies).
+  - Parameterized 2–4 player training (**BC warm-start + Maskable PPO + Per-Seat PFSP Self-Play + Zero-Mean/Rank Shaping**) using an Entity-Aligned DeepSets Actor-Critic with a 4-seat value vector head.
+  - Served natively inside Rust via pure-Rust **`tract-onnx`** + **Determinized PUCT MCTS** (dynamic FPU, prior temperature smoothing, ~44 ms/move, zero C++ deps): **`splendor_ppo_2`** hits **84% win rate** vs. 1-ply in 2P; **`splendor_ppo_4`** hits **74% win rate** vs. 3× 1-ply (baseline 25%) in 4P.
+- **Spectator Mode & Numbered Seats**: Entering any room (`cd <room_id>`) lands in the spectator area (even for live `PLAYING` matches with blind-reserved cards hidden); sit in Seat `1–4` via `cd 1..4` (or GUI `Sit Here`), return to spectators via `cd 0`, or launch Bot-vs-Bot exhibition matches to watch.
 - **Local LLM Bots & Desktop AI Agents**: Auto-discovers local **Ollama** models (`--ollama-url`, see [LLM/Ollama/README.md](LLM/Ollama/README.md)) and ships a stdio **MCP Server** (`boardgame-mcp`) for desktop AI agents.
 - **Interoperable Clients (Wire Protocol v2.0)**:
   - **Rust Client (`crates/client-rs`)**: zero-dependency CLI by default; opt-in native desktop GUI powered by **`iced`** (`--features gui -- --gui`).
@@ -58,11 +59,12 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
 ### 3. Example Session (Play Against a Trained Neural+MCTS Bot)
 
 ```text
-[Lobby | alice] > bot list                      # 0: heuristic, 1: splendor_ppo, ...
-[Lobby | alice] > cd 0                          # Enter Room #0
-[Room #0 | alice (WAITING)] > bot add 1         # Add splendor_ppo (auto-ready)
-[Room #0 | alice (WAITING)] > ready             # Start match!
-[Splendor | alice] > t w u g                    # Take gems (or `auto 1` to delegate live)
+[Lobby | alice] > bot list                      # 0: heuristic, 1: splendor_ppo_2, 2: splendor_ppo_4, ...
+[Lobby | alice] > cd 0                          # Enter Room #0 (spectator area)
+[Room #0 | SPECTATING] > cd 1                   # Take Seat #1 (cd 0 returns to spectators)
+[Room #0 | Seat 1 | WAITING] > bot add 1        # Add splendor_ppo_2 (auto-ready)
+[Room #0 | Seat 1 | WAITING] > ready            # Start match!
+[Splendor | YOUR TURN] > t w u g                # Take gems (or `auto 1` to delegate live)
 ```
 
 For the complete admin console, lobby, Splendor gameplay, and delegation command reference, see **[cli-cmd.md](cli-cmd.md)**.
