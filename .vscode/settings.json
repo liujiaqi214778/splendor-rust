@@ -1,0 +1,9 @@
+{
+  "rust-analyzer.linkedProjects": [
+    "./Cargo.toml",
+    "./crates/engine-py/Cargo.toml"
+  ],
+  "rust-analyzer.cargo.extraEnv": {
+    "PYO3_PYTHON": "${workspaceFolder}/training/splendor/.venv/bin/python"
+  }
+}
