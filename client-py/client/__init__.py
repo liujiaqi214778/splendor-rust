@@ -1,4 +1,4 @@
-"""Async command-driven TUI board game client package."""
+"""Async command-driven CLI board game client package."""
 
 from .cli import BoardGameCLI
 from .net import NetworkClient, ServerError

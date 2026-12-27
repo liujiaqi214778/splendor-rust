@@ -47,9 +47,9 @@ Auto-discovers built-in `heuristic`, local `models/*.onnx` neural bots (`splendo
 cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
 cargo run -p boardgame-client --features gui -- --host 127.0.0.1 --port 26104 --name alice --gui
 
-# Python CLI / Textual TUI
+# Python CLI
 cd client-py && uv sync
-uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
+uv run client.py --host 127.0.0.1 --port 26104 --name bob
 ```
 
 ### 3. Play Against a Trained Neural+MCTS Bot

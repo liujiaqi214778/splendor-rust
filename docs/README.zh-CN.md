@@ -46,9 +46,9 @@ cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104
 # Rust CLI（加 `--features gui -- --gui` 启动原生 iced 桌面端）
 cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
 
-# Python CLI / Textual TUI
+# Python CLI
 cd client-py && uv sync
-uv run client.py --host 127.0.0.1 --port 26104 --name bob --tui
+uv run client.py --host 127.0.0.1 --port 26104 --name bob
 ```
 
 ### 3. 挑战训练好的神经网络 + MCTS Bot

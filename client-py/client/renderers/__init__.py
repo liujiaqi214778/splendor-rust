@@ -1,4 +1,4 @@
-"""Client-side TUI view renderers package."""
+"""Client-side CLI view renderers package."""
 
 from .base import (
     CommandParseError,
