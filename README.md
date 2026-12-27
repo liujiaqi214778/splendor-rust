@@ -23,7 +23,7 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 |---|---|
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | Server framework, concurrency, `GameMatch` / `NeuralState` API, and lock-free bot pipeline |
 | **[Splendor Guide](crates/engine/src/splendor/README.md)** ([中文](crates/engine/src/splendor/README.zh-CN.md)) | Official Splendor rules, turn state machine, and in-game commands |
-| **[AI Training & MCTS](training/splendor/README.md)** | From-scratch Gumbel AlphaZero, Entity Transformer (`m5` / `4070ti`), ONNX export & 4-layer benchmarks |
+| **[AI Training & MCTS](training/splendor/README.md)** | From-scratch Gumbel AlphaZero, Entity Transformer (`1m` / `3m` / `8m`), ONNX export & 4-layer benchmarks |
 | **[ADDING_A_GAME.md](ADDING_A_GAME.md)** | Minimal checklist to plug in a new board game (rules + optional ONNX/MCTS) |
 | **[PROTOCOL.md](PROTOCOL.md)** · **[cli-cmd.md](cli-cmd.md)** | Wire protocol v2.0, server flags, admin console, and CLI commands |
 | **[Ollama Guide](LLM/Ollama/README.md)** · **[MCP Guide](client-py/MCP_README.md)** | Local LLM bots via Ollama and desktop AI agents via MCP |
@@ -45,6 +45,7 @@ Auto-discovers built-in `heuristic`, local `models/*.onnx` neural bots (`splendo
 ```bash
 # Rust CLI (or add `--features gui -- --gui` for native iced GUI)
 cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
+cargo run -p boardgame-client --features gui -- --host 127.0.0.1 --port 26104 --name alice --gui
 
 # Python CLI / Textual TUI
 cd client-py && uv sync

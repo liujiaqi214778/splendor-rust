@@ -59,37 +59,53 @@ class TrainProfile:
 
 
 TRAIN_PROFILES: dict[str, TrainProfile] = {
-    # Apple M5 (16GB Unified Memory, MPS) — ~2h strong run
-    "m5": TrainProfile(
-        model_preset="m5",
+    # ~0.96M Entity Transformer — Apple M5 16GB MPS (~2h), replay ratio = 1.25x
+    "1m": TrainProfile(
+        model_preset="1m",
         default_hours=2.0,
         num_envs=128,
-        num_sims=16,
+        num_sims=24,
         max_considered=8,
-        buffer_capacity=250_000,
+        buffer_capacity=300_000,
         samples_per_iter=8_192,
-        train_steps_per_iter=64,
+        train_steps_per_iter=20,
         batch_size=512,
         lr=1.0e-3,
         min_lr=1.0e-4,
         eval_every_sec=900.0,
-        eval_deals=32,
+        eval_deals=40,
     ),
-    # NVIDIA RTX 4070 Ti (16GB VRAM, CUDA BF16) — ~24h superhuman run
-    "4070ti": TrainProfile(
-        model_preset="4070ti",
+    # ~3.00M Entity Transformer — GPU (~4 GB VRAM), deeper 64-sim search, replay ratio = 1.33x
+    "3m": TrainProfile(
+        model_preset="3m",
         default_hours=24.0,
         num_envs=512,
-        num_sims=32,
-        max_considered=16,
+        num_sims=64,
+        max_considered=8,
         buffer_capacity=1_000_000,
         samples_per_iter=24_576,
-        train_steps_per_iter=128,
+        train_steps_per_iter=32,
         batch_size=1024,
         lr=8.0e-4,
         min_lr=8.0e-5,
         eval_every_sec=1800.0,
-        eval_deals=50,
+        eval_deals=64,
+    ),
+    # ~8.1M Entity Transformer — 16GB GPU (RTX 5070 Ti / 4070 Ti), 64-sim search, replay ratio = 1.50x
+    "8m": TrainProfile(
+        model_preset="8m",
+        default_hours=24.0,
+        num_envs=512,
+        num_sims=64,
+        max_considered=8,
+        buffer_capacity=1_500_000,
+        samples_per_iter=32_768,
+        train_steps_per_iter=48,
+        batch_size=1024,
+        lr=6.0e-4,
+        min_lr=6.0e-5,
+        eval_every_sec=1800.0,
+        eval_deals=64,
     ),
 }
 
@@ -255,9 +271,11 @@ def run_az_train(
     if is_resuming and latest_path.exists():
         print(f"[AZ-{num_players}P] Resuming from {latest_path}")
         model, ckpt = load_checkpoint(latest_path, device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-2)
         if "optimizer_state" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state"])
+            for pg in optimizer.param_groups:
+                pg["weight_decay"] = 1e-2
         iter_idx = int(ckpt.get("iter", 0))
         total_games = int(ckpt.get("total_games", 0))
         total_samples = int(ckpt.get("total_steps", 0))
@@ -276,7 +294,7 @@ def run_az_train(
         if is_resuming:
             print(f"[AZ-{num_players}P] Warning: {latest_path} not found; starting fresh in {out_dir}")
         model = SplendorTransformer.from_preset(prof.model_preset).to(device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-2)
 
     onnx_path = Path(onnx_output or (Path("../../models") / default_onnx_filename(num_players, model.count_parameters())))
 
@@ -326,6 +344,14 @@ def run_az_train(
         strong_score = r_strong["win_rate"] + (1.0 / num_players) * r_strong["draw_rate"]
 
         vs_prev_wr = None
+        vs_hmcts_wr = None
+        if strong_score >= 0.85:
+            r_hm = eval_vs_builtin(
+                model, "heuristic_mcts", num_deals=max(20, n_eval_deals // 2),
+                num_players=num_players, hero_sims=16, seed=35000 + tag_iter, device=device,
+            )
+            vs_hmcts_wr = r_hm["win_rate"]
+
         if prev_milestone_path is not None and prev_milestone_path.exists():
             prev_model, _ = load_checkpoint(prev_milestone_path, device)
             r_prev = eval_vs_model(
@@ -334,7 +360,7 @@ def run_az_train(
             )
             prev_score = r_prev["win_rate"] + (1.0 / num_players) * r_prev["draw_rate"]
             vs_prev_wr = r_prev["win_rate"]
-            if strong_score >= 0.88:
+            if strong_score >= 0.85:
                 running_elo = running_elo + _elo_delta_from_score(prev_score, num_players)
             else:
                 running_elo = 1000.0 + _elo_delta_from_score(strong_score, num_players)
@@ -353,6 +379,8 @@ def run_az_train(
         }
         if vs_prev_wr is not None:
             eval_payload["vs_prev_milestone_win_rate"] = round(vs_prev_wr, 4)
+        if vs_hmcts_wr is not None:
+            eval_payload["vs_hmcts_16sim_win_rate"] = round(vs_hmcts_wr, 4)
 
         is_best = running_elo >= best_elo or not best_path.exists()
         if is_best:
@@ -386,10 +414,11 @@ def run_az_train(
         (out_dir / "training_metrics.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
         prev_str = f" | vs Prev: {vs_prev_wr*100:5.1f}%" if vs_prev_wr is not None else ""
+        hm_str = f" | vs HMCTS(16): {vs_hmcts_wr*100:5.1f}%" if vs_hmcts_wr is not None else ""
         print(
             f"  >>> [Eval {num_players}P @ iter {tag_iter:04d} | {elapsed_s/60:5.1f}m | {total_games:,} games] "
             f"vs Strong1Ply: {r_strong['win_rate']*100:5.1f}% (win_rnd={r_strong['avg_win_rounds']:.1f}, "
-            f"brier={r_strong['value_brier']:.3f}){prev_str} | EstElo={running_elo:6.0f}"
+            f"brier={r_strong['value_brier']:.3f}){hm_str}{prev_str} | EstElo={running_elo:6.0f}"
             f"{' ★ BEST' if is_best else ''}"
         )
 
@@ -410,6 +439,8 @@ def run_az_train(
         iter_games = 0
         iter_rounds = 0
         iter_nn_evals = 0
+        oos_obs_chunks: list[np.ndarray] = []
+        oos_val_chunks: list[np.ndarray] = []
 
         with torch.no_grad():
             while collected < samp_per_iter:
@@ -423,10 +454,22 @@ def run_az_train(
 
                 s_obs, s_mask, s_pi, s_val, s_aux, dg, dr = sp_pool.step(logits_np, val_np)
                 if len(s_obs) > 0:
+                    if sum(len(c) for c in oos_obs_chunks) < 2048:
+                        oos_obs_chunks.append(s_obs)
+                        oos_val_chunks.append(s_val)
                     buf.push(s_obs, s_mask, s_pi, s_val, s_aux)
                     collected += len(s_obs)
                 iter_games += dg
                 iter_rounds += dr
+
+            # True out-of-sample value MSE on brand-new unseen games before training on them
+            oos_v_mse = 0.0
+            if oos_obs_chunks:
+                o_x = torch.from_numpy(np.concatenate(oos_obs_chunks)[:2048]).to(device)
+                o_y = torch.from_numpy(np.concatenate(oos_val_chunks)[:2048]).to(device)
+                with _infer_autocast(device):
+                    _, o_pv, _ = model(o_x)
+                oos_v_mse = F.mse_loss(o_pv.float()[:, :num_players], o_y[:, :num_players]).item()
 
         total_games += iter_games
         total_samples += collected
@@ -454,7 +497,7 @@ def run_az_train(
                 v_loss = v_loss + 0.05 * (pv[:, num_players:] ** 2).mean()
             aux_loss = F.mse_loss(pred_aux.float(), b_aux)
 
-            loss = pi_loss + 1.5 * v_loss + 0.15 * aux_loss
+            loss = pi_loss + 0.5 * v_loss + 0.15 * aux_loss
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -478,7 +521,8 @@ def run_az_train(
         print(
             f"Iter {iter_idx:04d} | {_elapsed_total()/60:5.1f}m | games={total_games:7,d} ({games_per_sec:4.1f}/s) "
             f"buf={buf.size:7,d} | sp_rnd={avg_rnd:4.1f} evals/s={eval_per_sec:6,.0f} | "
-            f"pi={pi_sum/denom:.3f} v={v_sum/denom:.3f} aux={aux_sum/denom:.3f} ent={ent_sum/denom:.2f} lr={lr_now:.1e}"
+            f"pi={pi_sum/denom:.3f} v={v_sum/denom:.3f}(oos={oos_v_mse:.3f}) aux={aux_sum/denom:.3f} "
+            f"ent={ent_sum/denom:.2f} lr={lr_now:.1e}"
         )
 
         # Save resumable latest checkpoint periodically
@@ -515,7 +559,7 @@ def run_az_train(
 def main() -> None:
     p = argparse.ArgumentParser(description="From-Scratch Gumbel AlphaZero Training for Splendor")
     p.add_argument("--num-players", type=int, default=2, choices=[2, 3, 4])
-    p.add_argument("--profile", type=str, default="auto", choices=["auto", "m5", "4070ti"])
+    p.add_argument("--profile", type=str, default="auto", choices=["auto", "1m", "3m", "8m"])
     p.add_argument("--hours", type=float, default=None, help="Wall-clock budget in hours (overrides profile default)")
     p.add_argument("--max-iters", type=int, default=None, help="Stop after N iterations (overrides --hours)")
     p.add_argument("--output-dir", type=str, default=None)

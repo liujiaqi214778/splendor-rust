@@ -237,6 +237,21 @@ impl GNode {
                 comp_q.push(v_mix);
             }
         }
+        // DeepMind mctx `rescale_values=True` with safe floor to prevent amplifying tiny noise
+        let mut min_q = v_mix;
+        let mut max_q = v_mix;
+        for &q in &comp_q {
+            if q < min_q {
+                min_q = q;
+            }
+            if q > max_q {
+                max_q = q;
+            }
+        }
+        let span = (max_q - min_q).max(0.10);
+        for q in &mut comp_q {
+            *q = (*q - min_q) / span;
+        }
         let scale = (c_visit + max_v as f32) * c_scale;
         (comp_q, scale)
     }
@@ -401,7 +416,8 @@ impl GumbelTree {
                 }
 
                 self.gumbel = if cfg.add_gumbel {
-                    (0..k).map(|_| sample_gumbel(rng)).collect()
+                    let g_scale = if root.state.round_num <= 12 { 1.0f32 } else { 0.25f32 };
+                    (0..k).map(|_| g_scale * sample_gumbel(rng)).collect()
                 } else {
                     vec![0.0; k]
                 };
@@ -1037,7 +1053,7 @@ impl BatchedEvalPool {
 
         let make_cfg = |sims: usize| GumbelConfig {
             num_sims: sims,
-            max_considered: if sims >= 32 { 16 } else { 8 },
+            max_considered: if sims >= 96 { 12 } else { 8 },
             c_visit: 50.0,
             c_scale: 0.1,
             add_gumbel: false,

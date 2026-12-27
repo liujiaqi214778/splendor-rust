@@ -57,10 +57,12 @@ class ModelPreset:
 
 
 MODEL_PRESETS: dict[str, ModelPreset] = {
-    # ~0.91M params (~3.6 MB ONNX): fast 2h training on Apple M5 16GB MPS
-    "m5": ModelPreset(d_model=128, num_layers=4, num_heads=4, ffn_dim=352),
-    # ~2.89M params (~11.5 MB ONNX): 24h superhuman training on RTX 4070 Ti 16GB, fast on M5 serving
-    "4070ti": ModelPreset(d_model=192, num_layers=6, num_heads=6, ffn_dim=512),
+    # ~0.96M params (~3.7 MB ONNX): fast 2h training on Apple M5 16GB MPS
+    "1m": ModelPreset(d_model=128, num_layers=4, num_heads=4, ffn_dim=352),
+    # ~3.00M params (~11.6 MB ONNX): balanced GPU training (~4 GB VRAM), ~60 ms MCTS on M5
+    "3m": ModelPreset(d_model=192, num_layers=6, num_heads=6, ffn_dim=512),
+    # ~8.1M params (~32 MB ONNX): high-capacity 16GB GPU training (5070 Ti / 4070 Ti), ~160 ms MCTS on M5
+    "8m": ModelPreset(d_model=256, num_layers=9, num_heads=8, ffn_dim=768),
 }
 
 
@@ -382,8 +384,8 @@ def detect_hardware_profile(preferred: str = "auto") -> str:
     if preferred != "auto":
         return preferred
     if torch.cuda.is_available():
-        return "4070ti"
-    return "m5"
+        return "3m"
+    return "1m"
 
 
 def format_param_size(num_params: int) -> str:

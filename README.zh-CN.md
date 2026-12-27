@@ -23,7 +23,7 @@
 |---|---|
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | 服务端架构、并发模型、`GameMatch` / `NeuralState` 接口与无锁 Bot 管线 |
 | **[《璀璨宝石》指南](crates/engine/src/splendor/README.zh-CN.md)**（[English](crates/engine/src/splendor/README.md)） | 官方规则、回合状态机与对局命令 |
-| **[AI 训练与 MCTS](training/splendor/README.md)** | 从零自博弈 Gumbel AlphaZero、Entity Transformer（`m5` / `4070ti`）、ONNX 导出与四层基准 |
+| **[AI 训练与 MCTS](training/splendor/README.md)** | 从零自博弈 Gumbel AlphaZero、Entity Transformer（`1m` / `3m` / `8m`）、ONNX 导出与四层基准 |
 | **[ADDING_A_GAME.md](ADDING_A_GAME.md)** | 接入新游戏的极简清单（规则 + 可选 ONNX/MCTS） |
 | **[PROTOCOL.md](PROTOCOL.md)** · **[cli-cmd.md](cli-cmd.md)** | v2.0 通信协议、服务端参数、管理员控制台与客户端命令 |
 | **[Ollama 指南](LLM/Ollama/README.md)** · **[MCP 指南](client-py/MCP_README.md)** | 本地 Ollama 大模型 Bot 与桌面 AI Agent（MCP）接入 |

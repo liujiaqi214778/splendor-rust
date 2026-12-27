@@ -18,12 +18,13 @@ Zero BC warm-start, zero teacher bots, zero hand-crafted reward shaping.
 
 ---
 
-## 2. Hardware Profiles & Naming
+## 2. Model Profiles & Naming
 
-| Profile | Target Hardware | Model Size | Envs × Sims | Buffer | Default Budget | ONNX Output (2P example) |
+| Profile | Architecture | Params / ONNX | Envs × Sims | Buffer | Default Budget | ONNX Output (2P example) |
 |---|---|---|---:|---:|---:|---|
-| **`m5`** | Apple M5 (16GB Unified, MPS FP16 infer) | `d=128, L=4, H=4` (964k, ~3.7 MB) | `128 × 16` | 250K | **2h** | `models/splendor_az_p2_964k.onnx` |
-| **`4070ti`** | RTX 4070 Ti (16GB VRAM, CUDA BF16) | `d=192, L=6, H=6` (3m, ~11.6 MB) | `512 × 32` | 1M | **24h** | `models/splendor_az_p2_3m.onnx` |
+| **`1m`** | `d=128, L=4, H=4, ffn=352` | 964k (~3.7 MB) | `128 × 24` | 300K | **2h** | `models/splendor_az_p2_964k.onnx` |
+| **`3m`** | `d=192, L=6, H=6, ffn=512` | 3.0M (~11.6 MB) | `512 × 64` | 1.0M | **24h** | `models/splendor_az_p2_3m.onnx` |
+| **`8m`** | `d=256, L=9, H=8, ffn=768` | 8.1M (~31.4 MB) | `512 × 64` | 1.5M | **24h** | `models/splendor_az_p2_8m.onnx` |
 
 - **Checkpoints**: auto-incremented per run as `checkpoints/az_p{N}_{id}/` (e.g., `checkpoints/az_p2_1/`, `checkpoints/az_p2_2/`).
 - **ONNX**: named `models/splendor_az_p{N}_{param_size}.onnx` (overwritten in place per player count & parameter size).
@@ -36,23 +37,24 @@ Zero BC warm-start, zero teacher bots, zero hand-crafted reward shaping.
 cd training/splendor
 uv sync --python 3.13
 
-# Auto-detects hardware (CUDA -> 4070ti, MPS -> m5); creates checkpoints/az_p{N}_{next_id}/:
+# Auto-detects hardware (CUDA -> 3m, MPS -> 1m); creates checkpoints/az_p{N}_{next_id}/:
 uv run python scripts/train_all.py 2
 uv run python scripts/train_all.py 4
 
-# Explicit profile / hours / resume (macOS, Linux, Windows):
-uv run python scripts/train_all.py 2 m5 --hours 1
-uv run python scripts/train_all.py 2 4070ti --hours 24
-uv run python scripts/train_all.py 2 m5 --resume             # resume latest id (az_p2_<latest>)
-uv run python scripts/train_all.py 2 m5 --resume 2           # resume specific id (az_p2_2)
-uv run python scripts/train_all.py 2 4070ti --hours 12 --resume 1
+# Explicit model scale / hours / resume (macOS, Linux, Windows):
+uv run python scripts/train_all.py 2 1m --hours 2
+uv run python scripts/train_all.py 2 3m --hours 24
+uv run python scripts/train_all.py 2 8m --hours 24
+uv run python scripts/train_all.py 2 8m --resume             # resume latest id (az_p2_<latest>)
+uv run python scripts/train_all.py 2 8m --resume 2           # resume specific id (az_p2_2)
+uv run python scripts/train_all.py 2 8m --hours 12 --resume 1
 ```
 
 Individual steps:
 
 ```bash
 uv run maturin develop --uv --release --manifest-path ../../crates/engine-py/Cargo.toml
-uv run python -m splendor_train.az_train --num-players 2 --profile 4070ti --hours 24
+uv run python -m splendor_train.az_train --num-players 2 --profile 8m --hours 24
 uv run python -m splendor_train.export_onnx --checkpoint checkpoints/az_p2_1/best.pt
 ```
 

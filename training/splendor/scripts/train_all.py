@@ -2,12 +2,13 @@
 """Cross-platform (macOS / Linux / Windows) end-to-end Splendor Gumbel AlphaZero runner.
 
 Usage (from `training/splendor/`):
-  uv run python scripts/train_all.py 2                    # Auto profile, new run checkpoints/az_p2_<id>
+  uv run python scripts/train_all.py 2                    # Auto profile (CUDA -> 3m, MPS -> 1m)
   uv run python scripts/train_all.py 4                    # 4P specialist -> models/splendor_az_p4_<params>.onnx
-  uv run python scripts/train_all.py 2 m5                 # Apple M5 16GB preset (~2h)
-  uv run python scripts/train_all.py 2 4070ti             # RTX 4070 Ti 16GB preset (~24h)
-  uv run python scripts/train_all.py 2 m5 --resume        # Resume latest run id (checkpoints/az_p2_<latest>)
-  uv run python scripts/train_all.py 2 m5 --resume 2      # Resume specific run id (checkpoints/az_p2_2)
+  uv run python scripts/train_all.py 2 1m                 # ~0.96M Transformer (Apple M5 16GB, default 2h)
+  uv run python scripts/train_all.py 2 3m                 # ~3M Transformer (GPU ~4GB VRAM, default 24h)
+  uv run python scripts/train_all.py 2 8m                 # ~8M Transformer (16GB GPU e.g. 5070 Ti, default 24h)
+  uv run python scripts/train_all.py 2 8m --resume        # Resume latest run id (checkpoints/az_p2_<latest>)
+  uv run python scripts/train_all.py 2 8m --resume 2      # Resume specific run id (checkpoints/az_p2_2)
 
 Environment overrides:
   NUM_PLAYERS, PROFILE, HOURS, MAX_ITERS, NUM_ENVS, NUM_SIMS, RESUME (latest or <id>)
@@ -100,8 +101,8 @@ def main() -> None:
         nargs="?",
         type=str,
         default=default_profile,
-        choices=["auto", "m5", "4070ti"],
-        help="Hardware preset (auto, m5, 4070ti; default: auto)",
+        choices=["auto", "1m", "3m", "8m"],
+        help="Model scale preset (auto, 1m, 3m, 8m; default: auto)",
     )
     p.add_argument("--hours", type=float, default=_env_float("HOURS"), help="Wall-clock budget in hours")
     p.add_argument("--max-iters", type=int, default=_env_int("MAX_ITERS"), help="Stop after N iterations")
