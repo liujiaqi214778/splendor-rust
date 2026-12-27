@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "splendor-train"
 version = "0.1.0"
-description = "Behavior Cloning + Maskable PPO Self-Play + ONNX export pipeline for splendor-rust"
+description = "From-scratch Gumbel AlphaZero + Entity Transformer + ONNX export pipeline for splendor-rust"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "maturin>=1.8.0",

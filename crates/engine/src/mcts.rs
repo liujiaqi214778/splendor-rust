@@ -7,6 +7,7 @@
 //! - Zero-sum per-seat value-vector backpropagation (handles 2-4 players and multi-phase turns)
 
 use rand::RngCore;
+use rayon::prelude::*;
 
 use crate::base::NeuralState;
 
@@ -23,9 +24,9 @@ impl Default for MctsConfig {
     fn default() -> Self {
         Self {
             num_simulations: 64,
-            num_determinizations: 2,
+            num_determinizations: 4,
             c_puct: 1.5,
-            prior_temp: 1.5,
+            prior_temp: 1.1,
             fpu_reduction: 0.25,
         }
     }
@@ -88,9 +89,9 @@ struct MctsNode {
 }
 
 impl MctsNode {
-    fn new<F>(state: Box<dyn NeuralState>, prior_temp: f32, eval_fn: &mut F) -> (Self, Vec<f32>)
+    fn new<F>(state: Box<dyn NeuralState>, prior_temp: f32, eval_fn: &F) -> (Self, Vec<f32>)
     where
-        F: FnMut(&[f32], &[bool]) -> (Vec<f32>, LeafValue),
+        F: Fn(&[f32], &[bool]) -> (Vec<f32>, LeafValue) + Sync,
     {
         let n_players = state.num_players();
         let actor_idx = state.current_player_idx();
@@ -177,15 +178,15 @@ fn masked_softmax(logits: &[f32], legal: &[usize], temp: f32) -> Vec<f32> {
     exps
 }
 
-/// Run Determinized PUCT MCTS from `state` and return the chosen legal discrete action ID.
+/// Run Determinized PUCT MCTS (parallel across determinized worlds via Rayon) and return chosen action ID.
 pub fn run_determinized_mcts<F>(
     state: &dyn NeuralState,
     config: &MctsConfig,
     rng: &mut dyn RngCore,
-    mut eval_fn: F,
+    eval_fn: F,
 ) -> usize
 where
-    F: FnMut(&[f32], &[bool]) -> (Vec<f32>, LeafValue),
+    F: Fn(&[f32], &[bool]) -> (Vec<f32>, LeafValue) + Sync,
 {
     let mask = state.legal_mask();
     let legal: Vec<usize> = mask
@@ -220,21 +221,43 @@ where
     let base_sims = config.num_simulations / num_dets;
     let rem_sims = config.num_simulations % num_dets;
 
+    let worlds: Vec<(Box<dyn NeuralState>, usize)> = (0..num_dets)
+        .map(|det_i| {
+            let sims = base_sims + usize::from(det_i < rem_sims);
+            (state.determinize(viewer_idx, rng), sims)
+        })
+        .collect();
+
+    let per_world: Vec<(Vec<usize>, Vec<u32>, Vec<f32>)> = if num_dets > 1 {
+        worlds
+            .into_par_iter()
+            .map(|(det_state, sims)| {
+                let (mut root, _) = MctsNode::new(det_state, config.prior_temp, &eval_fn);
+                for _ in 0..sims {
+                    simulate_once(&mut root, config, &eval_fn);
+                }
+                (root.legal_actions, root.visits, root.value_sum)
+            })
+            .collect()
+    } else {
+        worlds
+            .into_iter()
+            .map(|(det_state, sims)| {
+                let (mut root, _) = MctsNode::new(det_state, config.prior_temp, &eval_fn);
+                for _ in 0..sims {
+                    simulate_once(&mut root, config, &eval_fn);
+                }
+                (root.legal_actions, root.visits, root.value_sum)
+            })
+            .collect()
+    };
+
     let mut root_visits = vec![0u32; action_dim];
     let mut root_values = vec![0.0f32; action_dim];
-
-    for det_i in 0..num_dets {
-        let sims = base_sims + usize::from(det_i < rem_sims);
-        let det_state = state.determinize(viewer_idx, rng);
-        let (mut root, _) = MctsNode::new(det_state, config.prior_temp, &mut eval_fn);
-
-        for _ in 0..sims {
-            simulate_once(&mut root, config, &mut eval_fn);
-        }
-
-        for (i, &act) in root.legal_actions.iter().enumerate() {
-            root_visits[act] += root.visits[i];
-            root_values[act] += root.value_sum[i];
+    for (acts, visits, vals) in per_world {
+        for (i, &act) in acts.iter().enumerate() {
+            root_visits[act] += visits[i];
+            root_values[act] += vals[i];
         }
     }
 
@@ -259,9 +282,9 @@ where
         .unwrap()
 }
 
-fn simulate_once<F>(node: &mut MctsNode, config: &MctsConfig, eval_fn: &mut F) -> Vec<f32>
+fn simulate_once<F>(node: &mut MctsNode, config: &MctsConfig, eval_fn: &F) -> Vec<f32>
 where
-    F: FnMut(&[f32], &[bool]) -> (Vec<f32>, LeafValue),
+    F: Fn(&[f32], &[bool]) -> (Vec<f32>, LeafValue) + Sync,
 {
     if node.state.is_over() {
         return node.state.terminal_values();

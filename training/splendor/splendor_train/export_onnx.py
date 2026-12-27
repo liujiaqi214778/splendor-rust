@@ -1,4 +1,4 @@
-"""Export a trained Splendor PyTorch checkpoint to ONNX + server metadata JSON."""
+"""Export a trained Splendor Entity Transformer checkpoint to ONNX + server metadata JSON."""
 
 from __future__ import annotations
 
@@ -13,14 +13,14 @@ from splendor_train.model import OnnxExportWrapper, load_checkpoint
 
 
 def export_to_onnx(
-    checkpoint_path: str,
-    onnx_output_path: str | None = None,
+    checkpoint_path: str | Path,
+    onnx_output_path: str | Path | None = None,
     description: str | None = None,
     opset: int = 17,
 ) -> Path:
     core, ckpt = load_checkpoint(checkpoint_path, torch.device("cpu"))
     num_players = int(ckpt.get("config", {}).get("num_players", 2))
-    out_path = Path(onnx_output_path or f"../../models/splendor_ppo_{num_players}.onnx")
+    out_path = Path(onnx_output_path or f"../../models/splendor_az_{num_players}.onnx")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     wrapper = OnnxExportWrapper(core).eval()
@@ -42,25 +42,34 @@ def export_to_onnx(
 
     meta = {
         "game": "Splendor",
+        "arch": "entity_transformer",
         "num_players": num_players,
         "obs_dim": core.obs_dim,
         "action_dim": core.action_dim,
         "value_dim": core.value_dim,
+        "d_model": core.d_model,
+        "num_layers": core.num_layers,
         "parameters": core.count_parameters(),
-        "stage": ckpt.get("stage", "unknown"),
-        "total_hero_steps": ckpt.get("total_hero_steps", 0),
-        "description": description or f"Splendor {num_players}P Neural+MCTS · Maskable PPO",
+        "stage": ckpt.get("stage", "gumbel_az"),
+        "profile": ckpt.get("profile", "unknown"),
+        "total_games": ckpt.get("total_games", 0),
+        "total_steps": ckpt.get("total_steps", 0),
+        "description": description
+        or f"Splendor {num_players}P Gumbel AlphaZero · Entity Transformer ({core.count_parameters() / 1e6:.2f}M)",
         "eval": ckpt.get("eval", {}),
     }
     meta_path = out_path.with_suffix(".meta.json")
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    print(f"[ONNX] Exported {out_path} ({out_path.stat().st_size / 1024:.1f} KB, {core.count_parameters():,} params) + {meta_path}")
+    print(
+        f"[ONNX] Exported {out_path} ({out_path.stat().st_size / 1024:.1f} KB, "
+        f"{core.count_parameters():,} params) + {meta_path}"
+    )
     return out_path
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Export Splendor PyTorch checkpoint to ONNX")
+    p = argparse.ArgumentParser(description="Export Splendor Entity Transformer checkpoint to ONNX")
     p.add_argument("--checkpoint", type=str, required=True)
     p.add_argument("--output", type=str, default=None)
     p.add_argument("--description", type=str, default=None)

@@ -5,13 +5,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/Protocol-TCP%2FJSON%20v2.0-green.svg)](PROTOCOL.md)
-[![AI](https://img.shields.io/badge/AI-PPO%20%2B%20MCTS%20%2B%20ONNX%20%2B%20Ollama-purple.svg)](training/splendor/README.md)
+[![AI](https://img.shields.io/badge/AI-Gumbel%20AlphaZero%20%2B%20Transformer%20%2B%20ONNX-purple.svg)](training/splendor/README.md)
 
 A minimal, high-concurrency board game framework and AI lab built in **Rust (Tokio + Rayon + `tract-onnx`)** and **PyTorch**. Built to teach three things clearly:
 
 1. **Async Server Framework (`crates/server`)**: Game-agnostic TCP/JSON server, per-room `Mutex` isolation, non-blocking write queues, turn timers, spectator/seat management, and lock-free bot dispatch.
 2. **Pure Game Engine (`crates/engine`)**: Synchronous `GameMatch` + `GameFactory` traits, official 2–4 player **Splendor** with hidden-information redaction, and a game-agnostic **Determinized PUCT MCTS** (`mcts.rs`).
-3. **RL Training & Serving (`crates/engine-py`, `training/splendor/`)**: Single-source-of-truth Rust encoder (`541`-dim obs, `72` actions, 5! color symmetry), PyO3 vectorized self-play, **BC + Maskable PPO + PFSP**, exported to ONNX for pure-Rust `tract-onnx` + MCTS inference (~44 ms/move).
+3. **RL Training & Serving (`crates/engine-py`, `training/splendor/`)**: Single-source-of-truth Rust encoder (`541`-dim obs, `72` actions, 5! color symmetry), PyO3 batched **Determinized Gumbel AlphaZero**, **Entity Transformer**, exported to ONNX for pure-Rust `tract-onnx` + parallel MCTS inference.
 
 ![Architecture](docs/assets/architecture.svg)
 
@@ -23,7 +23,7 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 |---|---|
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | Server framework, concurrency, `GameMatch` / `NeuralState` API, and lock-free bot pipeline |
 | **[Splendor Guide](crates/engine/src/splendor/README.md)** ([中文](crates/engine/src/splendor/README.zh-CN.md)) | Official Splendor rules, turn state machine, and in-game commands |
-| **[AI Training & MCTS](training/splendor/README.md)** | BC warm-start, Maskable PPO + PFSP, Entity-Aligned network, ONNX export & benchmarks |
+| **[AI Training & MCTS](training/splendor/README.md)** | From-scratch Gumbel AlphaZero, Entity Transformer (`m5` / `4070ti`), ONNX export & 4-layer benchmarks |
 | **[ADDING_A_GAME.md](ADDING_A_GAME.md)** | Minimal checklist to plug in a new board game (rules + optional ONNX/MCTS) |
 | **[PROTOCOL.md](PROTOCOL.md)** · **[cli-cmd.md](cli-cmd.md)** | Wire protocol v2.0, server flags, admin console, and CLI commands |
 | **[Ollama Guide](LLM/Ollama/README.md)** · **[MCP Guide](client-py/MCP_README.md)** | Local LLM bots via Ollama and desktop AI agents via MCP |

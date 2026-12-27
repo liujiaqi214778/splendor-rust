@@ -717,7 +717,114 @@ pub fn strong_heuristic_action_id(state: &SplendorState) -> usize {
     best_a
 }
 
-fn eval_player_potential(state: &SplendorState, p: &PlayerState) -> f32 {
+/// Fast heuristic leaf evaluation mapped to zero-mean per-seat values in `[-1, 1]`.
+pub fn heuristic_leaf_values(state: &SplendorState) -> Vec<f32> {
+    if state.is_over {
+        return terminal_values(state);
+    }
+    let n = state.players.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let pots: Vec<f32> = state
+        .players
+        .iter()
+        .map(|p| eval_player_potential(state, p))
+        .collect();
+    let mean = pots.iter().sum::<f32>() / (n as f32);
+    let raw: Vec<f32> = pots.iter().map(|&v| ((v - mean) / 6.0).tanh()).collect();
+    let rmean = raw.iter().sum::<f32>() / (n as f32);
+    raw.into_iter().map(|v| (v - rmean).clamp(-1.0, 1.0)).collect()
+}
+
+/// Strong search-based non-neural baseline: Determinized PUCT MCTS guided by `eval_player_potential`.
+pub fn heuristic_mcts_action_id(
+    state: &SplendorState,
+    num_sims: usize,
+    rng: &mut dyn RngCore,
+) -> usize {
+    use crate::mcts::{LeafValue, MctsConfig, run_determinized_mcts};
+
+    let cfg = MctsConfig {
+        num_simulations: num_sims,
+        num_determinizations: if num_sims >= 32 { 2 } else { 1 },
+        c_puct: 1.4,
+        prior_temp: 1.0,
+        fpu_reduction: 0.2,
+    };
+
+    // Use lightweight state-free heuristic eval inside a custom search for speed
+    let mask = state.legal_mask_with_perm(state.current_idx, &IDENTITY_PERM);
+    let legal: Vec<usize> = (0..ACTION_DIM).filter(|&a| mask[a]).collect();
+    if legal.len() <= 1 {
+        return legal.first().copied().unwrap_or(ACTION_PASS);
+    }
+
+    // Direct 1-ply prior + potential leaf evaluation inside generic determinized MCTS
+    struct HeurState(SplendorState);
+    impl NeuralState for HeurState {
+        fn game_name(&self) -> &'static str { "Splendor" }
+        fn obs_dim(&self) -> usize { MAX_PLAYERS + ACTION_DIM }
+        fn action_dim(&self) -> usize { ACTION_DIM }
+        fn num_players(&self) -> usize { self.0.players.len() }
+        fn current_player_idx(&self) -> usize { self.0.current_idx }
+        fn is_over(&self) -> bool { self.0.is_over }
+        fn encode_obs(&self) -> Vec<f32> {
+            // Pack [relative_heuristic_values(4), 1-ply_action_logits(72)] for zero-clone reuse
+            let mut out = vec![-10.0f32; MAX_PLAYERS + ACTION_DIM];
+            let vals = heuristic_leaf_values(&self.0);
+            let rel = relative_seat_values(&vals, self.0.current_idx);
+            out[..MAX_PLAYERS].copy_from_slice(&rel);
+
+            let mask = self.0.legal_mask_with_perm(self.0.current_idx, &IDENTITY_PERM);
+            let actor = self.0.current_idx;
+            for a in 0..ACTION_DIM {
+                if !mask[a] {
+                    continue;
+                }
+                let mut next = self.0.clone();
+                if apply_action_id(&mut next, a).is_ok() {
+                    let score = if next.is_over {
+                        terminal_values(&next)[actor] * 10.0
+                    } else {
+                        let my_p = eval_player_potential(&next, &next.players[actor]);
+                        let best_opp = next
+                            .players
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| i != actor)
+                            .map(|(_, p)| eval_player_potential(&next, p))
+                            .fold(0.0f32, f32::max);
+                        (my_p - 0.45 * best_opp) * 0.45
+                    };
+                    out[MAX_PLAYERS + a] = score;
+                }
+            }
+            out
+        }
+        fn legal_mask(&self) -> Vec<bool> {
+            self.0.legal_mask_with_perm(self.0.current_idx, &IDENTITY_PERM).to_vec()
+        }
+        fn step_action(&mut self, action_id: usize) -> Result<(), RuleError> {
+            apply_action_id(&mut self.0, action_id)
+        }
+        fn terminal_values(&self) -> Vec<f32> { terminal_values(&self.0) }
+        fn action_to_json(&self, action_id: usize) -> Value { action_id_to_json(action_id) }
+        fn determinize(&self, viewer_idx: usize, rng: &mut dyn RngCore) -> Box<dyn NeuralState> {
+            Box::new(Self(determinize_by_idx(&self.0, viewer_idx, rng)))
+        }
+        fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(Self(self.0.clone())) }
+    }
+
+    let hs = HeurState(state.clone());
+    run_determinized_mcts(&hs, &cfg, rng, |packed, _mask| {
+        let vals = packed[..MAX_PLAYERS].to_vec();
+        let logits = packed[MAX_PLAYERS..MAX_PLAYERS + ACTION_DIM].to_vec();
+        (logits, LeafValue::PerSeat(vals))
+    })
+}
+
+pub fn eval_player_potential(state: &SplendorState, p: &PlayerState) -> f32 {
     let card_threat = |c: &Card, pt_w: f32, base: f32| -> f32 {
         let dist: u32 = (0..NUM_COLORS)
             .map(|col| c.cost[col].saturating_sub(p.bonuses[col]).saturating_sub(p.gems[col]))

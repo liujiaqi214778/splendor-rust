@@ -420,7 +420,13 @@ impl OnnxMctsBot {
             plan: Arc::new(plan),
             mcts_config: MctsConfig {
                 num_simulations: mcts_sims,
-                num_determinizations: if mcts_sims >= 16 { 2 } else { 1 },
+                num_determinizations: if mcts_sims >= 32 {
+                    4
+                } else if mcts_sims >= 16 {
+                    2
+                } else {
+                    1
+                },
                 ..MctsConfig::default()
             },
         })
@@ -536,17 +542,19 @@ impl BotAgent for OnnxMctsBot {
             let res = compute
                 .spawn_cpu(move || {
                     let mut rng = StdRng::from_os_rng();
-                    let mut infer_err: Option<String> = None;
+                    let infer_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
                     let chosen = run_determinized_mcts(state.as_ref(), &cfg, &mut rng, |obs, _| {
                         match Self::eval_single(&plan, obs, action_dim) {
                             Ok(pair) => pair,
                             Err(e) => {
-                                infer_err.get_or_insert(e);
+                                if let Ok(mut slot) = infer_err.lock() {
+                                    slot.get_or_insert(e);
+                                }
                                 (vec![0.0; action_dim], LeafValue::Scalar(0.0))
                             }
                         }
                     });
-                    match infer_err {
+                    match infer_err.into_inner().ok().flatten() {
                         Some(err) => Err(err),
                         None => Ok(state.action_to_json(chosen)),
                     }
@@ -910,8 +918,8 @@ mod onnx_tests {
     use super::*;
     use boardgame_engine::splendor::SplendorMatch;
     use boardgame_engine::splendor::ai::{
-        ACTION_DIM, apply_action_id, encode_observation, heuristic_action_id, legal_action_mask,
-        strong_heuristic_action_id, terminal_values,
+        ACTION_DIM, apply_action_id, encode_observation, heuristic_action_id,
+        heuristic_mcts_action_id, legal_action_mask, strong_heuristic_action_id, terminal_values,
     };
     use std::collections::BTreeMap;
     use std::time::Instant;
@@ -982,14 +990,29 @@ mod onnx_tests {
             && let Ok(num_games) = bench_str.parse::<usize>()
         {
             use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-            let opp = std::env::var("BENCH_OPP").unwrap_or_else(|_| "heuristic".to_string());
+            let opp = std::env::var("BENCH_OPP").unwrap_or_else(|_| "strong".to_string());
             let bench_players: usize = std::env::var("BENCH_PLAYERS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(2)
                 .clamp(2, 4);
-            let (wins, draws, tot_rounds, next_game) =
-                (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0), AtomicUsize::new(0));
+            let opp_onnx_bot: Option<OnnxMctsBot> = if opp.ends_with(".onnx") {
+                let p = PathBuf::from(&opp);
+                let resolved = if p.is_file() { p } else { workspace_root.join(&opp) };
+                assert!(resolved.is_file(), "BENCH_OPP ONNX '{opp}' not found");
+                let stem = resolved.file_stem().and_then(|s| s.to_str()).unwrap_or("opp_onnx");
+                Some(OnnxMctsBot::load(stem, &resolved, mcts_sims).expect("load BENCH_OPP ONNX"))
+            } else {
+                None
+            };
+
+            let (wins, draws, tot_rounds, win_rounds, next_game) = (
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicUsize::new(0),
+            );
             let bt0 = Instant::now();
             let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(10);
 
@@ -997,16 +1020,31 @@ mod onnx_tests {
                 for _ in 0..threads {
                     s.spawn(|| loop {
                         let g = next_game.fetch_add(1, Ordering::Relaxed);
-                        if g >= num_games { break; }
+                        if g >= num_games {
+                            break;
+                        }
+                        // Duplicate Deal: same deal seed across all seat rotations
+                        let deal_seed = 70000 + (g / bench_players) as u64;
                         let g_players: Vec<String> = (0..bench_players)
-                            .map(|seat| if seat == (g % bench_players) { "Neural".into() } else { format!("Opp{seat}") })
+                            .map(|seat| {
+                                if seat == (g % bench_players) {
+                                    "Neural".into()
+                                } else {
+                                    format!("Opp{seat}")
+                                }
+                            })
                             .collect();
-                        let mut gm = SplendorMatch::setup(&g_players, Some(70000 + g as u64), &BTreeMap::new()).unwrap();
+                        let mut gm = SplendorMatch::setup(&g_players, Some(deal_seed), &BTreeMap::new()).unwrap();
+                        let mut rng = StdRng::seed_from_u64(90000 + g as u64);
                         let mut gsteps = 0usize;
                         while !gm.state.is_over && gsteps < 360 {
                             let cur = gm.state.current_player_id().unwrap().to_string();
                             let act = if cur == "Neural" {
                                 bot.pick_action_id(&gm.state)
+                            } else if let Some(opp_bot) = &opp_onnx_bot {
+                                opp_bot.pick_action_id(&gm.state)
+                            } else if opp == "heuristic_mcts" {
+                                heuristic_mcts_action_id(&gm.state, 128, &mut rng)
                             } else if opp == "strong" {
                                 strong_heuristic_action_id(&gm.state)
                             } else {
@@ -1019,6 +1057,7 @@ mod onnx_tests {
                         let n_idx = gm.state.player_idx("Neural").unwrap();
                         if tv[n_idx] > 0.99 {
                             wins.fetch_add(1, Ordering::Relaxed);
+                            win_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);
                         } else if tv[n_idx] >= 0.0 {
                             draws.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1027,9 +1066,15 @@ mod onnx_tests {
                 }
             });
             let secs = bt0.elapsed().as_secs_f64();
-            let (w, d, r) = (wins.load(Ordering::Relaxed), draws.load(Ordering::Relaxed), tot_rounds.load(Ordering::Relaxed));
+            let (w, d, r, wr) = (
+                wins.load(Ordering::Relaxed),
+                draws.load(Ordering::Relaxed),
+                tot_rounds.load(Ordering::Relaxed),
+                win_rounds.load(Ordering::Relaxed),
+            );
+            let avg_win_r = if w > 0 { wr as f64 / w as f64 } else { 0.0 };
             println!(
-                "[Rust ONNX Bench] {bench_players}P ({model_stem} MCTS:{mcts_sims} vs {}x {opp}, {num_games} games in {secs:.1}s): win={:.1}% ({w}) | tie_1st={:.1}% ({d}) | avg_rounds={:.1} | equal_baseline={:.1}%",
+                "[Rust ONNX Bench] {bench_players}P ({model_stem} MCTS:{mcts_sims} vs {}x {opp}, {num_games} dup-deal games in {secs:.1}s): win={:.1}% ({w}) | tie_1st={:.1}% ({d}) | avg_rnd={:.1} (win_rnd={avg_win_r:.1}) | equal={:.1}%",
                 bench_players - 1,
                 w as f64 * 100.0 / num_games as f64,
                 d as f64 * 100.0 / num_games as f64,

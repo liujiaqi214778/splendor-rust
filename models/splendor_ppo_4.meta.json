@@ -10,11 +10,11 @@
   "description": "Splendor 4P Neural+MCTS \u00b7 Maskable PPO",
   "eval": {
     "num_players": 4,
-    "vs_heuristic_win_rate": 0.845,
+    "vs_heuristic_win_rate": 0.88,
     "vs_heuristic_draw_rate": 0.0,
-    "vs_heuristic_avg_rounds": 23.91,
-    "vs_strong_win_rate": 0.755,
-    "vs_strong_draw_rate": 0.0,
-    "vs_strong_avg_rounds": 25.3
+    "vs_heuristic_avg_rounds": 24.09,
+    "vs_strong_win_rate": 0.725,
+    "vs_strong_draw_rate": 0.01,
+    "vs_strong_avg_rounds": 25.63
   }
 }
