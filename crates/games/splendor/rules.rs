@@ -3,14 +3,14 @@
 //! Shared identically by both online matches (`SplendorMatch`) and high-throughput
 //! RL self-play / Determinized MCTS rollouts (`splendor::ai`).
 
-use crate::base::RuleError;
-use crate::splendor::ai::{
+use boardgame_engine::RuleError;
+use crate::ai::{
     ACTION_BUY_BOARD_START, ACTION_BUY_RESERVED_START, ACTION_CHOOSE_NOBLE_START, ACTION_DIM,
     ACTION_DISCARD_COLOR_START, ACTION_DISCARD_GOLD, ACTION_PASS, ACTION_RESERVE_BLIND_START,
     ACTION_RESERVE_BOARD_START, ACTION_TAKE_1_START, ACTION_TAKE_2_DIFF_START,
     ACTION_TAKE_2_SAME_START, ACTION_TAKE_3_DIFF_START, pair_to_offset, triple_to_offset,
 };
-use crate::splendor::models::{
+use crate::models::{
     COLOR_NAMES, Card, MAX_RESERVED, MAX_TOKENS, NUM_COLORS, Noble, ReservedCard, SplendorMove,
     SplendorState, TurnPhase, compute_payment,
 };

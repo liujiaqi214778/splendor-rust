@@ -2,7 +2,7 @@
 
 Shared contract between `crates/server`, `crates/client-rs`, and `client-py/`.
 
-![Wire Protocol v2.0 Frame](docs/assets/protocol_frame.svg)
+![Wire Protocol v2.0 Frame](assets/protocol_frame.svg)
 
 ## 1. Framing
 - **Transport**: TCP (default port `26104`).

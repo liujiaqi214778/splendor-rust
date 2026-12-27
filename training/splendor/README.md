@@ -10,11 +10,11 @@ Zero BC warm-start, zero teacher bots, zero hand-crafted reward shaping.
 
 | Component | Source | Design |
 |---|---|---|
-| **Single-Source Rules & Obs** | `crates/engine/src/splendor/{rules,encoding}.rs` | `541`-dim viewer-isolated obs, `72` discrete actions, `determinize_by_idx`, exact $5!=120$ color symmetry. |
-| **Batched Gumbel MCTS** | `crates/engine/src/{gumbel_mcts,training}.rs` | Game-agnostic Rayon-parallel Determinized Gumbel AlphaZero (Sequential Halving + completed-Q `v_mix`), exposed via thin PyO3 glue (`crates/engine-py`). |
-| **Entity Transformer** | `splendor_train/model.py` | 39 entity tokens (global, 12 board + 3 reserved cards, 5 nobles, self, 3 opponents + 9 opp-reserved, 5 colors) -> Pre-Norm Transformer + SwiGLU -> action-aligned heads + 4-seat value + game-end aux. Pure ONNX opset-17. |
-| **Training Loop** | `splendor_train/az_train.py` | Pure from-scratch self-play -> circular Replay Buffer -> supervised fit on `(improved_policy, 4-seat outcome, aux)` -> milestone checkpoints + auto ONNX export. |
-| **Serving MCTS** | `crates/engine/src/mcts.rs` & `crates/server/src/bot.rs` | Pure-Rust `tract-onnx` + Rayon-parallel multi-world Determinized PUCT MCTS. |
+| **Single-Source Rules & Obs** | `crates/games/splendor/{rules,encoding}.rs` | `541`-dim viewer-isolated obs, `72` discrete actions, `determinize_by_idx`, exact $5!=120$ color symmetry. |
+| **Batched Gumbel MCTS** | `crates/engine/{gumbel_mcts,training}.rs` | Game-agnostic Rayon-parallel Determinized Gumbel AlphaZero (Sequential Halving + completed-Q `v_mix`), exposed via thin PyO3 glue (`crates/engine-py`). |
+| **Entity Transformer** | `training/splendor/model.py` | 39 entity tokens (global, 12 board + 3 reserved cards, 5 nobles, self, 3 opponents + 9 opp-reserved, 5 colors) -> Pre-Norm Transformer + SwiGLU -> action-aligned heads + 4-seat value + game-end aux. Pure ONNX opset-17. |
+| **End-to-End Trainer** | `training/splendor/train.py` | Builds Rust PyO3 engine -> pure from-scratch self-play -> Replay Buffer -> supervised Transformer update -> milestone checkpoints, auto ONNX export & 4-layer benchmark. |
+| **Serving MCTS** | `crates/engine/mcts.rs` & `crates/server/bot.rs` | Pure-Rust `tract-onnx` + Rayon-parallel multi-world Determinized PUCT MCTS. |
 
 ---
 
@@ -38,24 +38,19 @@ cd training/splendor
 uv sync --python 3.13
 
 # Auto-detects hardware (CUDA -> 3m, MPS -> 1m); creates checkpoints/az_p{N}_{next_id}/:
-uv run python scripts/train_all.py 2
-uv run python scripts/train_all.py 4
+uv run python train.py 2
+uv run python train.py 4
 
 # Explicit model scale / hours / resume (macOS, Linux, Windows):
-uv run python scripts/train_all.py 2 1m --hours 2
-uv run python scripts/train_all.py 2 3m --hours 24
-uv run python scripts/train_all.py 2 8m --hours 24
-uv run python scripts/train_all.py 2 8m --resume             # resume latest id (az_p2_<latest>)
-uv run python scripts/train_all.py 2 8m --resume 2           # resume specific id (az_p2_2)
-uv run python scripts/train_all.py 2 8m --hours 12 --resume 1
-```
+uv run python train.py 2 1m --hours 2
+uv run python train.py 2 3m --hours 24
+uv run python train.py 2 8m --hours 24
+uv run python train.py 2 8m --resume             # resume latest id (az_p2_<latest>)
+uv run python train.py 2 8m --resume 2           # resume specific id (az_p2_2)
+uv run python train.py 2 8m --hours 12 --resume 1
 
-Individual steps:
-
-```bash
-uv run maturin develop --uv --release --manifest-path ../../crates/engine-py/Cargo.toml
-uv run python -m splendor_train.az_train --num-players 2 --profile 8m --hours 24
-uv run python -m splendor_train.export_onnx --checkpoint checkpoints/az_p2_1/best.pt
+# Manual ONNX export:
+uv run python export_onnx.py --checkpoint checkpoints/az_p2_1/best.pt
 ```
 
 ---
@@ -72,7 +67,7 @@ All evaluations use **Duplicate Deals** (identical shuffled deck rotated across 
 ```bash
 # Python 4-layer benchmark:
 cd training/splendor
-uv run python -m splendor_train.evaluate --checkpoint checkpoints/az_p2_1/best.pt --deals 50
+uv run python evaluate.py --checkpoint checkpoints/az_p2_1/best.pt --deals 50
 
 # Deployed Rust ONNX + parallel MCTS vs legacy PPO or HeuristicMCTS (from repo root):
 TEST_ONNX_MODEL=models/splendor_az_p2_3m.onnx BENCH_OPP=models/splendor_ppo_2.onnx \

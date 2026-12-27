@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use boardgame_engine::{ComputePool, GameRegistry};
+use boardgame_splendor::SplendorFactory;
 use boardgame_protocol::{
     ERR_AUTH, ERR_FULL, ERR_INVALID_REQ, ERR_LOCKED, ERR_NOT_FOUND, ERR_ROOM_STATE, ERR_VERSION,
     PROTOCOL_VERSION,
@@ -58,7 +59,8 @@ impl LobbyManager {
         compute: ComputePool,
         bot_catalog: BotCatalog,
     ) -> Arc<Self> {
-        let registry = GameRegistry::with_builtin_games();
+        let mut registry = GameRegistry::new();
+        registry.register(Arc::new(SplendorFactory));
         let factory = registry.get(default_game).expect("default game must be registered");
         let mut rooms = BTreeMap::new();
         for rid in 0..(default_rooms as u32) {

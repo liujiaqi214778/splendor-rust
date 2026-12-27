@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::base::RuleError;
+use boardgame_engine::RuleError;
 
 pub const NUM_COLORS: usize = 5;
 pub const DEFAULT_WINNING_SCORE: u32 = 15;
@@ -15,7 +15,7 @@ pub const MAX_TOKENS: u32 = 10;
 pub const COLOR_NAMES: [&str; NUM_COLORS] = ["white", "blue", "green", "red", "black"];
 pub const COLOR_CODES: [&str; NUM_COLORS] = ["W", "U", "G", "R", "B"];
 
-const EMBEDDED_CARDS_JSON: &str = include_str!("cards.json");
+const EMBEDDED_CARDS_JSON: &str = include_str!("../../../docs/assets/splendor/cards.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

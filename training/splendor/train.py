@@ -1,11 +1,17 @@
-"""Pure From-Scratch Gumbel AlphaZero Training for Splendor (2P / 3P / 4P).
+#!/usr/bin/env python3
+"""Cross-platform From-Scratch Gumbel AlphaZero training runner for Splendor (2P / 3P / 4P).
 
-Zero BC warm-start, zero teacher bots, zero reward shaping, zero PFSP hacks.
-Loop:
-  1. Batched Determinized Gumbel MCTS self-play in Rust (5! color symmetry).
-  2. Push completed game trajectories into a circular Replay Buffer.
-  3. Fit Entity Transformer on `(improved_policy, 4-seat terminal outcome, game-end aux)`.
-  4. Periodically checkpoint milestones, track Elo, and export `models/splendor_az_{N}.onnx`.
+End-to-end pipeline (build Rust PyO3 engine -> train Entity Transformer -> export ONNX -> 4-layer benchmark):
+  uv run python train.py 2                    # Auto profile (CUDA -> 3m, MPS -> 1m)
+  uv run python train.py 4                    # 4P specialist -> models/splendor_az_p4_<params>.onnx
+  uv run python train.py 2 1m                 # ~964k Transformer (Apple M5 16GB, default 2h)
+  uv run python train.py 2 3m                 # ~3m Transformer (GPU ~4GB VRAM, default 24h)
+  uv run python train.py 2 8m                 # ~8m Transformer (16GB GPU e.g. 5070 Ti, default 24h)
+  uv run python train.py 2 8m --resume        # Resume latest run id (checkpoints/az_p2_<latest>)
+  uv run python train.py 2 8m --resume 2      # Resume specific run id (checkpoints/az_p2_2)
+
+Environment overrides:
+  NUM_PLAYERS, PROFILE, HOURS, MAX_ITERS, NUM_ENVS, NUM_SIMS, RESUME (latest or <id>)
 """
 
 from __future__ import annotations
@@ -14,6 +20,10 @@ import argparse
 import contextlib
 import json
 import math
+import os
+import shutil
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,10 +33,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import splendor_engine_py as engine
-from splendor_train.evaluate import eval_vs_builtin, eval_vs_model
-from splendor_train.export_onnx import export_to_onnx
-from splendor_train.model import (
+from export_onnx import export_to_onnx
+from model import (
     ACTION_DIM,
     AUX_DIM,
     OBS_DIM,
@@ -39,6 +47,9 @@ from splendor_train.model import (
     save_checkpoint,
     select_device,
 )
+
+TRAIN_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TRAIN_DIR.parent.parent
 
 
 @dataclass(frozen=True)
@@ -196,9 +207,7 @@ def _train_autocast(device: torch.device):
 
 
 def _elo_delta_from_score(score: float, num_players: int) -> float:
-    """Convert multiplayer win+tie score relative to 1/N equal baseline into approximate Elo delta."""
     baseline = 1.0 / max(num_players, 2)
-    # Map score in [0, 1] into effective 2P win probability preserving 0.5 at baseline
     if score >= baseline:
         p = 0.5 + 0.5 * (score - baseline) / max(1.0 - baseline, 1e-6)
     else:
@@ -207,7 +216,31 @@ def _elo_delta_from_score(score: float, num_players: int) -> float:
     return 400.0 * math.log10(p / (1.0 - p))
 
 
-def run_az_train(
+def _build_rust_engine() -> None:
+    manifest = REPO_ROOT / "crates" / "engine-py" / "Cargo.toml"
+    env = os.environ.copy()
+    home = Path.home()
+    extra_bins = [str(p) for p in (home / ".cargo" / "bin", home / ".local" / "bin") if p.is_dir()]
+    if extra_bins:
+        cur = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(extra_bins + ([cur] if cur else []))
+
+    py_dir = Path(sys.executable).resolve().parent
+    maturin_cmd: list[str] | None = None
+    for name in ("maturin", "maturin.exe"):
+        candidate = py_dir / name
+        if candidate.is_file():
+            maturin_cmd = [str(candidate)]
+            break
+    if maturin_cmd is None:
+        found = shutil.which("maturin", path=env.get("PATH"))
+        maturin_cmd = [found] if found else ["uv", "run", "maturin"]
+
+    cmd = maturin_cmd + ["develop", "--uv", "--release", "--manifest-path", str(manifest)]
+    subprocess.run(cmd, cwd=str(TRAIN_DIR), env=env, check=True)
+
+
+def run_train(
     num_players: int = 2,
     profile_name: str = "auto",
     hours: float | None = None,
@@ -221,12 +254,46 @@ def run_az_train(
     train_steps_per_iter: int | None = None,
     eval_every_sec: float | None = None,
     eval_deals: int | None = None,
+    bench_deals: int = 50,
+    skip_build: bool = False,
+    skip_eval: bool = False,
     seed: int = 42,
     device_str: str = "auto",
 ) -> Path:
     device = select_device(device_str)
     resolved_profile = detect_hardware_profile(profile_name)
     prof = TRAIN_PROFILES[resolved_profile]
+
+    if output_dir is not None:
+        out_dir = Path(output_dir)
+        run_id = 0
+        is_resuming = resume is not None
+    else:
+        out_dir, run_id, is_resuming = resolve_run_dir(TRAIN_DIR / "checkpoints", num_players, resume)
+
+    preview_params = SplendorTransformer.from_preset(prof.model_preset).count_parameters()
+    onnx_path = Path(onnx_output or (REPO_ROOT / "models" / default_onnx_filename(num_players, preview_params)))
+
+    budget_tag = f" (hours={hours})" if hours is not None else f" (hours={prof.default_hours})"
+    if max_iters is not None:
+        budget_tag = f" (max_iters={max_iters})"
+    resume_tag = f" [resume id={run_id}]" if (is_resuming and run_id > 0) else (
+        f" [new run id={run_id}]" if run_id > 0 else ""
+    )
+
+    print(f"=== Splendor {num_players}P Gumbel AlphaZero (From Scratch) ===")
+    print(f"    Profile     : {resolved_profile}{budget_tag}{resume_tag}")
+    print(f"    Checkpoints : {out_dir}")
+    print(f"    ONNX Output : {onnx_path}")
+    print()
+
+    if not skip_build:
+        print("=== [1/4] Building Rust PyO3 Batched Gumbel MCTS Engine (release) ===")
+        _build_rust_engine()
+
+    # Import after maturin build so freshly compiled native extension is loaded
+    import splendor_engine_py as engine
+    from evaluate import eval_vs_builtin, eval_vs_model, run_benchmark
 
     target_hours = prof.default_hours if hours is None else hours
     target_secs = max(1.0, target_hours * 3600.0)
@@ -237,12 +304,6 @@ def run_az_train(
     steps_per_iter = train_steps_per_iter or prof.train_steps_per_iter
     eval_interval = prof.eval_every_sec if eval_every_sec is None else eval_every_sec
     n_eval_deals = eval_deals or prof.eval_deals
-
-    if output_dir is not None:
-        out_dir = Path(output_dir)
-        is_resuming = resume is not None
-    else:
-        out_dir, _run_id, is_resuming = resolve_run_dir("checkpoints", num_players, resume)
 
     milestone_dir = out_dir / "milestones"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -296,7 +357,7 @@ def run_az_train(
         model = SplendorTransformer.from_preset(prof.model_preset).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-2)
 
-    onnx_path = Path(onnx_output or (Path("../../models") / default_onnx_filename(num_players, model.count_parameters())))
+    onnx_path = Path(onnx_output or (REPO_ROOT / "models" / default_onnx_filename(num_players, model.count_parameters())))
 
     buf = ReplayBuffer(prof.buffer_capacity)
     sp_pool = engine.GumbelSelfPlayPool(
@@ -310,6 +371,7 @@ def run_az_train(
         seed=seed + iter_idx * 997,
     )
 
+    print(f"=== [2/4] Training Entity Transformer via Gumbel AlphaZero ({num_players}P) ===")
     print(
         f"[AZ-{num_players}P] profile={resolved_profile} device={device} "
         f"params={model.count_parameters():,} (d={model.d_model}, L={model.num_layers}) | "
@@ -319,7 +381,6 @@ def run_az_train(
 
     t_wall_start = time.perf_counter()
     last_eval_t = t_wall_start
-    total_evals_done = 0
 
     def _elapsed_total() -> float:
         return prior_elapsed + (time.perf_counter() - t_wall_start)
@@ -339,7 +400,8 @@ def run_az_train(
         nonlocal running_elo, best_elo, milestone_count, prev_milestone_path
         model.eval()
         r_strong = eval_vs_builtin(
-            model, "strong", num_deals=n_eval_deals, num_players=num_players, hero_sims=0, seed=30000 + tag_iter, device=device
+            model, "strong", num_deals=n_eval_deals, num_players=num_players,
+            hero_sims=0, seed=30000 + tag_iter, device=device,
         )
         strong_score = r_strong["win_rate"] + (1.0 / num_players) * r_strong["draw_rate"]
 
@@ -394,7 +456,6 @@ def run_az_train(
             )
             export_to_onnx(best_path, onnx_path)
 
-        # Save milestone snapshot (keep up to 16 milestones cleanly spaced)
         milestone_count += 1
         ms_path = milestone_dir / f"m{milestone_count:03d}_g{total_games}.pt"
         save_checkpoint(
@@ -422,7 +483,6 @@ def run_az_train(
             f"{' ★ BEST' if is_best else ''}"
         )
 
-    # Main pure self-play -> train loop
     while True:
         elapsed_now = _elapsed_total()
         if max_iters is not None and iter_idx >= max_iters:
@@ -462,7 +522,6 @@ def run_az_train(
                 iter_games += dg
                 iter_rounds += dr
 
-            # True out-of-sample value MSE on brand-new unseen games before training on them
             oos_v_mse = 0.0
             if oos_obs_chunks:
                 o_x = torch.from_numpy(np.concatenate(oos_obs_chunks)[:2048]).to(device)
@@ -473,7 +532,6 @@ def run_az_train(
 
         total_games += iter_games
         total_samples += collected
-        total_evals_done += iter_nn_evals
         t_sp = time.perf_counter() - t_iter
 
         # 2. Supervised Transformer Update on Replay Buffer
@@ -525,7 +583,6 @@ def run_az_train(
             f"ent={ent_sum/denom:.2f} lr={lr_now:.1e}"
         )
 
-        # Save resumable latest checkpoint periodically
         save_checkpoint(
             latest_path, model, num_players, stage="gumbel_az", profile=resolved_profile,
             iter=iter_idx, total_games=total_games, total_steps=total_samples,
@@ -539,7 +596,6 @@ def run_az_train(
             _run_checkpoint_eval(iter_idx, _elapsed_total())
             last_eval_t = time.perf_counter()
 
-    # Final evaluation + ONNX export
     _run_checkpoint_eval(iter_idx, _elapsed_total())
     if not best_path.exists():
         save_checkpoint(
@@ -547,41 +603,89 @@ def run_az_train(
             iter=iter_idx, total_games=total_games, total_steps=total_samples,
             elapsed_sec=round(_elapsed_total(), 1),
         )
-        export_to_onnx(best_path, onnx_path)
+
+    print(f"\n=== [3/4] Exporting Final ONNX Model -> {onnx_path} ===")
+    export_to_onnx(best_path, onnx_path)
 
     print(
         f"[AZ-{num_players}P] Completed {total_games:,} games ({total_samples:,} decisions) "
         f"in {_elapsed_total()/60:.1f} min -> {best_path} & {onnx_path}"
     )
+
+    if not skip_eval:
+        print(f"\n=== [4/4] Running 4-Layer Benchmark ({num_players}P) ===")
+        run_benchmark(best_path, num_players=num_players, deals=bench_deals, device_str=device_str)
+
     return best_path
 
 
+def _env_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    return int(raw) if raw else None
+
+
+def _env_float(name: str) -> float | None:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else None
+
+
+def _env_resume() -> str | None:
+    raw = os.environ.get("RESUME", "").strip()
+    if not raw or raw == "0":
+        return None
+    if raw.lower() in ("latest", "true"):
+        return "latest"
+    return raw
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(description="From-Scratch Gumbel AlphaZero Training for Splendor")
-    p.add_argument("--num-players", type=int, default=2, choices=[2, 3, 4])
-    p.add_argument("--profile", type=str, default="auto", choices=["auto", "1m", "3m", "8m"])
-    p.add_argument("--hours", type=float, default=None, help="Wall-clock budget in hours (overrides profile default)")
-    p.add_argument("--max-iters", type=int, default=None, help="Stop after N iterations (overrides --hours)")
-    p.add_argument("--output-dir", type=str, default=None)
-    p.add_argument("--onnx-output", type=str, default=None)
-    p.add_argument(
-        "--resume",
-        nargs="?",
-        const="latest",
-        default=None,
-        help="Resume latest run id (no value) or specific run id (e.g. --resume 2 -> checkpoints/az_p<N>_2)",
+    default_players = int(os.environ.get("NUM_PLAYERS", "2"))
+    default_profile = os.environ.get("PROFILE", "auto")
+
+    p = argparse.ArgumentParser(
+        description="End-to-end Splendor From-Scratch Gumbel AlphaZero training, ONNX export & 4-layer benchmark"
     )
-    p.add_argument("--num-envs", type=int, default=None)
-    p.add_argument("--num-sims", type=int, default=None)
+    p.add_argument(
+        "num_players",
+        nargs="?",
+        type=int,
+        default=default_players,
+        choices=[2, 3, 4],
+        help="Player count specialist (2, 3, or 4; default: 2)",
+    )
+    p.add_argument(
+        "profile",
+        nargs="?",
+        type=str,
+        default=default_profile,
+        choices=["auto", "1m", "3m", "8m"],
+        help="Model scale preset (auto, 1m, 3m, 8m; default: auto)",
+    )
+    p.add_argument("--hours", type=float, default=_env_float("HOURS"), help="Wall-clock budget in hours")
+    p.add_argument("--max-iters", type=int, default=_env_int("MAX_ITERS"), help="Stop after N iterations")
+    p.add_argument("--num-envs", type=int, default=_env_int("NUM_ENVS"), help="Override parallel self-play envs")
+    p.add_argument("--num-sims", type=int, default=_env_int("NUM_SIMS"), help="Override Gumbel MCTS sims/move")
     p.add_argument("--samples-per-iter", type=int, default=None)
     p.add_argument("--train-steps", type=int, default=None)
     p.add_argument("--eval-every-sec", type=float, default=None)
     p.add_argument("--eval-deals", type=int, default=None)
+    p.add_argument(
+        "--resume",
+        nargs="?",
+        const="latest",
+        default=_env_resume(),
+        help="Resume latest run id (no value) or specific run id (e.g. --resume 2 -> checkpoints/az_p<N>_2)",
+    )
+    p.add_argument("--deals", type=int, default=50, help="Duplicate deals for final 4-layer benchmark")
+    p.add_argument("--skip-build", action="store_true", help="Skip Rust PyO3 maturin build step")
+    p.add_argument("--skip-eval", action="store_true", help="Skip final 4-layer benchmark")
+    p.add_argument("--output-dir", type=str, default=None)
+    p.add_argument("--onnx-output", type=str, default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="auto")
     args = p.parse_args()
 
-    run_az_train(
+    run_train(
         num_players=args.num_players,
         profile_name=args.profile,
         hours=args.hours,
@@ -595,6 +699,9 @@ def main() -> None:
         train_steps_per_iter=args.train_steps,
         eval_every_sec=args.eval_every_sec,
         eval_deals=args.eval_deals,
+        bench_deals=args.deals,
+        skip_build=args.skip_build,
+        skip_eval=args.skip_eval,
         seed=args.seed,
         device_str=args.device,
     )

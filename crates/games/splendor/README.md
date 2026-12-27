@@ -2,7 +2,7 @@
 
 # Splendor — Rules, State Machine & Commands
 
-![Splendor Visual Reference](../../../../docs/assets/splendor_gui_concept.jpg)
+![Splendor Visual Reference](../../../docs/assets/splendor_gui_concept.jpg)
 
 ---
 
@@ -26,7 +26,7 @@
   - `DISCARD_GEMS`: if holding `> 10` tokens, discard down to 10.
   - `CHOOSE_NOBLE`: permanent bonuses (not tokens) checked for Noble visits (max 1/turn; auto-claimed if 1 qualifies, player chooses if `>= 2`).
 
-![Splendor Turn State Machine](../../../../docs/assets/splendor_turn_flow.svg)
+![Splendor Turn State Machine](../../../docs/assets/splendor_turn_flow.svg)
 
 ---
 
@@ -57,8 +57,10 @@ Pre-game room settings: `set timeout <sec|off>` · `set target_score <5-30>`.
 
 | File | Responsibility |
 | :--- | :--- |
-| [`cards.json`](cards.json) | Embedded 90 official cards (40/30/20) & 10 Nobles |
+| [`cards.json`](../../../docs/assets/splendor/cards.json) | Embedded 90 official cards (40/30/20) & 10 Nobles |
 | [`models.rs`](models.rs) | `Card`, `Noble`, `PlayerState`, `SplendorState`, `SplendorMove`, `compute_payment` |
 | [`rules.rs`](rules.rs) | Single-source-of-truth pure rules (`apply_move`) & 72-action `legal_mask_with_perm` |
-| [`mod.rs`](mod.rs) | `SplendorFactory` & `SplendorMatch` (`GameMatch` JSON adapter, events, view redaction) |
-| [`ai.rs`](ai.rs) | 541-dim encoder, 72-action table, 5! color symmetry, payoffs, heuristics, `NeuralState` |
+| [`lib.rs`](lib.rs) | `SplendorFactory` & `SplendorMatch` (`GameMatch` JSON adapter, events, view redaction) |
+| [`encoding.rs`](encoding.rs) | 541-dim encoder, 72-action table, 5! color symmetry, payoffs, `determinize`, `NeuralState` |
+| [`bots.rs`](bots.rs) | Built-in 0-ply, 1-ply, and Heuristic-MCTS baselines |
+| [`training.rs`](training.rs) | `SearchState` & `TrainingGame` bindings for generic Gumbel AlphaZero |

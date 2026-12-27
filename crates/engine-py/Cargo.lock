@@ -21,6 +21,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boardgame-splendor"
+version = "0.1.0"
+dependencies = [
+ "boardgame-engine",
+ "rand",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -464,6 +474,7 @@ name = "splendor-engine-py"
 version = "0.1.0"
 dependencies = [
  "boardgame-engine",
+ "boardgame-splendor",
  "numpy",
  "pyo3",
 ]

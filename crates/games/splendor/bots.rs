@@ -6,16 +6,17 @@
 use rand::RngCore;
 use serde_json::Value;
 
-use crate::base::{NeuralState, RuleError};
-use crate::mcts::{LeafValue, MctsConfig, relative_seat_values, run_determinized_mcts};
-use crate::splendor::encoding::{
+use boardgame_engine::{
+    LeafValue, MctsConfig, NeuralState, RuleError, relative_seat_values, run_determinized_mcts,
+};
+use crate::encoding::{
     ACTION_BUY_RESERVED_START, ACTION_CHOOSE_NOBLE_START, ACTION_DIM, ACTION_DISCARD_COLOR_START,
     ACTION_DISCARD_GOLD, ACTION_PASS, ACTION_RESERVE_BLIND_START, ACTION_TAKE_1_START,
     ACTION_TAKE_2_DIFF_START, ACTION_TAKE_2_SAME_START, ACTION_TAKE_3_DIFF_START, IDENTITY_PERM,
     MAX_PLAYERS, PAIRS, TRIPLES, action_id_to_json, apply_action_id, determinize_by_idx,
     terminal_values,
 };
-use crate::splendor::models::{Card, MAX_TOKENS, NUM_COLORS, PlayerState, SplendorState, TurnPhase};
+use crate::models::{Card, MAX_TOKENS, NUM_COLORS, PlayerState, SplendorState, TurnPhase};
 
 /// Fast 0-ply rule heuristic returning a legal action ID `0..72` for the current actor.
 pub fn heuristic_action_id(state: &SplendorState) -> usize {

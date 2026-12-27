@@ -5,17 +5,15 @@ use std::collections::BTreeMap;
 use rand::prelude::IndexedRandom;
 use rand::rngs::StdRng;
 
-use crate::base::RuleError;
-use crate::gumbel_mcts::SearchState;
-use crate::splendor::SplendorMatch;
-use crate::splendor::bots::{heuristic_action_id, heuristic_mcts_action_id, strong_heuristic_action_id};
-use crate::splendor::encoding::{
+use boardgame_engine::{RuleError, SearchState, TrainingGame};
+use crate::SplendorMatch;
+use crate::bots::{heuristic_action_id, heuristic_mcts_action_id, strong_heuristic_action_id};
+use crate::encoding::{
     ACTION_DIM, ACTION_PASS, AUX_DIM, IDENTITY_PERM, MAX_PLAYERS, OBS_DIM, apply_action_id,
     determinize_by_idx, encode_observation_by_idx, permute_action_id, random_color_perm,
     terminal_values,
 };
-use crate::splendor::models::SplendorState;
-use crate::training::TrainingGame;
+use crate::models::SplendorState;
 
 const HEURISTIC_MCTS_SIMS: usize = 128;
 

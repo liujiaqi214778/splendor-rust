@@ -477,6 +477,7 @@ version = "0.1.0"
 dependencies = [
  "boardgame-engine",
  "boardgame-protocol",
+ "boardgame-splendor",
  "clap",
  "futures",
  "rand 0.9.5",
@@ -487,6 +488,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tract-onnx",
+]
+
+[[package]]
+name = "boardgame-splendor"
+version = "0.1.0"
+dependencies = [
+ "boardgame-engine",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

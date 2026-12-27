@@ -1,19 +1,19 @@
-[English](README.md) | **简体中文**
+[English](../README.md) | **简体中文**
 
 # Splendor Rust
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](../Cargo.toml)
 [![Protocol](https://img.shields.io/badge/Protocol-TCP%2FJSON%20v2.0-green.svg)](PROTOCOL.md)
-[![AI](https://img.shields.io/badge/AI-Gumbel%20AlphaZero%20%2B%20Transformer%20%2B%20ONNX-purple.svg)](training/splendor/README.md)
+[![AI](https://img.shields.io/badge/AI-Gumbel%20AlphaZero%20%2B%20Transformer%20%2B%20ONNX-purple.svg)](../training/splendor/README.md)
 
 基于 **Rust（Tokio + Rayon + `tract-onnx`）** 与 **PyTorch** 构建的简洁联机桌游框架与强化学习实验项目，聚焦三个核心主题：
 
 1. **异步服务端框架（`crates/server`）**：完全游戏无关的 TCP/JSON 服务端、房间级 `Mutex` 隔离、无阻塞写队列、回合计时器、观战/座位管理与无锁 Bot 调度。
-2. **纯逻辑游戏引擎（`crates/engine`）**：纯同步 `GameMatch` / `GameFactory` Trait、完整官方 2–4 人 **《璀璨宝石》** 规则与暗牌脱敏、以及通用 **Determinized PUCT MCTS**（`mcts.rs`）。
-3. **强化学习训练与推理（`crates/engine-py`、`training/splendor/`）**：训练/推理共用同一份 Rust 特征编码（541 维观测、72 动作、5! 颜色对称）、PyO3 批量 **Determinized Gumbel AlphaZero** 从零自博弈与 **Entity Transformer**，导出 ONNX 后由纯 Rust `tract-onnx` + 并行 MCTS 推理。
+2. **纯逻辑游戏引擎与游戏库（`crates/engine`、`crates/games/splendor`）**：纯同步 `GameMatch` / `GameFactory` Trait、通用 **Determinized PUCT & Gumbel MCTS**（`mcts.rs`、`gumbel_mcts.rs`），以及独立的官方 2–4 人 **《璀璨宝石》** crate。
+3. **强化学习训练与推理（`crates/engine-py`、`training/splendor/`）**：训练/推理共用同一份 Rust 特征编码（541 维观测、72 动作、5! 颜色对称）、极简 PyO3 胶水层驱动批量 **Determinized Gumbel AlphaZero** 从零自博弈与 **Entity Transformer**，导出 ONNX 后由纯 Rust `tract-onnx` + 并行 MCTS 推理。
 
-![Architecture](docs/assets/architecture.svg)
+![Architecture](assets/architecture.svg)
 
 ---
 
@@ -22,11 +22,11 @@
 | 文档 | 内容 |
 |---|---|
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | 服务端架构、并发模型、`GameMatch` / `NeuralState` 接口与无锁 Bot 管线 |
-| **[《璀璨宝石》指南](crates/engine/src/splendor/README.zh-CN.md)**（[English](crates/engine/src/splendor/README.md)） | 官方规则、回合状态机与对局命令 |
-| **[AI 训练与 MCTS](training/splendor/README.md)** | 从零自博弈 Gumbel AlphaZero、Entity Transformer（`1m` / `3m` / `8m`）、ONNX 导出与四层基准 |
+| **[《璀璨宝石》指南](../crates/games/splendor/README.zh-CN.md)**（[English](../crates/games/splendor/README.md)） | 官方规则、回合状态机与对局命令 |
+| **[AI 训练与 MCTS](../training/splendor/README.md)** | 从零自博弈 Gumbel AlphaZero、Entity Transformer（`1m` / `3m` / `8m`）、ONNX 导出与四层基准 |
 | **[ADDING_A_GAME.md](ADDING_A_GAME.md)** | 接入新游戏的极简清单（规则 + 可选 ONNX/MCTS） |
 | **[PROTOCOL.md](PROTOCOL.md)** · **[cli-cmd.md](cli-cmd.md)** | v2.0 通信协议、服务端参数、管理员控制台与客户端命令 |
-| **[Ollama 指南](LLM/Ollama/README.md)** · **[MCP 指南](client-py/MCP_README.md)** | 本地 Ollama 大模型 Bot 与桌面 AI Agent（MCP）接入 |
+| **[Ollama 指南](../LLM/Ollama/README.md)** · **[MCP 指南](../client-py/MCP_README.md)** | 本地 Ollama 大模型 Bot 与桌面 AI Agent（MCP）接入 |
 
 ---
 
@@ -73,4 +73,4 @@ cargo build -p boardgame-server && cd client-py && uv run pytest -v
 
 ## License
 
-**[MIT License](LICENSE)**。本项目为非官方学习实现，*Splendor（璀璨宝石）* 商标归 Space Cowboys / Asmodee 所有。
+**[MIT License](../LICENSE)**。本项目为非官方学习实现，*Splendor（璀璨宝石）* 商标归 Space Cowboys / Asmodee 所有。

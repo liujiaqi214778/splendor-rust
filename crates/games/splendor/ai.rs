@@ -1,8 +1,8 @@
 //! Facade re-exporting Splendor AI encoding (`encoding.rs`) and built-in bots (`bots.rs`).
 
-pub use crate::mcts::{LeafValue, MctsConfig, relative_seat_values};
-pub use crate::splendor::bots::*;
-pub use crate::splendor::encoding::*;
+pub use boardgame_engine::{LeafValue, MctsConfig, relative_seat_values};
+pub use crate::bots::*;
+pub use crate::encoding::*;
 
 #[cfg(test)]
 mod tests {
@@ -13,10 +13,9 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     use super::*;
-    use crate::base::GameMatch;
-    use crate::mcts::run_determinized_mcts;
-    use crate::splendor::models::{Card, MAX_TOKENS, NUM_COLORS, SplendorState, TurnPhase};
-    use crate::splendor::SplendorMatch;
+    use boardgame_engine::{GameMatch, run_determinized_mcts};
+    use crate::SplendorMatch;
+    use crate::models::{Card, MAX_TOKENS, NUM_COLORS, SplendorState, TurnPhase};
 
     fn make_match(seed: u64, n: usize) -> SplendorMatch {
         let players: Vec<String> = (0..n).map(|i| format!("p{i}")).collect();

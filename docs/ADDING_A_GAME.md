@@ -6,17 +6,17 @@ Lobby, rooms, spectators, turn timers, chat, `ComputePool`, and all server bots 
 
 ## Checklist
 
-1. **Engine (`crates/engine/src/<game>/`)**: Implement `GameMatch` and `GameFactory`.
-2. **Register (`crates/engine/src/registry.rs`)**: Register the factory in `GameRegistry::with_builtin_games()`.
-3. **Optional Neural+MCTS**: Implement `NeuralState` and return `Some(...)` from `GameMatch::neural_state()`.
-4. **Optional Client UI**: Add board rendering & command parsing in `crates/client-rs` and/or `client-py/client/`.
+1. **Game Crate (`crates/games/<game>/`)**: Implement `GameMatch` and `GameFactory` (put static assets in `docs/assets/<game>/`).
+2. **Register (`crates/server/lobby.rs`)**: Add the game crate dependency and register its factory in `LobbyManager::new()`.
+3. **Optional Neural+MCTS**: Implement `NeuralState` (and `SearchState` + `TrainingGame` for Gumbel AlphaZero) and return `Some(...)` from `GameMatch::neural_state()`.
+4. **Optional Client UI**: Add board rendering & command parsing in `crates/client-rs/<game>_cli.rs` and/or `client-py/client/`.
 5. **Tests**: Verify every `legal_actions()` entry succeeds, hidden info is redacted, and timeout/forfeit work cleanly.
 
 ---
 
 ## 1. Implement `GameMatch` & `GameFactory`
 
-See [crates/engine/src/base.rs](crates/engine/src/base.rs) and [crates/engine/src/splendor/](crates/engine/src/splendor/) for a complete reference.
+See [crates/engine/base.rs](../crates/engine/base.rs) and [crates/games/splendor/](../crates/games/splendor/) for a complete reference.
 
 ### Core `GameMatch` Methods
 
@@ -80,10 +80,10 @@ impl GameFactory for MyGameFactory {
 
 ## 2. Register the Game
 
-In [crates/engine/src/registry.rs](crates/engine/src/registry.rs):
+In [crates/server/lobby.rs](../crates/server/lobby.rs):
 
 ```rust
-reg.register(Arc::new(crate::my_game::MyGameFactory));
+registry.register(Arc::new(boardgame_my_game::MyGameFactory));
 ```
 
 Clients can immediately run `create MyGame`, `set <k> <v>`, and `bot add <id|name>`.

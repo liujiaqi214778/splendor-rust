@@ -6,9 +6,11 @@ license = "MIT"
 
 [lib]
 name = "splendor_engine_py"
+path = "lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
 boardgame-engine = { path = "../engine" }
+boardgame-splendor = { path = "../games/splendor" }
 numpy = "0.24"
 pyo3 = { version = "0.24", features = ["extension-module"] }

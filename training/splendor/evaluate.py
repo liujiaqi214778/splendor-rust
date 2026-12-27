@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 import splendor_engine_py as engine
-from splendor_train.model import (
+from model import (
     SplendorTransformer,
     default_onnx_filename,
     load_checkpoint,

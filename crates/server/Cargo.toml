@@ -4,13 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "lib.rs"
+
 [[bin]]
 name = "boardgame-server"
-path = "src/main.rs"
+path = "main.rs"
 
 [dependencies]
 boardgame-engine = { path = "../engine" }
 boardgame-protocol = { path = "../protocol" }
+boardgame-splendor = { path = "../games/splendor" }
 clap.workspace = true
 futures.workspace = true
 rand.workspace = true

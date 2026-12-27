@@ -9,7 +9,7 @@ from pathlib import Path
 import onnx
 import torch
 
-from splendor_train.model import OnnxExportWrapper, default_onnx_filename, load_checkpoint
+from model import OnnxExportWrapper, default_onnx_filename, load_checkpoint
 
 
 def export_to_onnx(

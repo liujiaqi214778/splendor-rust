@@ -3,7 +3,7 @@
 //!
 //! All game rules, encoders, MCTS algorithms, and Rayon parallelism live in `crates/engine`.
 
-use boardgame_engine::splendor::training::SplendorTrainingGame;
+use boardgame_splendor::training::SplendorTrainingGame;
 use boardgame_engine::{
     BatchedEvalEngine, GumbelConfig, GumbelSelfPlayEngine, MAX_SEATS, TrainingGame,
     benchmark_builtins as engine_benchmark_builtins,

@@ -8,9 +8,8 @@ use rand::seq::SliceRandom;
 use rand::{Rng, RngCore};
 use serde_json::{Value, json};
 
-use crate::base::{NeuralState, RuleError};
-use crate::mcts::MAX_SEATS;
-use crate::splendor::models::{
+use boardgame_engine::{MAX_SEATS, NeuralState, RuleError};
+use crate::models::{
     COLOR_CODES, Card, MAX_RESERVED, MAX_TOKENS, NUM_COLORS, PlayerState, SplendorMove,
     SplendorState, TurnPhase, compute_payment, parse_gem_color,
 };

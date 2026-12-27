@@ -1,16 +1,17 @@
 # Architecture (`splendor-rust`)
 
-> Related docs: **[ADDING_A_GAME.md](ADDING_A_GAME.md)** · **[PROTOCOL.md](PROTOCOL.md)** · **[AI Training & MCTS](training/splendor/README.md)**
+> Related docs: **[ADDING_A_GAME.md](ADDING_A_GAME.md)** · **[PROTOCOL.md](PROTOCOL.md)** · **[AI Training & MCTS](../training/splendor/README.md)**
 
 ## 1. System Overview
 
-The codebase enforces a strict three-crate separation:
+The codebase enforces a strict crate separation:
 
 - **`crates/protocol`**: 4-byte length-prefixed UTF-8 JSON framing (`req` / `res` / `evt`).
-- **`crates/engine`**: Pure, synchronous game rules (`GameMatch` / `GameFactory`), a game-agnostic Determinized PUCT MCTS (`mcts.rs`), and an isolated Rayon `ComputePool`. Zero networking or Tokio TCP code.
-- **`crates/server`**: 100% game-agnostic Tokio async server (`LobbyManager`, per-room `Room`, `ClientHandle`, `BotCatalog`, `BotAgent`). Never imports game-specific types.
+- **`crates/engine`**: Pure, 100% game-agnostic engine traits (`GameMatch` / `GameFactory` / `NeuralState` / `SearchState` / `TrainingGame`), Determinized PUCT & Gumbel MCTS (`mcts.rs`, `gumbel_mcts.rs`, `training.rs`), and isolated Rayon `ComputePool`.
+- **`crates/games/<game>`**: Standalone game rule & AI crates (e.g., `crates/games/splendor`), with static assets under `docs/assets/<game>/`.
+- **`crates/server`**: Game-agnostic Tokio async server (`LobbyManager`, per-room `Room`, `ClientHandle`, `BotCatalog`, `BotAgent`), registering built-in game factories in `lobby.rs`.
 
-![System Architecture](docs/assets/architecture.svg)
+![System Architecture](assets/architecture.svg)
 
 ---
 
@@ -18,15 +19,15 @@ The codebase enforces a strict three-crate separation:
 
 | Mechanism | File | Why |
 |---|---|---|
-| **Per-Room `Mutex`** | `crates/server/src/room.rs` | Each `Room` owns an isolated `tokio::sync::Mutex`. Match updates in Room A never block the lobby or Room B. |
-| **Non-Blocking Outbound Queue** | `crates/server/src/session.rs` | Each TCP connection splits into reader/writer tasks; broadcasts enqueue to `mpsc::UnboundedSender` so slow sockets never stall room locks. |
-| **Synchronous Rule Engine** | `crates/engine/src/base.rs` | `GameMatch::apply_action` is pure and synchronous (µs-level), so room locks are never held across `.await`. |
-| **Dedicated `ComputePool`** | `crates/engine/src/compute.rs` | Heavy CPU work (ONNX + MCTS) runs via `compute.spawn_cpu(...)` on an isolated Rayon thread pool, keeping Tokio IO responsive. |
-| **Generation-Guarded Tasks** | `crates/server/src/room.rs` | Turn timers (`timer_gen`) and bot tasks (`bot_gen`) validate generation numbers on completion, preventing stale actions after timeouts, leaves, or `auto off`. |
+| **Per-Room `Mutex`** | `crates/server/room.rs` | Each `Room` owns an isolated `tokio::sync::Mutex`. Match updates in Room A never block the lobby or Room B. |
+| **Non-Blocking Outbound Queue** | `crates/server/session.rs` | Each TCP connection splits into reader/writer tasks; broadcasts enqueue to `mpsc::UnboundedSender` so slow sockets never stall room locks. |
+| **Synchronous Rule Engine** | `crates/engine/base.rs` | `GameMatch::apply_action` is pure and synchronous (µs-level), so room locks are never held across `.await`. |
+| **Dedicated `ComputePool`** | `crates/engine/compute.rs` | Heavy CPU work (ONNX + MCTS) runs via `compute.spawn_cpu(...)` on an isolated Rayon thread pool, keeping Tokio IO responsive. |
+| **Generation-Guarded Tasks** | `crates/server/room.rs` | Turn timers (`timer_gen`) and bot tasks (`bot_gen`) validate generation numbers on completion, preventing stale actions after timeouts, leaves, or `auto off`. |
 
 ---
 
-## 3. Framework-to-Engine API (`crates/engine/src/base.rs`)
+## 3. Framework-to-Engine API (`crates/engine/base.rs`)
 
 The engine exposes three small traits:
 
@@ -39,9 +40,9 @@ The engine exposes three small traits:
 
 ---
 
-## 4. Game-Agnostic Bot Pipeline (`crates/server/src/bot.rs`)
+## 4. Game-Agnostic Bot Pipeline (`crates/server/bot.rs`)
 
-![Bot Pipeline](docs/assets/bot_pipeline.svg)
+![Bot Pipeline](assets/bot_pipeline.svg)
 
 - **`BotCatalog`** scans built-in `0: heuristic`, local `models/*.onnx` (caching `Arc<OnnxMctsBot>` per file), and Ollama `GET /api/tags`. Client-facing `bot.list` returns only `{id, name, description}` — backend status is admin-only (`report b`).
 - **`HeuristicBot`**: Uses `GameMatch::heuristic_pick`. Serves as `id=0` and universal error fallback.
@@ -52,7 +53,7 @@ The engine exposes three small traits:
 
 ---
 
-## 5. Admin Console (`crates/server/src/lib.rs`)
+## 5. Admin Console (`crates/server/lib.rs`)
 
 Available interactively on the server TTY:
 - `report [-h | p | b | r | a]` — players, bots (ONNX + Ollama status), rooms, or full summary

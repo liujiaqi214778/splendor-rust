@@ -6,7 +6,6 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::base::GameFactory;
-use crate::splendor::SplendorFactory;
 
 #[derive(Clone, Default)]
 pub struct GameRegistry {
@@ -15,10 +14,8 @@ pub struct GameRegistry {
 }
 
 impl GameRegistry {
-    pub fn with_builtin_games() -> Self {
-        let mut reg = Self::default();
-        reg.register(Arc::new(SplendorFactory));
-        reg
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn register(&mut self, factory: Arc<dyn GameFactory>) {

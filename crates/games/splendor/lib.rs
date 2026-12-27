@@ -22,7 +22,7 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use serde_json::{Value, json};
 
-use crate::base::{DomainEvent, GameFactory, GameMatch, LegalAction, NeuralState, RuleError};
+use boardgame_engine::{DomainEvent, GameFactory, GameMatch, LegalAction, NeuralState, RuleError};
 use ai::{
     ACTION_BUY_RESERVED_START, ACTION_CHOOSE_NOBLE_START, ACTION_DIM, ACTION_DISCARD_COLOR_START,
     ACTION_RESERVE_BLIND_START, ACTION_RESERVE_BOARD_START, ACTION_TAKE_1_START,

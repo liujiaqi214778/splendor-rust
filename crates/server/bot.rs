@@ -916,8 +916,8 @@ pub fn make_bot_seat_name(model_name: &str, existing_names: &[String]) -> String
 #[cfg(test)]
 mod onnx_tests {
     use super::*;
-    use boardgame_engine::splendor::SplendorMatch;
-    use boardgame_engine::splendor::ai::{
+    use boardgame_splendor::SplendorMatch;
+    use boardgame_splendor::ai::{
         ACTION_DIM, apply_action_id, encode_observation, heuristic_action_id,
         heuristic_mcts_action_id, legal_action_mask, strong_heuristic_action_id, terminal_values,
     };

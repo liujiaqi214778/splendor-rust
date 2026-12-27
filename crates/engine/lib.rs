@@ -6,7 +6,6 @@ pub mod compute;
 pub mod gumbel_mcts;
 pub mod mcts;
 pub mod registry;
-pub mod splendor;
 pub mod training;
 
 pub use base::{DomainEvent, GameFactory, GameMatch, LegalAction, NeuralState, RuleError};
