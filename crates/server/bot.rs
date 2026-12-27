@@ -422,11 +422,11 @@ impl OnnxMctsBot {
             .and_then(|f| f.shape.as_concrete().and_then(|d| d.last().copied()))
             .ok_or_else(|| format!("cannot determine action_dim for '{}'", path.display()))?;
 
-        // Split total simulation budget cleanly across determinized worlds so every world
-        // gets >= 16 sims for full Gumbel Sequential Halving.
-        let num_determinizations = if mcts_sims >= 64 {
+        // Ensure every determinized world gets >= 32 deep simulations so Gumbel Sequential
+        // Halving builds real multi-ply lookahead rather than shallow 1-visit noise.
+        let num_determinizations = if mcts_sims >= 128 {
             4
-        } else if mcts_sims >= 32 {
+        } else if mcts_sims >= 64 {
             2
         } else {
             1
@@ -435,9 +435,9 @@ impl OnnxMctsBot {
         let gumbel_config = GumbelConfig {
             num_sims: mcts_sims,
             max_considered: if mcts_sims >= 128 {
-                12
-            } else if mcts_sims >= 16 {
                 8
+            } else if mcts_sims >= 32 {
+                6
             } else {
                 4
             },

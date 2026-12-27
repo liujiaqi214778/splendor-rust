@@ -295,6 +295,12 @@ impl<S: SearchState> GumbelTree<S> {
         }
     }
 
+    /// Return root `(legal_actions, centered_logits, visits, value_sum)` for multi-world aggregation.
+    pub fn root_stats(&self) -> Option<(&[usize], &[f32], &[u32], &[f32])> {
+        let root = self.nodes.first()?;
+        Some((&root.legal, &root.logits, &root.visits, &root.value_sum))
+    }
+
     /// Feed neural eval `(logits, rel_vals)` and advance until either another leaf observation
     /// is needed (`Ok(obs)`) or the move search completes (`Err(SearchOutcome)`).
     pub fn feed_eval(
@@ -621,9 +627,16 @@ where
     let world_cfgs: Vec<GumbelConfig> = (0..k_worlds)
         .map(|w| {
             let sims_w = base_sims + usize::from(w < rem_sims);
+            let m_cap = if sims_w >= 48 {
+                cfg.max_considered
+            } else if sims_w >= 24 {
+                cfg.max_considered.min(6)
+            } else {
+                cfg.max_considered.min(4)
+            };
             GumbelConfig {
                 num_sims: sims_w,
-                max_considered: cfg.max_considered.min(sims_w.max(2)),
+                max_considered: m_cap.min(sims_w.max(2)),
                 ..cfg
             }
         })
@@ -634,7 +647,7 @@ where
         (0..k_worlds).map(|_| GumbelTree::new()).collect();
     let mut active: Vec<usize> = Vec::with_capacity(k_worlds);
     let mut pending_obs: Vec<Vec<f32>> = vec![Vec::new(); k_worlds];
-    let mut agg_pi = vec![0.0f32; action_dim];
+    let mut world_winners: Vec<Option<usize>> = vec![None; k_worlds];
 
     // Seed each determinized world with the shared root evaluation.
     for (w, tree) in trees.iter_mut().enumerate() {
@@ -645,9 +658,7 @@ where
                 active.push(w);
             }
             Err(outcome) => {
-                for (dst, &src) in agg_pi.iter_mut().zip(outcome.improved_pi.iter()) {
-                    *dst += src;
-                }
+                world_winners[w] = Some(outcome.action_id);
             }
         }
     }
@@ -680,19 +691,77 @@ where
                     next_active.push(w);
                 }
                 Err(outcome) => {
-                    for (dst, &src) in agg_pi.iter_mut().zip(outcome.improved_pi.iter()) {
-                        *dst += src;
-                    }
+                    world_winners[w] = Some(outcome.action_id);
                 }
             }
         }
         std::mem::swap(&mut active, &mut next_active);
     }
 
-    legal
+    // Single world: exact Sequential Halving finalist (identical to `training.rs` & ICLR 2022 Alg. 1).
+    if k_worlds == 1 {
+        return world_winners[0].unwrap_or(legal[0]);
+    }
+
+    // Multi-world: pool visits & Q-values across worlds, restricted strictly to surviving
+    // multi-visited finalists (prevents 1-visit eliminated noise from overriding the winner).
+    let mut pooled_visits = vec![0u32; action_dim];
+    let mut pooled_val_sum = vec![0.0f32; action_dim];
+    let mut centered_logits = vec![f32::NEG_INFINITY; action_dim];
+    let mut finalist_votes = vec![0u32; action_dim];
+
+    for (w, tree) in trees.iter().enumerate() {
+        if let Some(act) = world_winners[w]
+            && act < action_dim
+        {
+            finalist_votes[act] += 1;
+        }
+        if let Some((t_legal, t_logits, t_visits, t_vsum)) = tree.root_stats() {
+            for (((&act, &lg), &vis), &vs) in t_legal
+                .iter()
+                .zip(t_logits.iter())
+                .zip(t_visits.iter())
+                .zip(t_vsum.iter())
+            {
+                if act < action_dim {
+                    centered_logits[act] = lg;
+                    pooled_visits[act] += vis;
+                    pooled_val_sum[act] += vs;
+                }
+            }
+        }
+    }
+
+    let max_vis = pooled_visits.iter().copied().max().unwrap_or(0);
+    let min_cand_vis = (max_vis / 2).max(1);
+    let candidates: Vec<usize> = legal
         .iter()
         .copied()
-        .max_by(|&a, &b| agg_pi[a].total_cmp(&agg_pi[b]))
+        .filter(|&a| finalist_votes[a] > 0 || pooled_visits[a] >= min_cand_vis)
+        .collect();
+    let cand_slice = if candidates.is_empty() { &legal } else { &candidates };
+
+    let avg_max_v = (max_vis as f32) / (k_worlds as f32);
+    let scale = (cfg.c_visit + avg_max_v) * cfg.c_scale;
+
+    cand_slice
+        .iter()
+        .copied()
+        .max_by(|&a, &b| {
+            let qa = if pooled_visits[a] > 0 {
+                0.5 * ((pooled_val_sum[a] / pooled_visits[a] as f32).clamp(-1.0, 1.0) + 1.0)
+            } else {
+                0.5
+            };
+            let qb = if pooled_visits[b] > 0 {
+                0.5 * ((pooled_val_sum[b] / pooled_visits[b] as f32).clamp(-1.0, 1.0) + 1.0)
+            } else {
+                0.5
+            };
+            let sa = centered_logits[a] + scale * qa;
+            let sb = centered_logits[b] + scale * qb;
+            sa.total_cmp(&sb)
+        })
         .unwrap_or(legal[0])
 }
 
