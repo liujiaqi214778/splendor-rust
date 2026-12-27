@@ -27,7 +27,7 @@ def export_to_onnx(
     wrapper = OnnxExportWrapper(core).eval()
     dummy_obs = torch.randn(1, core.obs_dim, dtype=torch.float32)
 
-    # Static batch=1 maximizes graph optimization in pure-Rust `tract-onnx`
+    # Dynamic batch axis lets `tract-onnx` specialize both [1, obs_dim] and [K, obs_dim] GEMM plans
     torch.onnx.export(
         wrapper,
         (dummy_obs,),
@@ -37,6 +37,7 @@ def export_to_onnx(
         do_constant_folding=True,
         input_names=["obs"],
         output_names=["logits", "value"],
+        dynamic_axes={"obs": {0: "batch"}, "logits": {0: "batch"}, "value": {0: "batch"}},
         dynamo=False,
     )
     onnx.checker.check_model(onnx.load(str(out_path)))

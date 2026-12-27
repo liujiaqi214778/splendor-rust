@@ -59,7 +59,7 @@ impl GumbelSelfPlayPool {
 
     fn current_obs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f32>> {
         let n = self.inner.num_envs();
-        let flat = self.inner.current_obs_flat();
+        let flat = py.allow_threads(|| self.inner.current_obs_flat());
         Array2::from_shape_vec((n, G::OBS_DIM), flat).unwrap().into_pyarray(py)
     }
 

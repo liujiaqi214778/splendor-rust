@@ -17,6 +17,7 @@ Environment overrides:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
 import json
 import math
@@ -70,11 +71,11 @@ class TrainProfile:
 
 
 TRAIN_PROFILES: dict[str, TrainProfile] = {
-    # ~0.96M Entity Transformer — Apple M5 16GB MPS (~2h), replay ratio = 1.25x
+    # ~0.96M Entity Transformer — Apple M5 16GB MPS (~2h), 2x128 double-buffered, replay ratio = 1.25x
     "1m": TrainProfile(
         model_preset="1m",
         default_hours=2.0,
-        num_envs=128,
+        num_envs=256,
         num_sims=24,
         max_considered=8,
         buffer_capacity=300_000,
@@ -86,11 +87,11 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
         eval_every_sec=900.0,
         eval_deals=40,
     ),
-    # ~3.00M Entity Transformer — GPU (~4 GB VRAM), deeper 64-sim search, replay ratio = 1.33x
+    # ~3.00M Entity Transformer — GPU (~4 GB VRAM), 2x512 double-buffered, replay ratio = 1.33x
     "3m": TrainProfile(
         model_preset="3m",
         default_hours=24.0,
-        num_envs=512,
+        num_envs=1024,
         num_sims=64,
         max_considered=8,
         buffer_capacity=1_000_000,
@@ -102,11 +103,11 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
         eval_every_sec=1800.0,
         eval_deals=64,
     ),
-    # ~8.1M Entity Transformer — 16GB GPU (RTX 5070 Ti / 4070 Ti), 64-sim search, replay ratio = 1.50x
+    # ~8.1M Entity Transformer — 16GB GPU (RTX 5070 Ti / 4070 Ti), 2x512 double-buffered, replay ratio = 1.50x
     "8m": TrainProfile(
         model_preset="8m",
         default_hours=24.0,
-        num_envs=512,
+        num_envs=1024,
         num_sims=64,
         max_considered=8,
         buffer_capacity=1_500_000,
@@ -359,23 +360,81 @@ def run_train(
 
     onnx_path = Path(onnx_output or (REPO_ROOT / "models" / default_onnx_filename(num_players, model.count_parameters())))
 
+    # CUDA-only torch.compile with CUDA Graphs (`reduce-overhead`); MPS/CPU stay eager.
+    # Separate handles keep static shapes clean for self-play inference vs gradient updates,
+    # while `model` stays uncompiled for clean checkpoints, ONNX export, and variable-shape eval.
+    infer_model: nn.Module = model
+    train_model: nn.Module = model
+    use_cuda_compile = False
+    compile_tag = "off"
+    if device.type == "cuda" and hasattr(torch, "compile"):
+        try:
+            infer_model = torch.compile(model, mode="reduce-overhead")
+            train_model = torch.compile(model, mode="reduce-overhead")
+            use_cuda_compile = True
+            compile_tag = "cuda-reduce-overhead"
+        except Exception as exc:
+            print(f"[AZ-{num_players}P] Warning: torch.compile(reduce-overhead) unavailable ({exc}); using eager mode.")
+
     buf = ReplayBuffer(prof.buffer_capacity)
-    sp_pool = engine.GumbelSelfPlayPool(
-        num_envs=n_envs,
-        num_players=num_players,
-        num_sims=n_sims,
-        max_considered=max_considered,
-        c_visit=50.0,
-        c_scale=0.1,
-        color_augment=True,
-        seed=seed + iter_idx * 997,
+
+    # Double-buffered self-play pools: overlap Rust Rayon tree stepping with GPU forward passes.
+    use_double_buf = n_envs >= 2
+    if use_double_buf:
+        pool_envs = max(1, n_envs // 2)
+        n_envs = pool_envs * 2
+        sp_pools = [
+            engine.GumbelSelfPlayPool(
+                num_envs=pool_envs,
+                num_players=num_players,
+                num_sims=n_sims,
+                max_considered=max_considered,
+                c_visit=50.0,
+                c_scale=0.1,
+                color_augment=True,
+                seed=seed + iter_idx * 997 + p_idx * 100_003,
+            )
+            for p_idx in range(2)
+        ]
+        envs_tag = f"{n_envs} (2x{pool_envs} double-buf)"
+    else:
+        pool_envs = n_envs
+        sp_pools = [
+            engine.GumbelSelfPlayPool(
+                num_envs=n_envs,
+                num_players=num_players,
+                num_sims=n_sims,
+                max_considered=max_considered,
+                c_visit=50.0,
+                c_scale=0.1,
+                color_augment=True,
+                seed=seed + iter_idx * 997,
+            )
+        ]
+        envs_tag = f"{n_envs}"
+
+    pending_obs = [p.current_obs() for p in sp_pools]
+    obs_stage = (
+        torch.empty((pool_envs, OBS_DIM), dtype=torch.float32, pin_memory=True)
+        if device.type == "cuda"
+        else None
     )
+    sp_executor = ThreadPoolExecutor(max_workers=1) if use_double_buf else None
+
+    def _step_pool_and_fetch(pool_idx: int, logits_np: np.ndarray, val_np: np.ndarray):
+        step_res = sp_pools[pool_idx].step(logits_np, val_np)
+        next_obs = sp_pools[pool_idx].current_obs()
+        return step_res, next_obs
+
+    def _mark_cudagraph_step() -> None:
+        if use_cuda_compile and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+            torch.compiler.cudagraph_mark_step_begin()
 
     print(f"=== [2/4] Training Entity Transformer via Gumbel AlphaZero ({num_players}P) ===")
     print(
-        f"[AZ-{num_players}P] profile={resolved_profile} device={device} "
+        f"[AZ-{num_players}P] profile={resolved_profile} device={device} compile={compile_tag} "
         f"params={model.count_parameters():,} (d={model.d_model}, L={model.num_layers}) | "
-        f"envs={n_envs} sims={n_sims} buf={prof.buffer_capacity:,} | "
+        f"envs={envs_tag} sims={n_sims} buf={prof.buffer_capacity:,} | "
         f"budget={'%d iters' % max_iters if max_iters else f'{target_hours:.2f}h'}"
     )
 
@@ -483,36 +542,29 @@ def run_train(
             f"{' ★ BEST' if is_best else ''}"
         )
 
-    while True:
-        elapsed_now = _elapsed_total()
-        if max_iters is not None and iter_idx >= max_iters:
-            break
-        if max_iters is None and elapsed_now >= target_secs:
-            break
+    try:
+        while True:
+            elapsed_now = _elapsed_total()
+            if max_iters is not None and iter_idx >= max_iters:
+                break
+            if max_iters is None and elapsed_now >= target_secs:
+                break
 
-        iter_idx += 1
-        t_iter = time.perf_counter()
+            iter_idx += 1
+            t_iter = time.perf_counter()
 
-        # 1. Batched Determinized Gumbel MCTS Self-Play
-        model.eval()
-        collected = 0
-        iter_games = 0
-        iter_rounds = 0
-        iter_nn_evals = 0
-        oos_obs_chunks: list[np.ndarray] = []
-        oos_val_chunks: list[np.ndarray] = []
+            # 1. Batched Determinized Gumbel MCTS Self-Play (double-buffered CPU/GPU overlap)
+            model.eval()
+            collected = 0
+            iter_games = 0
+            iter_rounds = 0
+            iter_nn_evals = 0
+            oos_obs_chunks: list[np.ndarray] = []
+            oos_val_chunks: list[np.ndarray] = []
 
-        with torch.no_grad():
-            while collected < samp_per_iter:
-                obs_np = sp_pool.current_obs()
-                obs_t = torch.from_numpy(obs_np).to(device, non_blocking=True)
-                with _infer_autocast(device):
-                    logits_t, val_t, _ = model(obs_t)
-                logits_np = logits_t.float().cpu().numpy()
-                val_np = val_t.float().cpu().numpy()
-                iter_nn_evals += len(obs_np)
-
-                s_obs, s_mask, s_pi, s_val, s_aux, dg, dr = sp_pool.step(logits_np, val_np)
+            def _ingest_step_result(step_res) -> None:
+                nonlocal collected, iter_games, iter_rounds
+                s_obs, s_mask, s_pi, s_val, s_aux, dg, dr = step_res
                 if len(s_obs) > 0:
                     if sum(len(c) for c in oos_obs_chunks) < 2048:
                         oos_obs_chunks.append(s_obs)
@@ -522,79 +574,122 @@ def run_train(
                 iter_games += dg
                 iter_rounds += dr
 
-            oos_v_mse = 0.0
-            if oos_obs_chunks:
-                o_x = torch.from_numpy(np.concatenate(oos_obs_chunks)[:2048]).to(device)
-                o_y = torch.from_numpy(np.concatenate(oos_val_chunks)[:2048]).to(device)
+            def _nn_forward_batch(obs_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                nonlocal iter_nn_evals
+                if obs_stage is not None:
+                    obs_stage.copy_(torch.from_numpy(obs_np))
+                    obs_t = obs_stage.to(device, non_blocking=True)
+                else:
+                    obs_t = torch.from_numpy(obs_np).to(device, non_blocking=True)
+                _mark_cudagraph_step()
                 with _infer_autocast(device):
-                    _, o_pv, _ = model(o_x)
-                oos_v_mse = F.mse_loss(o_pv.float()[:, :num_players], o_y[:, :num_players]).item()
+                    logits_t, val_t, _ = infer_model(obs_t)
+                iter_nn_evals += len(obs_np)
+                return logits_t.float().cpu().numpy(), val_t.float().cpu().numpy()
 
-        total_games += iter_games
-        total_samples += collected
-        t_sp = time.perf_counter() - t_iter
-
-        # 2. Supervised Transformer Update on Replay Buffer
-        progress = (iter_idx / max_iters) if max_iters else (_elapsed_total() / target_secs)
-        lr_now = _update_lr(progress)
-
-        model.train()
-        pi_sum = v_sum = aux_sum = ent_sum = 0.0
-        actual_steps = steps_per_iter if buf.size >= prof.batch_size else 0
-        for _ in range(actual_steps):
-            b_obs, b_mask, b_pi, b_val, b_aux = buf.sample(prof.batch_size, rng, device)
-            with _train_autocast(device):
-                logits, pred_v, pred_aux = model(b_obs)
-            masked = model.mask_logits(logits.float(), b_mask)
-            log_p = F.log_softmax(masked, dim=-1)
-            pi_loss = -(b_pi * log_p).sum(dim=-1).mean()
-
-            pv = pred_v.float()
-            v_loss = F.mse_loss(pv[:, :num_players], b_val[:, :num_players])
-            if num_players < VALUE_DIM:
-                v_loss = v_loss + 0.05 * (pv[:, num_players:] ** 2).mean()
-            aux_loss = F.mse_loss(pred_aux.float(), b_aux)
-
-            loss = pi_loss + 0.5 * v_loss + 0.15 * aux_loss
-
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-
-            pi_sum += pi_loss.item()
-            v_sum += v_loss.item()
-            aux_sum += aux_loss.item()
             with torch.no_grad():
-                p_probs = log_p.exp()
-                ent_sum += -(p_probs * log_p.clamp(min=-20.0)).sum(dim=-1).mean().item()
-            total_grad_steps += 1
+                if sp_executor is not None:
+                    cur = 0
+                    in_flight: tuple[int, Future] | None = None
+                    while collected < samp_per_iter:
+                        # GPU forward on pool[cur] overlaps with Rust Rayon stepping on pool[1 - cur]
+                        logits_np, val_np = _nn_forward_batch(pending_obs[cur])
+                        if in_flight is not None:
+                            other_idx, fut = in_flight
+                            step_res, next_obs = fut.result()
+                            pending_obs[other_idx] = next_obs
+                            _ingest_step_result(step_res)
+                        in_flight = (cur, sp_executor.submit(_step_pool_and_fetch, cur, logits_np, val_np))
+                        cur = 1 - cur
+                    if in_flight is not None:
+                        other_idx, fut = in_flight
+                        step_res, next_obs = fut.result()
+                        pending_obs[other_idx] = next_obs
+                        _ingest_step_result(step_res)
+                else:
+                    while collected < samp_per_iter:
+                        logits_np, val_np = _nn_forward_batch(pending_obs[0])
+                        step_res, next_obs = _step_pool_and_fetch(0, logits_np, val_np)
+                        pending_obs[0] = next_obs
+                        _ingest_step_result(step_res)
 
-        t_tot = time.perf_counter() - t_iter
-        denom = max(actual_steps, 1)
-        avg_rnd = (iter_rounds / iter_games) if iter_games > 0 else 0.0
-        eval_per_sec = iter_nn_evals / max(t_sp, 1e-3)
-        games_per_sec = iter_games / max(t_tot, 1e-3)
+                oos_v_mse = 0.0
+                if oos_obs_chunks:
+                    o_x = torch.from_numpy(np.concatenate(oos_obs_chunks)[:2048]).to(device)
+                    o_y = torch.from_numpy(np.concatenate(oos_val_chunks)[:2048]).to(device)
+                    with _infer_autocast(device):
+                        _, o_pv, _ = model(o_x)
+                    oos_v_mse = F.mse_loss(o_pv.float()[:, :num_players], o_y[:, :num_players]).item()
 
-        print(
-            f"Iter {iter_idx:04d} | {_elapsed_total()/60:5.1f}m | games={total_games:7,d} ({games_per_sec:4.1f}/s) "
-            f"buf={buf.size:7,d} | sp_rnd={avg_rnd:4.1f} evals/s={eval_per_sec:6,.0f} | "
-            f"pi={pi_sum/denom:.3f} v={v_sum/denom:.3f}(oos={oos_v_mse:.3f}) aux={aux_sum/denom:.3f} "
-            f"ent={ent_sum/denom:.2f} lr={lr_now:.1e}"
-        )
+            total_games += iter_games
+            total_samples += collected
+            t_sp = time.perf_counter() - t_iter
 
-        save_checkpoint(
-            latest_path, model, num_players, stage="gumbel_az", profile=resolved_profile,
-            iter=iter_idx, total_games=total_games, total_steps=total_samples,
-            total_grad_steps=total_grad_steps, elapsed_sec=round(_elapsed_total(), 1),
-            running_elo=round(running_elo, 1), best_elo=round(best_elo, 1),
-            milestone_count=milestone_count, optimizer_state=optimizer.state_dict(),
-        )
+            # 2. Supervised Transformer Update on Replay Buffer
+            progress = (iter_idx / max_iters) if max_iters else (_elapsed_total() / target_secs)
+            lr_now = _update_lr(progress)
 
-        now_t = time.perf_counter()
-        if eval_interval > 0 and (now_t - last_eval_t >= eval_interval):
-            _run_checkpoint_eval(iter_idx, _elapsed_total())
-            last_eval_t = time.perf_counter()
+            model.train()
+            pi_sum = v_sum = aux_sum = ent_sum = 0.0
+            actual_steps = steps_per_iter if buf.size >= prof.batch_size else 0
+            for _ in range(actual_steps):
+                b_obs, b_mask, b_pi, b_val, b_aux = buf.sample(prof.batch_size, rng, device)
+                _mark_cudagraph_step()
+                with _train_autocast(device):
+                    logits, pred_v, pred_aux = train_model(b_obs)
+                masked = model.mask_logits(logits.float(), b_mask)
+                log_p = F.log_softmax(masked, dim=-1)
+                pi_loss = -(b_pi * log_p).sum(dim=-1).mean()
+
+                pv = pred_v.float()
+                v_loss = F.mse_loss(pv[:, :num_players], b_val[:, :num_players])
+                if num_players < VALUE_DIM:
+                    v_loss = v_loss + 0.05 * (pv[:, num_players:] ** 2).mean()
+                aux_loss = F.mse_loss(pred_aux.float(), b_aux)
+
+                loss = pi_loss + 0.5 * v_loss + 0.15 * aux_loss
+
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+
+                pi_sum += pi_loss.item()
+                v_sum += v_loss.item()
+                aux_sum += aux_loss.item()
+                with torch.no_grad():
+                    p_probs = log_p.exp()
+                    ent_sum += -(p_probs * log_p.clamp(min=-20.0)).sum(dim=-1).mean().item()
+                total_grad_steps += 1
+
+            t_tot = time.perf_counter() - t_iter
+            denom = max(actual_steps, 1)
+            avg_rnd = (iter_rounds / iter_games) if iter_games > 0 else 0.0
+            eval_per_sec = iter_nn_evals / max(t_sp, 1e-3)
+            games_per_sec = iter_games / max(t_tot, 1e-3)
+
+            print(
+                f"Iter {iter_idx:04d} | {_elapsed_total()/60:5.1f}m | games={total_games:7,d} ({games_per_sec:4.1f}/s) "
+                f"buf={buf.size:7,d} | sp_rnd={avg_rnd:4.1f} evals/s={eval_per_sec:6,.0f} | "
+                f"pi={pi_sum/denom:.3f} v={v_sum/denom:.3f}(oos={oos_v_mse:.3f}) aux={aux_sum/denom:.3f} "
+                f"ent={ent_sum/denom:.2f} lr={lr_now:.1e}"
+            )
+
+            save_checkpoint(
+                latest_path, model, num_players, stage="gumbel_az", profile=resolved_profile,
+                iter=iter_idx, total_games=total_games, total_steps=total_samples,
+                total_grad_steps=total_grad_steps, elapsed_sec=round(_elapsed_total(), 1),
+                running_elo=round(running_elo, 1), best_elo=round(best_elo, 1),
+                milestone_count=milestone_count, optimizer_state=optimizer.state_dict(),
+            )
+
+            now_t = time.perf_counter()
+            if eval_interval > 0 and (now_t - last_eval_t >= eval_interval):
+                _run_checkpoint_eval(iter_idx, _elapsed_total())
+                last_eval_t = time.perf_counter()
+    finally:
+        if sp_executor is not None:
+            sp_executor.shutdown(wait=True)
 
     _run_checkpoint_eval(iter_idx, _elapsed_total())
     if not best_path.exists():

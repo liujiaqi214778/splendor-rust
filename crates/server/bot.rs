@@ -1,6 +1,6 @@
 //! 100% game-agnostic BotAgent abstraction & auto-discovering BotCatalog:
 //! - `HeuristicBot` (id=0): delegates to `GameMatch::heuristic_pick`
-//! - `OnnxMctsBot`: pure-Rust `tract-onnx` + generic Determinized PUCT MCTS via `NeuralState`
+//! - `OnnxMctsBot`: pure-Rust `tract-onnx` + batched Determinized Gumbel AlphaZero MCTS via `NeuralState`
 //! - `OllamaBot`: JSON-Schema constrained local LLM with 1-sentence rolling plan memo
 //! - `BotCatalog`: auto-discovers built-in, `models/*.onnx`, and Ollama `/api/tags`
 
@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boardgame_engine::{
-    ComputePool, LeafValue, LegalAction, MctsConfig, NeuralState, run_determinized_mcts,
+    ComputePool, GumbelConfig, LeafValue, LegalAction, MAX_SEATS, NeuralState,
+    run_determinized_gumbel_mcts,
 };
 use futures::future::BoxFuture;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -347,7 +349,7 @@ impl BotAgent for OllamaBot {
 }
 
 // ======================================================================
-// 3. Game-Agnostic OnnxMctsBot (Pure Rust `tract-onnx` + Generic MCTS)
+// 3. Game-Agnostic OnnxMctsBot (Pure Rust `tract-onnx` + Batched Gumbel MCTS)
 // ======================================================================
 
 type RunnableOnnxModel =
@@ -363,7 +365,27 @@ struct OnnxModelMeta {
     description: Option<String>,
 }
 
-/// Game-agnostic Neural Policy+Value Bot with online Determinized PUCT MCTS.
+fn build_runnable_onnx_plan(
+    path: &Path,
+    batch_size: usize,
+    obs_dim: Option<usize>,
+) -> Result<RunnableOnnxModel, String> {
+    let mut model = tract_onnx::onnx()
+        .model_for_path(path)
+        .map_err(|e| format!("failed to load ONNX '{}': {e}", path.display()))?;
+    if let Some(dim) = obs_dim {
+        model = model
+            .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec!(batch_size, dim)))
+            .map_err(|e| format!("failed to set ONNX input shape [{batch_size}, {dim}]: {e}"))?;
+    }
+    model
+        .into_optimized()
+        .map_err(|e| format!("failed to optimize ONNX graph: {e}"))?
+        .into_runnable()
+        .map_err(|e| format!("failed to build runnable ONNX plan: {e}"))
+}
+
+/// Game-agnostic Neural Policy+Value Bot with online Batched Determinized Gumbel AlphaZero MCTS.
 ///
 /// Works with any game whose `GameMatch::neural_state()` returns `Some(Box<dyn NeuralState>)`.
 /// Offloads pure-Rust `tract-onnx` + tree search onto `ComputePool` so Tokio IO never blocks.
@@ -373,7 +395,8 @@ pub struct OnnxMctsBot {
     obs_dim: usize,
     action_dim: usize,
     plan: Arc<RunnableOnnxModel>,
-    mcts_config: MctsConfig,
+    gumbel_config: GumbelConfig,
+    num_determinizations: usize,
 }
 
 impl OnnxMctsBot {
@@ -383,20 +406,7 @@ impl OnnxMctsBot {
         mcts_sims: usize,
     ) -> Result<Self, String> {
         let meta = read_onnx_meta(path);
-        let mut model = tract_onnx::onnx()
-            .model_for_path(path)
-            .map_err(|e| format!("failed to load ONNX '{}': {e}", path.display()))?;
-
-        if let Some(obs_dim) = meta.obs_dim {
-            model = model
-                .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec!(1, obs_dim)))
-                .map_err(|e| format!("failed to set ONNX input shape [1, {obs_dim}]: {e}"))?;
-        }
-        let plan = model
-            .into_optimized()
-            .map_err(|e| format!("failed to optimize ONNX graph: {e}"))?
-            .into_runnable()
-            .map_err(|e| format!("failed to build runnable ONNX plan: {e}"))?;
+        let plan = build_runnable_onnx_plan(path, 1, meta.obs_dim)?;
 
         let obs_dim = plan
             .model()
@@ -412,23 +422,38 @@ impl OnnxMctsBot {
             .and_then(|f| f.shape.as_concrete().and_then(|d| d.last().copied()))
             .ok_or_else(|| format!("cannot determine action_dim for '{}'", path.display()))?;
 
+        // Split total simulation budget cleanly across determinized worlds so every world
+        // gets >= 16 sims for full Gumbel Sequential Halving.
+        let num_determinizations = if mcts_sims >= 64 {
+            4
+        } else if mcts_sims >= 32 {
+            2
+        } else {
+            1
+        };
+
+        let gumbel_config = GumbelConfig {
+            num_sims: mcts_sims,
+            max_considered: if mcts_sims >= 128 {
+                12
+            } else if mcts_sims >= 16 {
+                8
+            } else {
+                4
+            },
+            c_visit: 50.0,
+            c_scale: 0.1,
+            add_gumbel: false,
+        };
+
         Ok(Self {
             model_name: model_name.into(),
             game_name: meta.game,
             obs_dim,
             action_dim,
             plan: Arc::new(plan),
-            mcts_config: MctsConfig {
-                num_simulations: mcts_sims,
-                num_determinizations: if mcts_sims >= 32 {
-                    4
-                } else if mcts_sims >= 16 {
-                    2
-                } else {
-                    1
-                },
-                ..MctsConfig::default()
-            },
+            gumbel_config,
+            num_determinizations,
         })
     }
 
@@ -466,15 +491,109 @@ impl OnnxMctsBot {
         Ok((logits[..action_dim].to_vec(), leaf_value))
     }
 
-    /// Run Determinized MCTS directly on any `NeuralState` (used in benchmarks & tests).
+    fn run_plan_batch(
+        plan: &RunnableOnnxModel,
+        obs_flat: &[f32],
+        batch_size: usize,
+        obs_dim: usize,
+        action_dim: usize,
+        num_players: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let input = Tensor::from_shape(&[batch_size, obs_dim], obs_flat)
+            .map_err(|e| format!("tensor build failed: {e}"))?;
+        let outputs = plan
+            .run(tvec!(input.into()))
+            .map_err(|e| format!("ONNX inference failed: {e}"))?;
+
+        let logits = outputs[0]
+            .as_slice::<f32>()
+            .map_err(|e| format!("invalid logits output: {e}"))?;
+        let values = outputs[1]
+            .as_slice::<f32>()
+            .map_err(|e| format!("invalid value output: {e}"))?;
+
+        if logits.len() < batch_size * action_dim || values.len() < batch_size {
+            return Err(format!(
+                "unexpected ONNX output sizes (batch={batch_size}): logits={}, value={}",
+                logits.len(),
+                values.len()
+            ));
+        }
+
+        let val_dim = values.len() / batch_size;
+        let mut vals_out = vec![0.0f32; batch_size * MAX_SEATS];
+        let k_players = num_players.clamp(2, MAX_SEATS);
+        for i in 0..batch_size {
+            let src = &values[i * val_dim..(i + 1) * val_dim];
+            let dst = &mut vals_out[i * MAX_SEATS..(i + 1) * MAX_SEATS];
+            if val_dim == 1 {
+                let v = src[0].clamp(-1.0, 1.0);
+                dst[0] = v;
+                let opp = -v / ((k_players - 1) as f32);
+                for slot in dst.iter_mut().take(k_players).skip(1) {
+                    *slot = opp;
+                }
+            } else {
+                for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                    *d = v.clamp(-1.0, 1.0);
+                }
+            }
+        }
+        Ok((logits[..batch_size * action_dim].to_vec(), vals_out))
+    }
+
+    /// Evaluate a batch of `batch_size` leaf observations across CPU cores via Rayon.
+    ///
+    /// Because our Entity Transformer has `seq_len = 39`, each single-sample `tract-onnx` pass
+    /// already saturates one core's SIMD GEMM; fanning `K` determinized worlds across cores via
+    /// Rayon cuts per-move wall-clock latency by ~Kx and works for both static and dynamic ONNX.
+    pub fn eval_batch(
+        plan_single: &RunnableOnnxModel,
+        obs_flat: &[f32],
+        batch_size: usize,
+        obs_dim: usize,
+        action_dim: usize,
+        num_players: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        if batch_size == 1 {
+            return Self::run_plan_batch(plan_single, obs_flat, 1, obs_dim, action_dim, num_players);
+        }
+
+        let results: Result<Vec<(Vec<f32>, Vec<f32>)>, String> = (0..batch_size)
+            .into_par_iter()
+            .map(|i| {
+                let row = &obs_flat[i * obs_dim..(i + 1) * obs_dim];
+                Self::run_plan_batch(plan_single, row, 1, obs_dim, action_dim, num_players)
+            })
+            .collect();
+        let pairs = results?;
+
+        let mut logits_all = Vec::with_capacity(batch_size * action_dim);
+        let mut vals_all = Vec::with_capacity(batch_size * MAX_SEATS);
+        for (l, v) in pairs {
+            logits_all.extend_from_slice(&l);
+            vals_all.extend_from_slice(&v);
+        }
+        Ok((logits_all, vals_all))
+    }
+
+    /// Run Batched Determinized Gumbel MCTS directly on any `NeuralState` (used in benchmarks & tests).
     pub fn pick_action_id(&self, state: &dyn NeuralState) -> usize {
         let mut rng = StdRng::from_os_rng();
         let plan = &self.plan;
+        let obs_dim = self.obs_dim;
         let action_dim = self.action_dim;
-        run_determinized_mcts(state, &self.mcts_config, &mut rng, |obs, _mask| {
-            Self::eval_single(plan, obs, action_dim)
-                .unwrap_or_else(|_| (vec![0.0; action_dim], LeafValue::Scalar(0.0)))
-        })
+        let num_players = state.num_players();
+        run_determinized_gumbel_mcts(
+            state,
+            self.gumbel_config,
+            self.num_determinizations,
+            &mut rng,
+            |obs_flat, bsz| {
+                Self::eval_batch(plan, obs_flat, bsz, obs_dim, action_dim, num_players)
+                    .unwrap_or_else(|_| (vec![0.0; bsz * action_dim], vec![0.0; bsz * MAX_SEATS]))
+            },
+        )
     }
 }
 
@@ -536,25 +655,39 @@ impl BotAgent for OnnxMctsBot {
             }
 
             let plan = self.plan.clone();
-            let cfg = self.mcts_config.clone();
+            let cfg = self.gumbel_config;
+            let num_det = self.num_determinizations;
+            let obs_dim = self.obs_dim;
             let action_dim = self.action_dim;
 
             let res = compute
                 .spawn_cpu(move || {
                     let mut rng = StdRng::from_os_rng();
-                    let infer_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-                    let chosen = run_determinized_mcts(state.as_ref(), &cfg, &mut rng, |obs, _| {
-                        match Self::eval_single(&plan, obs, action_dim) {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                if let Ok(mut slot) = infer_err.lock() {
-                                    slot.get_or_insert(e);
+                    let num_players = state.num_players();
+                    let mut infer_err: Option<String> = None;
+                    let chosen = run_determinized_gumbel_mcts(
+                        state.as_ref(),
+                        cfg,
+                        num_det,
+                        &mut rng,
+                        |obs_flat, bsz| {
+                            match Self::eval_batch(
+                                &plan,
+                                obs_flat,
+                                bsz,
+                                obs_dim,
+                                action_dim,
+                                num_players,
+                            ) {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    infer_err.get_or_insert(e);
+                                    (vec![0.0; bsz * action_dim], vec![0.0; bsz * MAX_SEATS])
                                 }
-                                (vec![0.0; action_dim], LeafValue::Scalar(0.0))
                             }
-                        }
-                    });
-                    match infer_err.into_inner().ok().flatten() {
+                        },
+                    );
+                    match infer_err {
                         Some(err) => Err(err),
                         None => Ok(state.action_to_json(chosen)),
                     }
@@ -934,8 +1067,31 @@ mod onnx_tests {
             resolved
         } else {
             let models_dir = workspace_root.join("models");
-            let p2 = models_dir.join("splendor_ppo_2.onnx");
-            if p2.is_file() { p2 } else { models_dir.join("splendor_ppo.onnx") }
+            let mut found = None;
+            if let Ok(entries) = std::fs::read_dir(&models_dir) {
+                let mut onnx_files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+                    })
+                    .collect();
+                onnx_files.sort();
+                found = onnx_files
+                    .iter()
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|s| s.starts_with("splendor_az_p2"))
+                    })
+                    .cloned()
+                    .or_else(|| onnx_files.into_iter().next());
+            }
+            match found {
+                Some(p) => p,
+                None => return,
+            }
         };
         if !model_path.is_file() {
             return;
@@ -981,8 +1137,8 @@ mod onnx_tests {
         }
         let avg_move_ms = t_move.elapsed().as_secs_f64() * 1000.0 / (neural_moves.max(1) as f64);
         println!(
-            "[ONNX Test] single_fwd={single_ms:.3}ms | avg_mcts({mcts_sims})_move={avg_move_ms:.2}ms | finished in {} rounds (over={})",
-            m.state.round_num, m.state.is_over
+            "[ONNX Test] model={model_stem} (det={}) | single_fwd={single_ms:.3}ms | avg_gumbel({mcts_sims})_move={avg_move_ms:.2}ms | finished in {} rounds (over={})",
+            bot.num_determinizations, m.state.round_num, m.state.is_over
         );
         assert!(m.state.is_over);
 

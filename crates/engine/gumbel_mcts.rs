@@ -1,12 +1,17 @@
-//! Game-agnostic Gumbel AlphaZero Tree Search (Danihelka et al., ICLR 2022).
+//! 2022 DeepMind Gumbel AlphaZero Tree Search (`mctx`, Danihelka et al., ICLR 2022).
 //!
-//! Designed as a pause-and-resume state machine so batched GPU runners can step
-//! hundreds of trees in lockstep without dynamic dispatch per node.
+//! **Status: Active unified search engine** used by both batched self-play training
+//! ([`crate::training`]) and online batched Determinized ONNX inference
+//! ([`run_determinized_gumbel_mcts`]).
+//!
+//! Designed as a pause-and-resume state machine so batched GPU/CPU runners can step
+//! multiple trees (or parallel determinized worlds) in lockstep with a single batched
+//! neural network evaluation per search ply.
 
 use rand::Rng;
 use rand::rngs::StdRng;
 
-use crate::base::RuleError;
+use crate::base::{NeuralState, RuleError};
 use crate::mcts::{MAX_SEATS, rel_to_abs_zero_mean, softmax_slice};
 
 const NONE_NODE: u32 = u32::MAX;
@@ -495,6 +500,202 @@ impl<S: SearchState> GumbelTree<S> {
     }
 }
 
+// ======================================================================
+// Online Batched Determinized Gumbel MCTS over `dyn NeuralState`
+// ======================================================================
+
+struct BoxedNeuralState(Box<dyn NeuralState>);
+
+impl Clone for BoxedNeuralState {
+    fn clone(&self) -> Self {
+        Self(self.0.clone_state())
+    }
+}
+
+impl SearchState for BoxedNeuralState {
+    fn num_players(&self) -> usize {
+        self.0.num_players()
+    }
+
+    fn current_player_idx(&self) -> usize {
+        self.0.current_player_idx()
+    }
+
+    fn is_over(&self) -> bool {
+        self.0.is_over()
+    }
+
+    fn round_num(&self) -> u32 {
+        0
+    }
+
+    fn action_dim(&self) -> usize {
+        self.0.action_dim()
+    }
+
+    fn fallback_action_id(&self) -> usize {
+        self.0.legal_mask().iter().position(|&ok| ok).unwrap_or(0)
+    }
+
+    fn encode_obs(&self) -> Vec<f32> {
+        self.0.encode_obs()
+    }
+
+    fn legal_actions(&self) -> Vec<usize> {
+        self.0
+            .legal_mask()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, ok)| ok.then_some(i))
+            .collect()
+    }
+
+    fn step_action(&mut self, action_id: usize) -> Result<(), RuleError> {
+        self.0.step_action(action_id)
+    }
+
+    fn terminal_values(&self) -> Vec<f32> {
+        self.0.terminal_values()
+    }
+
+    fn determinize(&self, viewer_idx: usize, rng: &mut StdRng) -> Self {
+        Self(self.0.determinize(viewer_idx, rng))
+    }
+}
+
+/// Run Determinized 2022 Gumbel AlphaZero search across `num_determinizations` parallel worlds,
+/// batching leaf evaluations across active worlds into a single `eval_batch` call per ply.
+///
+/// `eval_batch(&flat_obs, batch_size)` receives a contiguous `[batch_size, obs_dim]` slice and
+/// must return `(logits_flat [batch_size * action_dim], rel_values_flat [batch_size * MAX_SEATS])`.
+///
+/// Optimization: all determinized worlds share the exact same viewer-visible root observation,
+/// so the root is evaluated once (`batch_size = 1`) and reused across all `K` worlds before
+/// batched leaf expansion begins.
+pub fn run_determinized_gumbel_mcts<F>(
+    root_state: &dyn NeuralState,
+    cfg: GumbelConfig,
+    num_determinizations: usize,
+    rng: &mut StdRng,
+    mut eval_batch: F,
+) -> usize
+where
+    F: FnMut(&[f32], usize) -> (Vec<f32>, Vec<f32>),
+{
+    let mask = root_state.legal_mask();
+    let legal: Vec<usize> = mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ok)| ok.then_some(i))
+        .collect();
+    if legal.is_empty() {
+        return 0;
+    }
+    if legal.len() == 1 {
+        return legal[0];
+    }
+
+    let obs_dim = root_state.obs_dim();
+    let action_dim = root_state.action_dim();
+    let num_players = root_state.num_players();
+
+    // Shared root evaluation: viewer's observation is invariant to hidden-state determinization.
+    let root_obs = root_state.encode_obs();
+    let (root_logits, root_vals) = eval_batch(&root_obs, 1);
+
+    if cfg.num_sims == 0 {
+        return legal
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                let la = root_logits.get(a).copied().unwrap_or(f32::NEG_INFINITY);
+                let lb = root_logits.get(b).copied().unwrap_or(f32::NEG_INFINITY);
+                la.total_cmp(&lb)
+            })
+            .unwrap_or(legal[0]);
+    }
+
+    let k_worlds = num_determinizations.max(1).min(cfg.num_sims.max(1));
+    let base_sims = cfg.num_sims / k_worlds;
+    let rem_sims = cfg.num_sims % k_worlds;
+    let world_cfgs: Vec<GumbelConfig> = (0..k_worlds)
+        .map(|w| {
+            let sims_w = base_sims + usize::from(w < rem_sims);
+            GumbelConfig {
+                num_sims: sims_w,
+                max_considered: cfg.max_considered.min(sims_w.max(2)),
+                ..cfg
+            }
+        })
+        .collect();
+
+    let root_boxed = BoxedNeuralState(root_state.clone_state());
+    let mut trees: Vec<GumbelTree<BoxedNeuralState>> =
+        (0..k_worlds).map(|_| GumbelTree::new()).collect();
+    let mut active: Vec<usize> = Vec::with_capacity(k_worlds);
+    let mut pending_obs: Vec<Vec<f32>> = vec![Vec::new(); k_worlds];
+    let mut agg_pi = vec![0.0f32; action_dim];
+
+    // Seed each determinized world with the shared root evaluation.
+    for (w, tree) in trees.iter_mut().enumerate() {
+        let _ = tree.start_root(&root_boxed, rng);
+        match tree.feed_eval(&root_logits, &root_vals, num_players, world_cfgs[w], rng) {
+            Ok(next_obs) => {
+                pending_obs[w] = next_obs;
+                active.push(w);
+            }
+            Err(outcome) => {
+                for (dst, &src) in agg_pi.iter_mut().zip(outcome.improved_pi.iter()) {
+                    *dst += src;
+                }
+            }
+        }
+    }
+
+    // Lockstep batched leaf expansion across all active determinized worlds.
+    let mut flat_obs = Vec::with_capacity(k_worlds * obs_dim);
+    let mut next_active = Vec::with_capacity(k_worlds);
+    while !active.is_empty() {
+        let bsz = active.len();
+        flat_obs.clear();
+        for &w in &active {
+            flat_obs.extend_from_slice(&pending_obs[w]);
+        }
+
+        let (logits_flat, vals_flat) = eval_batch(&flat_obs, bsz);
+
+        next_active.clear();
+        for (i, &w) in active.iter().enumerate() {
+            let l_start = i * action_dim;
+            let v_start = i * MAX_SEATS;
+            let l_slice = logits_flat
+                .get(l_start..l_start + action_dim)
+                .unwrap_or(&[]);
+            let v_slice = vals_flat
+                .get(v_start..v_start + MAX_SEATS)
+                .unwrap_or(&[]);
+            match trees[w].feed_eval(l_slice, v_slice, num_players, world_cfgs[w], rng) {
+                Ok(next_obs) => {
+                    pending_obs[w] = next_obs;
+                    next_active.push(w);
+                }
+                Err(outcome) => {
+                    for (dst, &src) in agg_pi.iter_mut().zip(outcome.improved_pi.iter()) {
+                        *dst += src;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut active, &mut next_active);
+    }
+
+    legal
+        .iter()
+        .copied()
+        .max_by(|&a, &b| agg_pi[a].total_cmp(&agg_pi[b]))
+        .unwrap_or(legal[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,14 +716,15 @@ mod tests {
         fn fallback_action_id(&self) -> usize { 0 }
         fn encode_obs(&self) -> Vec<f32> { vec![self.step as f32] }
         fn legal_actions(&self) -> Vec<usize> {
-            if self.is_over() { vec![] } else { vec![0, 1, 2, 3] }
+            if self.winner.is_some() { vec![] } else { vec![0, 1, 2, 3] }
         }
         fn step_action(&mut self, action_id: usize) -> Result<(), RuleError> {
             // Action 2 wins immediately for current player; others lose next ply
+            let actor = (self.step % 2) as usize;
             if action_id == 2 {
-                self.winner = Some(self.current_player_idx());
+                self.winner = Some(actor);
             } else if self.step >= 3 {
-                self.winner = Some(1 - self.current_player_idx());
+                self.winner = Some(1 - actor);
             }
             self.step += 1;
             Ok(())
@@ -542,7 +744,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(42);
         let state = ToyGame { step: 0, winner: None };
         let cfg = GumbelConfig {
-            num_sims: 16,
+            num_sims: 32,
             max_considered: 4,
             c_visit: 50.0,
             c_scale: 0.1,
@@ -564,5 +766,47 @@ mod tests {
             "rescaled sigma(q) must sharply concentrate improved_pi (got {:.3})",
             outcome.improved_pi[2]
         );
+    }
+
+    impl NeuralState for ToyGame {
+        fn game_name(&self) -> &'static str { "ToyGame" }
+        fn obs_dim(&self) -> usize { 1 }
+        fn action_dim(&self) -> usize { 4 }
+        fn num_players(&self) -> usize { 2 }
+        fn current_player_idx(&self) -> usize { (self.step % 2) as usize }
+        fn is_over(&self) -> bool { self.winner.is_some() }
+        fn encode_obs(&self) -> Vec<f32> { vec![self.step as f32] }
+        fn legal_mask(&self) -> Vec<bool> { vec![self.winner.is_none(); 4] }
+        fn step_action(&mut self, action_id: usize) -> Result<(), RuleError> {
+            SearchState::step_action(self, action_id)
+        }
+        fn terminal_values(&self) -> Vec<f32> { SearchState::terminal_values(self) }
+        fn action_to_json(&self, action_id: usize) -> serde_json::Value {
+            serde_json::json!({ "id": action_id })
+        }
+        fn determinize(&self, _viewer_idx: usize, _rng: &mut dyn rand::RngCore) -> Box<dyn NeuralState> {
+            Box::new(self.clone())
+        }
+        fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(self.clone()) }
+    }
+
+    #[test]
+    fn determinized_gumbel_batches_across_worlds_and_finds_win() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let state = ToyGame { step: 0, winner: None };
+        let cfg = GumbelConfig {
+            num_sims: 32,
+            max_considered: 4,
+            c_visit: 50.0,
+            c_scale: 0.1,
+            add_gumbel: false,
+        };
+        let mut max_batch = 0usize;
+        let chosen = run_determinized_gumbel_mcts(&state, cfg, 4, &mut rng, |_obs, bsz| {
+            max_batch = max_batch.max(bsz);
+            (vec![0.0; bsz * 4], vec![0.0; bsz * MAX_SEATS])
+        });
+        assert_eq!(chosen, 2, "must pick immediate winning move");
+        assert_eq!(max_batch, 4, "must batch leaf evaluations across all 4 determinized worlds");
     }
 }

@@ -313,7 +313,7 @@ class SplendorTransformer(nn.Module):
 
 
 class OnnxExportWrapper(nn.Module):
-    """Exports `(logits [1, 72], value [1, 4])` for pure-Rust `tract-onnx` inference."""
+    """Exports `(logits [B, 72], value [B, 4])` for pure-Rust `tract-onnx` inference."""
 
     def __init__(self, core: SplendorTransformer) -> None:
         super().__init__()

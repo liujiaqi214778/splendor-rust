@@ -1,9 +1,13 @@
-//! Game-agnostic Determinized PUCT Monte Carlo Tree Search (IS-MCTS).
+//! Classic 2017 AlphaZero Determinized PUCT Monte Carlo Tree Search (IS-MCTS).
+//!
+//! **Status: Legacy / currently unused.** Both batched self-play training and online ONNX
+//! serving now use the 2022 DeepMind Gumbel AlphaZero engine in [`crate::gumbel_mcts`].
+//! This classic PUCT implementation is retained for reference and compatibility.
 //!
 //! Features:
 //! - Root determinization: resamples hidden state across `K` independent worlds
 //! - Dynamic First-Play Urgency (`parent_q - fpu_reduction`, KataGo/LeelaZero style)
-//! - Softmax prior temperature smoothing (`prior_temp > 1.0` opens exploration on sharp PPO priors)
+//! - Softmax prior temperature smoothing (`prior_temp > 1.0` opens exploration on sharp priors)
 //! - Zero-sum per-seat value-vector backpropagation (handles 2-4 players and multi-phase turns)
 
 use rand::RngCore;
