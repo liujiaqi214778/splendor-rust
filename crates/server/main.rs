@@ -28,7 +28,7 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     max_players: usize,
 
-    /// Initial Splendor rooms created on startup
+    /// Initial rooms created on startup (split evenly between Splendor and Texas Hold'em)
     #[arg(long, default_value_t = 4)]
     rooms: usize,
 
@@ -74,10 +74,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let bot_catalog = BotCatalog::new(args.ollama_url, Duration::from_secs(args.ollama_timeout))
         .with_models_dir(args.models_dir, args.mcts_sims);
-    let lobby = LobbyManager::new(
+    let splendor_rooms = args.rooms.div_ceil(2);
+    let holdem_rooms = args.rooms - splendor_rooms;
+    let lobby = LobbyManager::new_with_initial_rooms(
         args.max_players,
         30,
-        args.rooms,
+        &[("Splendor", splendor_rooms), ("TexasHoldem", holdem_rooms)],
         "Splendor",
         args.turn_timeout,
         compute,

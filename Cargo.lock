@@ -461,6 +461,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boardgame-holdem"
+version = "0.1.0"
+dependencies = [
+ "boardgame-engine",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "boardgame-protocol"
 version = "0.1.0"
 dependencies = [
@@ -476,6 +486,7 @@ name = "boardgame-server"
 version = "0.1.0"
 dependencies = [
  "boardgame-engine",
+ "boardgame-holdem",
  "boardgame-protocol",
  "boardgame-splendor",
  "clap",

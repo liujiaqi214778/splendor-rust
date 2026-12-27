@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use boardgame_engine::mcts::softmax_slice;
 use boardgame_engine::{
     ComputePool, GumbelConfig, LeafValue, LegalAction, MAX_SEATS, NeuralState,
     run_determinized_gumbel_mcts,
 };
 use futures::future::BoxFuture;
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 use rand::rngs::StdRng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ pub struct BotCatalogEntry {
     #[serde(skip_serializing)]
     pub kind: String,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub game: Option<String>,
     #[serde(skip_serializing, default)]
     pub model_path: Option<PathBuf>,
 }
@@ -363,6 +366,10 @@ struct OnnxModelMeta {
     obs_dim: Option<usize>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    inference_mode: Option<String>,
+    #[serde(default)]
+    temperature: Option<f32>,
 }
 
 fn build_runnable_onnx_plan(
@@ -397,6 +404,8 @@ pub struct OnnxMctsBot {
     plan: Arc<RunnableOnnxModel>,
     gumbel_config: GumbelConfig,
     num_determinizations: usize,
+    policy_sample: bool,
+    sample_temp: f32,
 }
 
 impl OnnxMctsBot {
@@ -446,6 +455,12 @@ impl OnnxMctsBot {
             add_gumbel: false,
         };
 
+        let policy_sample = meta
+            .inference_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("policy_sample"));
+        let sample_temp = meta.temperature.unwrap_or(1.0).clamp(0.05, 5.0);
+
         Ok(Self {
             model_name: model_name.into(),
             game_name: meta.game,
@@ -454,6 +469,8 @@ impl OnnxMctsBot {
             plan: Arc::new(plan),
             gumbel_config,
             num_determinizations,
+            policy_sample,
+            sample_temp,
         })
     }
 
@@ -577,9 +594,57 @@ impl OnnxMctsBot {
         Ok((logits_all, vals_all))
     }
 
-    /// Run Batched Determinized Gumbel MCTS directly on any `NeuralState` (used in benchmarks & tests).
+    /// Sample a legal action directly from the softmax policy distribution (for R-NaD / mixed-strategy games).
+    fn sample_policy_action(
+        plan: &RunnableOnnxModel,
+        state: &dyn NeuralState,
+        action_dim: usize,
+        temp: f32,
+        rng: &mut StdRng,
+    ) -> Result<usize, String> {
+        let mask = state.legal_mask();
+        let legal: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &ok)| ok.then_some(i))
+            .collect();
+        if legal.is_empty() {
+            return Ok(0);
+        }
+        if legal.len() == 1 {
+            return Ok(legal[0]);
+        }
+        let obs = state.encode_obs();
+        let (logits, _) = Self::eval_single(plan, &obs, action_dim)?;
+        let legal_logits: Vec<f32> = legal
+            .iter()
+            .map(|&a| logits.get(a).copied().unwrap_or(0.0))
+            .collect();
+        let probs = softmax_slice(&legal_logits, temp);
+        let u: f32 = rng.random();
+        let mut cdf = 0.0f32;
+        for (&act, &p) in legal.iter().zip(probs.iter()) {
+            cdf += p;
+            if u <= cdf {
+                return Ok(act);
+            }
+        }
+        Ok(*legal.last().unwrap_or(&0))
+    }
+
+    /// Run either direct policy sampling (`policy_sample`) or Batched Determinized Gumbel MCTS.
     pub fn pick_action_id(&self, state: &dyn NeuralState) -> usize {
         let mut rng = StdRng::from_os_rng();
+        if self.policy_sample {
+            return Self::sample_policy_action(
+                &self.plan,
+                state,
+                self.action_dim,
+                self.sample_temp,
+                &mut rng,
+            )
+            .unwrap_or(0);
+        }
         let plan = &self.plan;
         let obs_dim = self.obs_dim;
         let action_dim = self.action_dim;
@@ -659,10 +724,22 @@ impl BotAgent for OnnxMctsBot {
             let num_det = self.num_determinizations;
             let obs_dim = self.obs_dim;
             let action_dim = self.action_dim;
+            let policy_sample = self.policy_sample;
+            let sample_temp = self.sample_temp;
 
             let res = compute
                 .spawn_cpu(move || {
                     let mut rng = StdRng::from_os_rng();
+                    if policy_sample {
+                        let chosen = Self::sample_policy_action(
+                            &plan,
+                            state.as_ref(),
+                            action_dim,
+                            sample_temp,
+                            &mut rng,
+                        )?;
+                        return Ok(state.action_to_json(chosen));
+                    }
                     let num_players = state.num_players();
                     let mut infer_err: Option<String> = None;
                     let chosen = run_determinized_gumbel_mcts(
@@ -719,8 +796,19 @@ fn read_onnx_meta(onnx_path: &Path) -> OnnxModelMeta {
 }
 
 fn format_onnx_description(onnx_path: &Path, mcts_sims: usize) -> String {
-    let sim_tag = if mcts_sims > 0 { format!("[MCTS:{mcts_sims}]") } else { "[0-sim]".to_string() };
-    if let Some(desc) = read_onnx_meta(onnx_path)
+    let meta = read_onnx_meta(onnx_path);
+    let sim_tag = if meta
+        .inference_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("policy_sample"))
+    {
+        "[Policy]".to_string()
+    } else if mcts_sims > 0 {
+        format!("[MCTS:{mcts_sims}]")
+    } else {
+        "[0-sim]".to_string()
+    };
+    if let Some(desc) = meta
         .description
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -818,7 +906,25 @@ impl BotCatalog {
         &self.ollama_url
     }
 
-    fn discover_onnx_models(&self) -> Vec<(String, PathBuf, String)> {
+    fn infer_onnx_game(stem: &str, path: &Path) -> Option<String> {
+        if let Some(g) = read_onnx_meta(path)
+            .game
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(g);
+        }
+        let low = stem.to_lowercase();
+        if low.starts_with("splendor") {
+            Some("Splendor".to_string())
+        } else if low.starts_with("holdem") || low.starts_with("poker") || low.starts_with("texasholdem") {
+            Some("TexasHoldem".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn discover_onnx_models(&self) -> Vec<(String, PathBuf, String, Option<String>)> {
         let Ok(entries) = std::fs::read_dir(&self.models_dir) else {
             return Vec::new();
         };
@@ -840,29 +946,52 @@ impl BotCatalog {
                 let stem = p.file_stem()?.to_str()?.trim().to_string();
                 (!stem.is_empty()).then(|| {
                     let desc = format_onnx_description(&p, self.mcts_sims);
-                    (stem, p, desc)
+                    let game = Self::infer_onnx_game(&stem, &p);
+                    (stem, p, desc, game)
                 })
             })
             .collect()
     }
 
     pub async fn list_available(&self) -> BotCatalogSnapshot {
+        self.list_available_for_game(None).await
+    }
+
+    /// Discover bots compatible with `game_filter` (`None` returns all games for lobby/admin views).
+    pub async fn list_available_for_game(&self, game_filter: Option<&str>) -> BotCatalogSnapshot {
+        let heur_desc = match game_filter {
+            Some(g) if g.eq_ignore_ascii_case("TexasHoldem") => {
+                "Built-in Hold'em heuristic bot (preflop + equity/pot-odds)".to_string()
+            }
+            Some(g) => format!("Built-in fast rule-based bot ({g})"),
+            None => "Built-in fast rule-based bot".to_string(),
+        };
         let mut bots = vec![BotCatalogEntry {
             id: 0,
             name: "heuristic".to_string(),
             kind: "builtin".to_string(),
-            description: "Built-in fast rule-based bot".to_string(),
+            description: heur_desc,
+            game: None,
             model_path: None,
         }];
 
         let onnx_models = self.discover_onnx_models();
-        let onnx_model_count = onnx_models.len();
-        for (stem, path, desc) in onnx_models {
+        let mut onnx_model_count = 0usize;
+        for (stem, path, desc, game) in onnx_models {
+            if let Some(filter) = game_filter {
+                match game.as_deref() {
+                    Some(g) if g.eq_ignore_ascii_case(filter) => {}
+                    Some(_) => continue,
+                    None => continue, // Unlabeled ONNX models are hidden from mismatched rooms
+                }
+            }
+            onnx_model_count += 1;
             bots.push(BotCatalogEntry {
                 id: bots.len(),
                 name: stem,
                 kind: "onnx".to_string(),
                 description: desc,
+                game,
                 model_path: Some(path),
             });
         }
@@ -885,6 +1014,7 @@ impl BotCatalog {
                             name: m.name,
                             kind: "ollama".to_string(),
                             description: desc,
+                            game: None,
                             model_path: None,
                         });
                     }
@@ -909,11 +1039,19 @@ impl BotCatalog {
     }
 
     pub async fn create_bot(&self, target: &str) -> Result<(BotCatalogEntry, Arc<dyn BotAgent>), String> {
+        self.create_bot_for_game(target, None).await
+    }
+
+    pub async fn create_bot_for_game(
+        &self,
+        target: &str,
+        game_filter: Option<&str>,
+    ) -> Result<(BotCatalogEntry, Arc<dyn BotAgent>), String> {
         let query = target.trim();
         if query.is_empty() {
             return Err("Specify a bot id or name (run `bot list` to see available bots)".to_string());
         }
-        let snap = self.list_available().await;
+        let snap = self.list_available_for_game(game_filter).await;
 
         let matched = if let Ok(id_num) = query.parse::<usize>() {
             snap.bots.iter().find(|b| b.id == id_num).cloned()
@@ -1238,5 +1376,38 @@ mod onnx_tests {
                 100.0 / bench_players as f64
             );
         }
+    }
+
+    #[test]
+    fn test_holdem_policy_sample_onnx_bot() {
+        let Ok(raw) = std::env::var("TEST_HOLDEM_ONNX_MODEL") else {
+            return;
+        };
+        let path = PathBuf::from(&raw);
+        assert!(path.is_file(), "TEST_HOLDEM_ONNX_MODEL='{raw}' not found");
+        let bot = OnnxMctsBot::load("holdem_test", &path, 64)
+            .expect("tract-onnx must load Hold'em R-NaD ONNX cleanly");
+        assert!(bot.policy_sample, "Hold'em meta.json must trigger policy_sample mode");
+
+        use boardgame_holdem::{HoldemMatch, encoding::{apply_action_id, legal_action_mask}};
+        let players: Vec<String> = (1..=6).map(|i| format!("Seat{i}")).collect();
+        let cfg = BTreeMap::from([("max_hands".to_string(), json!(2))]);
+        let mut m = HoldemMatch::setup(&players, Some(2026), &cfg).unwrap();
+
+        let t0 = Instant::now();
+        let mut decisions = 0usize;
+        while !m.state.is_over && decisions < 300 {
+            let mask = legal_action_mask(&m.state, m.state.current_idx);
+            let act = bot.pick_action_id(&m.state);
+            assert!(mask[act], "Sampled Hold'em action {act} must be legal");
+            apply_action_id(&mut m.state, act).unwrap();
+            decisions += 1;
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (decisions.max(1) as f64);
+        println!(
+            "[Hold'em ONNX Test] 6P policy_sample: {decisions} decisions, avg={avg_ms:.3}ms/move (over={})",
+            m.state.is_over
+        );
+        assert!(m.state.is_over);
     }
 }

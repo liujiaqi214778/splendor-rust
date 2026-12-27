@@ -10,6 +10,7 @@ use crate::base::GameFactory;
 #[derive(Clone, Default)]
 pub struct GameRegistry {
     factories: HashMap<String, Arc<dyn GameFactory>>,
+    aliases: HashMap<String, String>,
     order: Vec<String>,
 }
 
@@ -26,8 +27,17 @@ impl GameRegistry {
         self.factories.insert(key, factory);
     }
 
+    pub fn register_alias(&mut self, alias: &str, canonical_name: &str) {
+        let a = alias.trim().to_lowercase();
+        let c = canonical_name.trim().to_lowercase();
+        if !a.is_empty() && self.factories.contains_key(&c) {
+            self.aliases.insert(a, c);
+        }
+    }
+
     pub fn get(&self, name: &str) -> Result<Arc<dyn GameFactory>, String> {
-        let key = name.trim().to_lowercase();
+        let raw = name.trim().to_lowercase();
+        let key = self.aliases.get(&raw).cloned().unwrap_or(raw);
         self.factories.get(&key).cloned().ok_or_else(|| {
             let available = self.list_names().join(", ");
             format!("Unknown game '{name}'. Available: [{available}]")

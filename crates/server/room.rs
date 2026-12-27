@@ -567,6 +567,7 @@ impl RoomInner {
 
 pub struct Room {
     pub room_id: u32,
+    game_name: &'static str,
     compute: ComputePool,
     inner: Mutex<RoomInner>,
 }
@@ -582,9 +583,11 @@ impl Room {
         let mut config = factory.default_config();
         config.insert("turn_timeout".to_string(), json!(timeout));
         let max_seats = factory.max_players();
+        let game_name = factory.name();
 
         Arc::new(Self {
             room_id,
+            game_name,
             compute,
             inner: Mutex::new(RoomInner {
                 room_id,
@@ -601,6 +604,10 @@ impl Room {
                 bot_task: None,
             }),
         })
+    }
+
+    pub fn game_name(&self) -> &'static str {
+        self.game_name
     }
 
     pub async fn summary_typed(&self) -> RoomSummary {

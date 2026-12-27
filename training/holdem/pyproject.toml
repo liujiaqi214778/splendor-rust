@@ -1,0 +1,15 @@
+[project]
+name = "holdem-train"
+version = "0.1.0"
+description = "DeepMind R-NaD (Regularized Nash Dynamics) training & ONNX export pipeline for 2-10P Texas Hold'em"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "maturin>=1.8.0",
+    "numpy>=2.2.0",
+    "onnx>=1.17.0",
+    "onnxscript>=0.2.0",
+    "torch>=2.6.0",
+]
+
+[tool.uv]
+package = false

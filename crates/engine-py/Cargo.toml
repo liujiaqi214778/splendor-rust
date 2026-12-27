@@ -1,16 +1,17 @@
 [package]
-name = "splendor-engine-py"
+name = "boardgame-engine-py"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
 [lib]
-name = "splendor_engine_py"
+name = "boardgame_engine_py"
 path = "lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
 boardgame-engine = { path = "../engine" }
+boardgame-holdem = { path = "../games/holdem" }
 boardgame-splendor = { path = "../games/splendor" }
 numpy = "0.24"
 pyo3 = { version = "0.24", features = ["extension-module"] }

@@ -13,6 +13,7 @@ path = "main.rs"
 
 [dependencies]
 boardgame-engine = { path = "../engine" }
+boardgame-holdem = { path = "../games/holdem" }
 boardgame-protocol = { path = "../protocol" }
 boardgame-splendor = { path = "../games/splendor" }
 clap.workspace = true

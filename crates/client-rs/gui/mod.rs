@@ -3,9 +3,11 @@
 //! Shares `crate::net::NetworkClient` and `boardgame-protocol` v2.0 with the pure CLI client.
 //! Zero game rules live here—all validation and state transitions remain on `boardgame-server`.
 
+mod holdem_gui;
 mod splendor_gui;
 mod theme;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::SinkExt;
@@ -18,6 +20,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::net::NetworkClient;
 use crate::render::format_room_config;
+use holdem_gui::{HoldemMsg, HoldemUiState};
 use splendor_gui::{SplendorMsg, SplendorUiState};
 use theme::{
     BG_OBSIDIAN, CYAN, CYAN_BG, DANGER, DANGER_BG, EMERALD, EMERALD_BG, GOLD, GOLD_BRIGHT,
@@ -62,8 +65,7 @@ struct App {
     seat: Option<usize>,
     ready: bool,
     delegated_model: Option<String>,
-    timeout_input: String,
-    target_score_input: String,
+    config_inputs: BTreeMap<String, String>,
     available_bots: Vec<Value>,
     // Active Game
     active_game: Option<String>,
@@ -71,6 +73,7 @@ struct App {
     game_over_summary: Option<String>,
     turn_timeout_sec: u64,
     splendor: SplendorUiState,
+    holdem: HoldemUiState,
     // Sidebar feed & chat
     logs: Vec<String>,
     chat_input: String,
@@ -90,7 +93,7 @@ enum Message {
     // Lobby
     RefreshLobby,
     LobbyLoaded(Result<Value, String>),
-    CreateRoom,
+    CreateRoom(String),
     JoinRoom(u64),
     RoomEntered(Result<Value, String>),
     // Room
@@ -100,8 +103,7 @@ enum Message {
     SeatUpdated(Result<Value, String>),
     ToggleReady,
     ReadyToggled(Result<Value, String>),
-    TimeoutInputChanged(String),
-    TargetScoreInputChanged(String),
+    ConfigInputChanged(String, String),
     ApplyRoomConfig,
     ConfigUpdated(Result<Value, String>),
     FetchBots,
@@ -112,6 +114,7 @@ enum Message {
     BotRemoved(Result<Value, String>),
     // Gameplay
     Splendor(SplendorMsg),
+    Holdem(HoldemMsg),
     ActionResult(Result<Value, String>),
     DelegateTo(String),
     StopDelegate,
@@ -146,14 +149,14 @@ impl App {
             seat: None,
             ready: false,
             delegated_model: None,
-            timeout_input: "0".to_string(),
-            target_score_input: "15".to_string(),
+            config_inputs: BTreeMap::new(),
             available_bots: Vec::new(),
             active_game: None,
             game_view: None,
             game_over_summary: None,
             turn_timeout_sec: 0,
             splendor: SplendorUiState::default(),
+            holdem: HoldemUiState::default(),
             logs: Vec::new(),
             chat_input: String::new(),
         };
@@ -205,6 +208,7 @@ impl App {
         self.game_view = None;
         self.game_over_summary = None;
         self.splendor.reset();
+        self.holdem.reset();
     }
 
     fn reset_room_state(&mut self) {
@@ -212,16 +216,20 @@ impl App {
         self.seat = None;
         self.ready = false;
         self.delegated_model = None;
+        self.available_bots.clear();
         self.reset_game_state();
     }
 
     fn sync_room_state(&mut self, room: Value) {
         if let Some(cfg) = room.get("config").and_then(|c| c.as_object()) {
-            if let Some(t) = cfg.get("turn_timeout").and_then(|v| v.as_u64()) {
-                self.timeout_input = t.to_string();
-            }
-            if let Some(s) = cfg.get("target_score").and_then(|v| v.as_u64()) {
-                self.target_score_input = s.to_string();
+            self.config_inputs.clear();
+            for (k, v) in cfg {
+                let s = v
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(String::from))
+                    .unwrap_or_else(|| v.to_string());
+                self.config_inputs.insert(k.clone(), s);
             }
         }
         self.seat = None;
@@ -368,16 +376,19 @@ impl App {
                 }
                 Task::none()
             }
-            Message::CreateRoom => self.rpc("room.create", json!({}), Message::RoomEntered),
+            Message::CreateRoom(game) => self.rpc("room.create", json!({ "game": game }), Message::RoomEntered),
             Message::JoinRoom(room_id) => self.rpc("room.join", json!({ "room_id": room_id }), Message::RoomEntered),
             Message::RoomEntered(res) => match res {
                 Ok(data) => {
                     let room_val = data["room"].clone();
                     let is_playing = room_val["status"].as_str() == Some("PLAYING");
                     let rid = room_val["room_id"].as_u64().unwrap_or(0);
+                    let maxp = room_val["max_players"].as_u64().unwrap_or(4);
                     self.sync_room_state(room_val);
+                    self.available_bots.clear();
                     self.game_over_summary = None;
                     self.splendor.reset();
+                    self.holdem.reset();
                     self.status_error = None;
                     if is_playing {
                         self.screen = if self.game_view.is_some() { Screen::Game } else { Screen::Room };
@@ -387,7 +398,7 @@ impl App {
                         self.active_game = None;
                         self.game_view = None;
                         self.push_log(format!(
-                            "Entered Room #{rid} (spectating — pick an empty seat 1-4 to play)."
+                            "Entered Room #{rid} (spectating — pick an empty seat 1-{maxp} to play)."
                         ));
                     }
                     self.rpc("bot.list", json!({}), Message::BotsLoaded)
@@ -420,21 +431,19 @@ impl App {
             }),
             Message::ToggleReady => self.rpc("room.ready", json!({}), Message::ReadyToggled),
             Message::ReadyToggled(res) => self.apply_room_result(res, false, |_, _| {}),
-            Message::TimeoutInputChanged(s) => {
-                self.timeout_input = s;
-                Task::none()
-            }
-            Message::TargetScoreInputChanged(s) => {
-                self.target_score_input = s;
+            Message::ConfigInputChanged(key, val) => {
+                self.config_inputs.insert(key, val);
                 Task::none()
             }
             Message::ApplyRoomConfig => {
                 let mut settings = serde_json::Map::new();
-                if let Ok(t) = self.timeout_input.trim().parse::<u64>() {
-                    settings.insert("turn_timeout".to_string(), json!(t));
-                }
-                if let Ok(sc) = self.target_score_input.trim().parse::<u64>() {
-                    settings.insert("target_score".to_string(), json!(sc));
+                for (k, raw) in &self.config_inputs {
+                    let trimmed = raw.trim();
+                    if let Ok(n) = trimmed.parse::<u64>() {
+                        settings.insert(k.clone(), json!(n));
+                    } else if !trimmed.is_empty() {
+                        settings.insert(k.clone(), json!(trimmed));
+                    }
                 }
                 self.rpc("room.config", json!({ "settings": settings }), Message::ConfigUpdated)
             }
@@ -462,6 +471,7 @@ impl App {
                 app.push_log(format!("Removed bot {}.", data["removed"].as_str().unwrap_or("Bot")));
             }),
             Message::Splendor(msg) => self.update_splendor(msg),
+            Message::Holdem(msg) => self.update_holdem(msg),
             Message::ActionResult(res) => {
                 match res {
                     Ok(_) => self.status_error = None,
@@ -619,6 +629,9 @@ impl App {
         if game.eq_ignore_ascii_case("splendor") {
             return self.view_splendor_game();
         }
+        if matches!(game.to_lowercase().as_str(), "texasholdem" | "holdem" | "poker") {
+            return self.view_holdem_game();
+        }
         container(text(format!("No GUI renderer available for game '{game}'.")).size(16).color(TEXT_MUTED))
             .center_x(Length::Fill)
             .center_y(Length::Fill)
@@ -706,7 +719,8 @@ impl App {
                 text(format!("Lobby  ·  Logged in as {}", self.username)).size(14).color(TEXT_MUTED),
                 Space::with_width(Length::Fill),
                 button(text("Refresh").size(13)).padding([7, 14]).style(secondary_button_style).on_press(Message::RefreshLobby),
-                button(text("+ New Room").size(13)).padding([7, 14]).style(gold_button_style).on_press(Message::CreateRoom),
+                button(text("+ Splendor").size(13)).padding([7, 14]).style(gold_button_style).on_press(Message::CreateRoom("Splendor".to_string())),
+                button(text("+ Hold'em").size(13)).padding([7, 14]).style(emerald_button_style).on_press(Message::CreateRoom("TexasHoldem".to_string())),
                 button(text("Disconnect").size(13)).padding([7, 14]).style(danger_button_style).on_press(Message::DisconnectPressed),
             ]
             .spacing(10)
@@ -883,28 +897,30 @@ impl App {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let settings_box = container(
-            column![
-                text("PRE-GAME SETTINGS").size(13).color(TEXT_MUTED),
-                row![
-                    column![
-                        text("Turn Timeout (sec, 0=Unlimited)").size(11).color(TEXT_MUTED),
-                        text_input("0", &self.timeout_input).on_input(Message::TimeoutInputChanged).padding(8).style(dark_input_style),
-                    ]
-                    .spacing(4)
-                    .width(Length::FillPortion(1)),
-                    column![
-                        text("Target Score (5-30)").size(11).color(TEXT_MUTED),
-                        text_input("15", &self.target_score_input).on_input(Message::TargetScoreInputChanged).padding(8).style(dark_input_style),
-                    ]
-                    .spacing(4)
-                    .width(Length::FillPortion(1)),
-                    button(text("Apply Settings").size(13)).padding([9, 16]).style(secondary_button_style).on_press(Message::ApplyRoomConfig),
+        let mut cfg_row = iced::widget::Row::new().spacing(10).align_y(Alignment::End);
+        for (k, val) in &self.config_inputs {
+            let key_clone = k.clone();
+            cfg_row = cfg_row.push(
+                column![
+                    text(k.as_str()).size(11).color(TEXT_MUTED),
+                    text_input("", val)
+                        .on_input(move |s| Message::ConfigInputChanged(key_clone.clone(), s))
+                        .padding(8)
+                        .style(dark_input_style),
                 ]
-                .spacing(12)
-                .align_y(Alignment::End),
-            ]
-            .spacing(10),
+                .spacing(4)
+                .width(Length::FillPortion(1)),
+            );
+        }
+        cfg_row = cfg_row.push(
+            button(text("Apply Settings").size(13))
+                .padding([9, 16])
+                .style(secondary_button_style)
+                .on_press(Message::ApplyRoomConfig),
+        );
+
+        let settings_box = container(
+            column![text("PRE-GAME SETTINGS").size(13).color(TEXT_MUTED), cfg_row].spacing(10),
         )
         .padding(14)
         .width(Length::Fill)
@@ -974,7 +990,7 @@ impl App {
             } else if pcnt >= minp && all_bots {
                 ("Start Bot Match (Spectate)", 15, emerald_button_style, Some(Message::ToggleReady))
             } else {
-                ("Pick an empty seat (1-4) to play, or add 2+ bots to watch", 14, secondary_button_style, None)
+                ("Pick an empty seat to play, or add 2+ bots to watch", 14, secondary_button_style, None)
             };
 
         let ready_btn = button(
@@ -988,8 +1004,8 @@ impl App {
         let left_main = column![
             container(
                 column![
-                    text("ROOM SEATS (Click 'Sit Here' to join a seat)").size(13).color(TEXT_MUTED),
-                    seat_col,
+                    text(format!("ROOM SEATS 1-{maxp} (Click 'Sit Here' to join a seat)")).size(13).color(TEXT_MUTED),
+                    scrollable(seat_col).height(Length::Fill),
                     horizontal_rule(1),
                     spectators_row,
                 ]
@@ -997,6 +1013,7 @@ impl App {
             )
             .padding(14)
             .width(Length::Fill)
+            .height(Length::Fill)
             .style(panel_style),
             settings_box,
             bots_box,

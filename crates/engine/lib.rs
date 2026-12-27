@@ -6,6 +6,7 @@ pub mod compute;
 pub mod gumbel_mcts;
 pub mod mcts;
 pub mod registry;
+pub mod rnad;
 pub mod training;
 
 pub use base::{DomainEvent, GameFactory, GameMatch, LegalAction, NeuralState, RuleError};
@@ -15,6 +16,7 @@ pub use gumbel_mcts::{
 };
 pub use mcts::{LeafValue, MAX_SEATS, MctsConfig, relative_seat_values, run_determinized_mcts};
 pub use registry::GameRegistry;
+pub use rnad::{RnadEpisodeBatch, RnadEvalEngine, RnadEvalSummary, RnadGame, RnadRolloutEngine};
 pub use training::{
     BatchedEvalEngine, EvalSummary, GumbelSelfPlayEngine, SelfPlayBatch, TrainingGame,
     benchmark_builtins,

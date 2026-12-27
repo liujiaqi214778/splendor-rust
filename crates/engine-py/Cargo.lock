@@ -21,6 +21,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "boardgame-engine-py"
+version = "0.1.0"
+dependencies = [
+ "boardgame-engine",
+ "boardgame-holdem",
+ "boardgame-splendor",
+ "numpy",
+ "pyo3",
+]
+
+[[package]]
+name = "boardgame-holdem"
+version = "0.1.0"
+dependencies = [
+ "boardgame-engine",
+ "rand",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "boardgame-splendor"
 version = "0.1.0"
 dependencies = [
@@ -467,16 +488,6 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys",
-]
-
-[[package]]
-name = "splendor-engine-py"
-version = "0.1.0"
-dependencies = [
- "boardgame-engine",
- "boardgame-splendor",
- "numpy",
- "pyo3",
 ]
 
 [[package]]

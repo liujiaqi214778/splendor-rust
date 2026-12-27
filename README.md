@@ -9,9 +9,9 @@
 
 A minimal, high-concurrency board game framework and AI lab built in **Rust (Tokio + Rayon + `tract-onnx`)** and **PyTorch**. Built to teach three things clearly:
 
-1. **Async Server Framework (`crates/server`)**: Game-agnostic TCP/JSON server, per-room `Mutex` isolation, non-blocking write queues, turn timers, spectator/seat management, and lock-free bot dispatch.
-2. **Pure Game Engine & Games (`crates/engine`, `crates/games/splendor`)**: Game-agnostic `GameMatch` / `GameFactory` traits, **Determinized PUCT & Gumbel MCTS** (`mcts.rs`, `gumbel_mcts.rs`), plus official 2–4 player **Splendor** in its own crate.
-3. **RL Training & Serving (`crates/engine-py`, `training/splendor/`)**: Single-source-of-truth Rust encoder (`541`-dim obs, `72` actions, 5! color symmetry), thin PyO3 glue for batched **Determinized Gumbel AlphaZero**, **Entity Transformer**, exported to ONNX for pure-Rust `tract-onnx` + parallel MCTS inference.
+1. **Async Server Framework (`crates/server`)**: Game-agnostic TCP/JSON server, per-room `Mutex` isolation, non-blocking write queues, turn timers, spectator/seat management, and lock-free bot dispatch (MCTS & direct policy sampling).
+2. **Pure Game Engine & Games (`crates/engine`, `crates/games/{splendor,holdem}`)**: Game-agnostic `GameMatch` / `GameFactory` traits, **Gumbel AlphaZero (`gumbel_mcts.rs`)**, **R-NaD (`rnad.rs`)**, plus official 2–4P **Splendor** and 2–10P **No-Limit Texas Hold'em** crates.
+3. **RL Training & Serving (`crates/engine-py`, `training/{splendor,holdem}/`)**: Shared `boardgame_engine_py` PyO3 glue driving batched **Gumbel AlphaZero** (Splendor) and **DeepMind R-NaD** (Texas Hold'em), exported to ONNX for pure-Rust `tract-onnx` serving.
 
 ![Architecture](docs/assets/architecture.svg)
 
@@ -22,8 +22,9 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 | Doc | Scope |
 |---|---|
 | **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Server framework, concurrency, `GameMatch` / `NeuralState` API, and lock-free bot pipeline |
-| **[Splendor Guide](crates/games/splendor/README.md)** ([中文](crates/games/splendor/README.zh-CN.md)) | Official Splendor rules, turn state machine, and in-game commands |
-| **[AI Training & MCTS](training/splendor/README.md)** | From-scratch Gumbel AlphaZero, Entity Transformer (`1m` / `3m` / `8m`), ONNX export & 4-layer benchmarks |
+| **[Splendor Guide](crates/games/splendor/README.md)** ([中文](crates/games/splendor/README.zh-CN.md)) | Official 2–4P Splendor rules, turn state machine, and in-game commands |
+| **[Texas Hold'em Guide](crates/games/holdem/README.md)** ([中文](crates/games/holdem/README.zh-CN.md)) | 2–10P No-Limit Texas Hold'em rules, side pots, and in-game commands |
+| **[Splendor AI (Gumbel AZ)](training/splendor/README.md)** · **[Hold'em AI (R-NaD)](training/holdem/README.md)** | From-scratch Gumbel AlphaZero (`1m`/`3m`/`8m`) & DeepMind R-NaD, ONNX export & benchmarks |
 | **[ADDING_A_GAME.md](docs/ADDING_A_GAME.md)** | Minimal checklist to plug in a new board game (rules + optional ONNX/MCTS) |
 | **[PROTOCOL.md](docs/PROTOCOL.md)** · **[cli-cmd.md](docs/cli-cmd.md)** | Wire protocol v2.0, server flags, admin console, and CLI commands |
 | **[Ollama Guide](LLM/Ollama/README.md)** · **[MCP Guide](client-py/MCP_README.md)** | Local LLM bots via Ollama and desktop AI agents via MCP |

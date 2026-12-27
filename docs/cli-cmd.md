@@ -11,7 +11,7 @@ cargo run --release -p boardgame-server -- [OPTIONS]
 | Flag | Default | Purpose |
 |---|---|---|
 | `--host <ADDR>` / `--port <PORT>` | `127.0.0.1` / `26104` | Bind address (`0.0.0.0` for LAN) and TCP port |
-| `--max-players <N>` / `--rooms <N>` | `30` / `4` | Online player cap and initial Splendor rooms |
+| `--max-players <N>` / `--rooms <N>` | `30` / `4` | Online player cap and initial rooms (2 Splendor + 2 Texas Hold'em) |
 | `--turn-timeout <SEC>` | `0` | Default per-turn timeout (`0` = unlimited) |
 | `--cpu-threads <N>` | auto | Rayon worker threads in `ComputePool` |
 | `--models-dir <DIR>` / `--mcts-sims <N>` | `models` / `64` | Local `.onnx` bot directory and MCTS simulations (`0` = pure policy) |
@@ -33,11 +33,11 @@ cargo run --release -p boardgame-server -- [OPTIONS]
 | Command | Alias | Action |
 |---|---|---|
 | `refresh` | `ls` | Refresh players and room list |
-| `create [game]` | — | Create and enter room as spectator (default `Splendor`) |
+| `create [game]` | — | Create and enter room as spectator (`Splendor`, `TexasHoldem` / `holdem`) |
 | `join <room_id>` | `cd <id>` | Enter a `WAITING` or `PLAYING` room as spectator |
-| `cd <1..4>` / `cd 0` | `join <1..4>` | Sit in Seat `#1..#4`, or stand up to spectators (`cd 0`) |
-| `info [room_id]` / `set [k v]` | — | Inspect room or update settings (`timeout`, `target_score`) |
-| `bot list` / `bot add <id\|name>` / `bot rm [name]` | — | List, add (auto-ready), or remove bots |
+| `cd <1..N>` / `cd 0` | `join <1..N>` | Sit in Seat `#1..#N`, or stand up to spectators (`cd 0`) |
+| `info [room_id]` / `set [k v]` | — | Inspect room or update game settings (`timeout`, `target_score`, `starting_chips`, `small_blind`, `max_hands`) |
+| `bot list` / `bot add <id\|name>` / `bot rm [name]` | — | List (auto-filtered by current room's game), add, or remove bots |
 | `ready` | `start` | Toggle ready; spectators in an all-bot room (`>= 2`) start the match |
 | `leave` | `quit`, `cd ..` | Leave room (forfeits if seated in active match) |
 | `chat <msg>` / `send <user> <msg>` | — | Room/lobby chat or private whisper |
@@ -53,3 +53,12 @@ cargo run --release -p boardgame-server -- [OPTIONS]
 | `discard <colors...>` / `noble <idx>` | `d` / `n` | Resolve `DISCARD_GEMS` or `CHOOSE_NOBLE` sub-phase |
 | `pass` / `board` | `p` | Pass turn (only when no other move exists) / redraw board |
 | `auto list` / `auto <id\|name>` / `auto off` | — | Live in-match bot delegation |
+
+### Texas Hold'em Gameplay (2–10 Players)
+
+| Command | Alias | Action |
+|---|---|---|
+| `fold` | `f` | Fold hand (checks automatically if no bet to call) |
+| `check` / `call` | `c`, `x` | Check for free or call current bet |
+| `raise <amt>` | `r`, `b` | Bet or raise **to** total street amount `<amt>` |
+| `allin` | `a` | Push all remaining chips into the pot |

@@ -293,7 +293,7 @@ def run_train(
         _build_rust_engine()
 
     # Import after maturin build so freshly compiled native extension is loaded
-    import splendor_engine_py as engine
+    import boardgame_engine_py as engine
     from evaluate import eval_vs_builtin, eval_vs_model, run_benchmark
 
     target_hours = prof.default_hours if hours is None else hours

@@ -2,6 +2,7 @@
 
 #[cfg(feature = "gui")]
 mod gui;
+mod holdem_cli;
 mod net;
 mod render;
 mod splendor_cli;
@@ -21,6 +22,7 @@ use crate::render::{
 fn render_game_board(game: Option<&str>, view: &Value, viewer: &str) -> String {
     match game.unwrap_or("").to_lowercase().as_str() {
         "splendor" | "" => splendor_cli::render_board(view, viewer),
+        "texasholdem" | "holdem" | "poker" => holdem_cli::render_board(view, viewer),
         _ => serde_json::to_string_pretty(view).unwrap_or_default(),
     }
 }
@@ -28,6 +30,7 @@ fn render_game_board(game: Option<&str>, view: &Value, viewer: &str) -> String {
 fn parse_game_command(game: Option<&str>, tokens: &[&str]) -> Result<Value, String> {
     match game.unwrap_or("").to_lowercase().as_str() {
         "splendor" | "" => splendor_cli::parse_command(tokens),
+        "texasholdem" | "holdem" | "poker" => holdem_cli::parse_command(tokens),
         other => Err(format!("CLI parser not implemented for game '{other}'")),
     }
 }
@@ -35,6 +38,7 @@ fn parse_game_command(game: Option<&str>, tokens: &[&str]) -> Result<Value, Stri
 fn game_help(game: Option<&str>) -> &'static str {
     match game.unwrap_or("").to_lowercase().as_str() {
         "splendor" | "" => splendor_cli::help(),
+        "texasholdem" | "holdem" | "poker" => holdem_cli::help(),
         _ => lobby_help(),
     }
 }
@@ -42,6 +46,7 @@ fn game_help(game: Option<&str>) -> &'static str {
 fn resolve_command_help(game: Option<&str>, cmd: &str) -> Option<&'static str> {
     lobby_command_help(cmd).or_else(|| match game.unwrap_or("").to_lowercase().as_str() {
         "splendor" | "" => splendor_cli::command_help(cmd),
+        "texasholdem" | "holdem" | "poker" => holdem_cli::command_help(cmd),
         _ => None,
     })
 }

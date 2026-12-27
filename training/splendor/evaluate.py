@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 import torch
 
-import splendor_engine_py as engine
+import boardgame_engine_py as engine
 from model import (
     SplendorTransformer,
     default_onnx_filename,

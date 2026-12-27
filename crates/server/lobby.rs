@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use boardgame_engine::{ComputePool, GameRegistry};
+use boardgame_holdem::HoldemFactory;
 use boardgame_splendor::SplendorFactory;
 use boardgame_protocol::{
     ERR_AUTH, ERR_FULL, ERR_INVALID_REQ, ERR_LOCKED, ERR_NOT_FOUND, ERR_ROOM_STATE, ERR_VERSION,
@@ -59,21 +60,49 @@ impl LobbyManager {
         compute: ComputePool,
         bot_catalog: BotCatalog,
     ) -> Arc<Self> {
+        Self::new_with_initial_rooms(
+            max_players,
+            max_rooms,
+            &[(default_game, default_rooms)],
+            default_game,
+            turn_timeout_override,
+            compute,
+            bot_catalog,
+        )
+    }
+
+    pub fn new_with_initial_rooms(
+        max_players: usize,
+        max_rooms: usize,
+        initial_rooms: &[(&str, usize)],
+        default_game: &str,
+        turn_timeout_override: Option<u64>,
+        compute: ComputePool,
+        bot_catalog: BotCatalog,
+    ) -> Arc<Self> {
         let mut registry = GameRegistry::new();
         registry.register(Arc::new(SplendorFactory));
-        let factory = registry.get(default_game).expect("default game must be registered");
+        registry.register(Arc::new(HoldemFactory));
+        registry.register_alias("holdem", "TexasHoldem");
+        registry.register_alias("poker", "TexasHoldem");
+        let default_factory = registry.get(default_game).expect("default game must be registered");
         let mut rooms = BTreeMap::new();
-        for rid in 0..(default_rooms as u32) {
-            rooms.insert(
-                rid,
-                Room::new(rid, factory.clone(), compute.clone(), turn_timeout_override),
-            );
+        let mut next_rid = 0u32;
+        for &(game_name, count) in initial_rooms {
+            let factory = registry.get(game_name).expect("initial room game must be registered");
+            for _ in 0..count {
+                rooms.insert(
+                    next_rid,
+                    Room::new(next_rid, factory.clone(), compute.clone(), turn_timeout_override),
+                );
+                next_rid += 1;
+            }
         }
 
         Arc::new(Self {
             max_players,
             max_rooms,
-            default_game: factory.name().to_string(),
+            default_game: default_factory.name().to_string(),
             turn_timeout_override,
             registry,
             compute,
@@ -83,7 +112,7 @@ impl LobbyManager {
                 players: HashMap::new(),
                 conn_to_name: HashMap::new(),
                 rooms,
-                next_room_id: default_rooms as u32,
+                next_room_id: next_rid,
                 locked: false,
                 total_attempts: 0,
                 total_logins: 0,
@@ -211,7 +240,7 @@ impl LobbyManager {
             "room.info" => self.handle_room_info(name, obj).await?,
             "room.config" => self.handle_room_config(name, handle, obj).await?,
             "room.ready" => self.handle_room_ready(name).await?,
-            "bot.list" => self.bot_catalog.list_available().await.to_client_json(),
+            "bot.list" => self.handle_bot_list(name, obj).await,
             "room.bot_add" => self.handle_room_bot_add(name, handle, obj).await?,
             "room.bot_remove" => self.handle_room_bot_remove(name, handle, obj).await?,
             "game.action" => self.handle_game_action(name, obj).await?,
@@ -470,6 +499,24 @@ impl LobbyManager {
         Ok(json!({ "ready": ready, "room": summary }))
     }
 
+    async fn handle_bot_list(&self, name: &str, data: &JsonObj) -> Value {
+        let explicit_game = data
+            .get("game")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let room_game = if explicit_game.is_none() {
+            self.current_room_of(name).await.map(|r| r.game_name())
+        } else {
+            None
+        };
+        let filter = explicit_game.or(room_game);
+        self.bot_catalog
+            .list_available_for_game(filter)
+            .await
+            .to_client_json()
+    }
+
     async fn handle_room_bot_add(
         &self,
         name: &str,
@@ -483,7 +530,7 @@ impl LobbyManager {
         )?;
         let (entry, agent) = self
             .bot_catalog
-            .create_bot(&target)
+            .create_bot_for_game(&target, Some(room.game_name()))
             .await
             .map_err(|msg| (ERR_NOT_FOUND, msg))?;
         let model = entry.name.clone();
@@ -531,7 +578,7 @@ impl LobbyManager {
             } else {
                 let (entry, agent) = self
                     .bot_catalog
-                    .create_bot(&target)
+                    .create_bot_for_game(&target, Some(room.game_name()))
                     .await
                     .map_err(|msg| (ERR_NOT_FOUND, msg))?;
                 Some((entry.name, agent))

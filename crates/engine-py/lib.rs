@@ -1,7 +1,10 @@
-//! Thin PyO3 + NumPy glue exposing `boardgame-engine`'s generic Gumbel AlphaZero self-play
-//! and Duplicate-Deal evaluator bound to `SplendorTrainingGame`.
+//! Thin PyO3 + NumPy glue exposing `boardgame-engine`'s generic Gumbel AlphaZero and
+//! R-NaD self-play/eval runners bound to registered games (Splendor & Texas Hold'em).
 //!
-//! All game rules, encoders, MCTS algorithms, and Rayon parallelism live in `crates/engine`.
+//! All game rules, encoders, MCTS/R-NaD algorithms, and Rayon parallelism live in `crates/engine`
+//! and `crates/games/*`.
+
+mod holdem;
 
 use boardgame_splendor::training::SplendorTrainingGame;
 use boardgame_engine::{
@@ -183,7 +186,7 @@ fn benchmark_builtins(
 }
 
 #[pymodule]
-fn splendor_engine_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn boardgame_engine_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OBS_DIM", G::OBS_DIM)?;
     m.add("ACTION_DIM", G::ACTION_DIM)?;
     m.add("AUX_DIM", G::AUX_DIM)?;
@@ -191,5 +194,6 @@ fn splendor_engine_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GumbelSelfPlayPool>()?;
     m.add_class::<BatchedEvalPool>()?;
     m.add_function(wrap_pyfunction!(benchmark_builtins, m)?)?;
+    holdem::register(m)?;
     Ok(())
 }

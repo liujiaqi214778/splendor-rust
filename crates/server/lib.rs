@@ -1113,4 +1113,139 @@ mod tests {
         server.shutdown_handle().notify_waiters();
         srv_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn test_holdem_room_create_alias_and_six_bot_exhibition() {
+        async fn recv_resp(stream: &mut JsonStream<TcpStream>, expected_id: &str) -> (bool, serde_json::Value) {
+            loop {
+                match stream.recv().await.unwrap().unwrap() {
+                    Envelope::Response { id, ok, data, .. } if id == expected_id => return (ok, data),
+                    _ => continue,
+                }
+            }
+        }
+
+        let compute = ComputePool::new(2).unwrap();
+        let models_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let catalog = crate::bot::BotCatalog::new("http://127.0.0.1:1", std::time::Duration::from_millis(50))
+            .with_models_dir(&models_dir, 16);
+        let lobby = LobbyManager::new_with_initial_rooms(
+            10,
+            10,
+            &[("Splendor", 2), ("TexasHoldem", 2)],
+            "Splendor",
+            None,
+            compute,
+            catalog,
+        );
+        let snap0 = lobby.lobby_snapshot().await;
+        assert_eq!(snap0["rooms"][0]["game"], json!("Splendor"));
+        assert_eq!(snap0["rooms"][1]["game"], json!("Splendor"));
+        assert_eq!(snap0["rooms"][2]["game"], json!("TexasHoldem"));
+        assert_eq!(snap0["rooms"][3]["game"], json!("TexasHoldem"));
+        let server = Arc::new(GameServer::new(lobby.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = server.clone();
+        let srv_task = tokio::spawn(async move {
+            srv.serve_listener(listener).await.unwrap();
+        });
+
+        let mut watcher = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+        watcher
+            .send(&Envelope::request_with_id(
+                "l1",
+                "auth.login",
+                json!({"name": "watcher", "version": PROTOCOL_VERSION}),
+            ))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "l1").await;
+        assert!(ok);
+
+        // Create a Texas Hold'em room via alias "holdem" (supports 2..=10 seats)
+        watcher
+            .send(&Envelope::request_with_id("cr", "room.create", json!({"game": "holdem"})))
+            .await
+            .unwrap();
+        let (ok, data) = recv_resp(&mut watcher, "cr").await;
+        assert!(ok);
+        assert_eq!(data["room"]["game"], json!("TexasHoldem"));
+        assert_eq!(data["room"]["min_players"], json!(2));
+        assert_eq!(data["room"]["max_players"], json!(10));
+
+        // Bot catalog inside Hold'em room MUST filter out Splendor ONNX bots
+        watcher
+            .send(&Envelope::request_with_id("bl", "bot.list", json!({})))
+            .await
+            .unwrap();
+        let (ok, bl_data) = recv_resp(&mut watcher, "bl").await;
+        assert!(ok);
+        let listed_bots = bl_data["bots"].as_array().unwrap();
+        assert!(listed_bots.iter().any(|b| b["name"] == json!("heuristic")));
+        assert!(
+            !listed_bots
+                .iter()
+                .any(|b| b["name"].as_str().unwrap_or("").starts_with("splendor")),
+            "Splendor bots must NOT appear inside a TexasHoldem room: {listed_bots:?}"
+        );
+
+        // Configure 2-hand exhibition and add 6 Heuristic bots
+        watcher
+            .send(&Envelope::request_with_id(
+                "cfg",
+                "room.config",
+                json!({"settings": {"max_hands": 2, "starting_chips": 500, "small_blind": 5}}),
+            ))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "cfg").await;
+        assert!(ok);
+
+        for i in 0..6 {
+            let rid = format!("b{i}");
+            watcher
+                .send(&Envelope::request_with_id(&rid, "room.bot_add", json!({"target": "0"})))
+                .await
+                .unwrap();
+            let (ok, _) = recv_resp(&mut watcher, &rid).await;
+            assert!(ok);
+        }
+
+        // Start 6-bot exhibition as spectator and verify hole cards remain hidden
+        watcher
+            .send(&Envelope::request_with_id("go", "room.ready", json!({})))
+            .await
+            .unwrap();
+        let (ok, _) = recv_resp(&mut watcher, "go").await;
+        assert!(ok);
+
+        let mut saw_ended = false;
+        let mut saw_hidden_view = false;
+        for _ in 0..300 {
+            let env = tokio::time::timeout(std::time::Duration::from_secs(10), watcher.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Envelope::Event { event, data } = env {
+                if event == "game.state" {
+                    if let Some(players) = data["view"]["players"].as_array() {
+                        if players.iter().any(|p| p["hole"][0]["hidden"] == json!(true)) {
+                            saw_hidden_view = true;
+                        }
+                    }
+                } else if event == "game.ended" {
+                    saw_ended = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_hidden_view, "spectator must not see bots' live hole cards");
+        assert!(saw_ended, "6-bot 2-hand Hold'em exhibition must complete cleanly");
+
+        server.shutdown_handle().notify_waiters();
+        srv_task.await.unwrap();
+    }
 }
