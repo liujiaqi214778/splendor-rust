@@ -11,6 +11,69 @@ use rayon::prelude::*;
 
 use crate::base::NeuralState;
 
+/// Maximum seats supported by fixed-size multi-player value vectors.
+pub const MAX_SEATS: usize = 4;
+
+/// Numerically stable temperature-scaled softmax over a contiguous slice of logits.
+pub fn softmax_slice(logits: &[f32], temp: f32) -> Vec<f32> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let inv_t = 1.0 / temp.max(0.1);
+    let max_l = logits
+        .iter()
+        .map(|&v| v * inv_t)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut exps = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f32;
+    for &l in logits {
+        let e = (l * inv_t - max_l).exp();
+        exps.push(e);
+        sum += e;
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return vec![1.0 / (logits.len() as f32); logits.len()];
+    }
+    for e in &mut exps {
+        *e /= sum;
+    }
+    exps
+}
+
+/// Convert clockwise relative seat values `[v_actor, v_opp1, ...]` into zero-mean absolute seat values.
+#[inline]
+pub fn rel_to_abs_zero_mean(rel: &[f32], actor_idx: usize, num_players: usize) -> [f32; MAX_SEATS] {
+    let k = num_players.min(MAX_SEATS);
+    let mut clamped = [0.0f32; MAX_SEATS];
+    let mut sum = 0.0f32;
+    for o in 0..k {
+        let v = rel.get(o).copied().unwrap_or(0.0);
+        let v = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        clamped[o] = v;
+        sum += v;
+    }
+    let mean = if k > 0 { sum / (k as f32) } else { 0.0 };
+    let mut abs = [0.0f32; MAX_SEATS];
+    for o in 0..k {
+        abs[(actor_idx + o) % k] = (clamped[o] - mean).clamp(-1.0, 1.0);
+    }
+    abs
+}
+
+/// Rotate absolute seat values into clockwise relative order `[v_actor, v_opp1, ...]`.
+#[inline]
+pub fn relative_seat_values<const N: usize>(abs_values: &[f32], actor_idx: usize) -> [f32; N] {
+    let n = abs_values.len();
+    let mut out = [0.0f32; N];
+    if n == 0 {
+        return out;
+    }
+    for offset in 0..n.min(N) {
+        out[offset] = abs_values[(actor_idx + offset) % n];
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct MctsConfig {
     pub num_simulations: usize,
@@ -59,18 +122,8 @@ impl LeafValue {
                 out
             }
             Self::PerSeat(arr) => {
-                let k = num_players.min(arr.len());
-                let clamped: Vec<f32> = arr[..k].iter().map(|v| v.clamp(-1.0, 1.0)).collect();
-                let mean = if k > 0 {
-                    clamped.iter().sum::<f32>() / (k as f32)
-                } else {
-                    0.0
-                };
-                let mut out = vec![0.0f32; num_players];
-                for (offset, &val) in clamped.iter().enumerate() {
-                    out[(actor_idx + offset) % num_players] = (val - mean).clamp(-1.0, 1.0);
-                }
-                out
+                let abs = rel_to_abs_zero_mean(arr, actor_idx, num_players);
+                abs[..num_players.min(MAX_SEATS)].to_vec()
             }
         }
     }
@@ -153,29 +206,11 @@ impl MctsNode {
 }
 
 fn masked_softmax(logits: &[f32], legal: &[usize], temp: f32) -> Vec<f32> {
-    if legal.is_empty() {
-        return Vec::new();
-    }
-    let inv_t = 1.0 / temp.max(0.1);
-    let max_l = legal
+    let gathered: Vec<f32> = legal
         .iter()
-        .map(|&a| logits.get(a).copied().unwrap_or(0.0) * inv_t)
-        .fold(f32::NEG_INFINITY, f32::max);
-
-    let mut exps = Vec::with_capacity(legal.len());
-    let mut sum = 0.0f32;
-    for &a in legal {
-        let e = (logits.get(a).copied().unwrap_or(0.0) * inv_t - max_l).exp();
-        exps.push(e);
-        sum += e;
-    }
-    if sum <= 0.0 || !sum.is_finite() {
-        return vec![1.0 / (legal.len() as f32); legal.len()];
-    }
-    for e in &mut exps {
-        *e /= sum;
-    }
-    exps
+        .map(|&a| logits.get(a).copied().unwrap_or(0.0))
+        .collect();
+    softmax_slice(&gathered, temp)
 }
 
 /// Run Determinized PUCT MCTS (parallel across determinized worlds via Rayon) and return chosen action ID.

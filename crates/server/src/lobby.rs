@@ -39,6 +39,7 @@ struct LobbyInner {
 pub struct LobbyManager {
     max_players: usize,
     max_rooms: usize,
+    default_game: String,
     turn_timeout_override: Option<u64>,
     registry: GameRegistry,
     compute: ComputePool,
@@ -70,6 +71,7 @@ impl LobbyManager {
         Arc::new(Self {
             max_players,
             max_rooms,
+            default_game: factory.name().to_string(),
             turn_timeout_override,
             registry,
             compute,
@@ -306,7 +308,7 @@ impl LobbyManager {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Splendor");
+            .unwrap_or(&self.default_game);
         let factory = self.registry.get(game_name).map_err(|msg| (ERR_NOT_FOUND, msg))?;
 
         let prev_room = self.current_room_of(name).await;

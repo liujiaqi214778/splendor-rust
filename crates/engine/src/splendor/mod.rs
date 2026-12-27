@@ -1,10 +1,19 @@
 //! Splendor `GameFactory` & `GameMatch` adapter (JSON action parsing, events, view cropping).
 //!
-//! Pure game rules live in `rules.rs`; AI encoder, heuristics & `NeuralState` live in `ai.rs`.
+//! Module layout:
+//! - `models.rs`: domain structs & embedded card deck
+//! - `rules.rs`: pure state transitions & legal action mask
+//! - `encoding.rs`: 72-action table, 5! color symmetry, 541-dim obs & `NeuralState`
+//! - `bots.rs`: built-in 0-ply, 1-ply, and Heuristic-MCTS baselines
+//! - `training.rs`: `SearchState` & `TrainingGame` hooks for generic Gumbel AlphaZero
+//! - `ai.rs`: convenience re-exports & unit tests
 
 pub mod ai;
+pub mod bots;
+pub mod encoding;
 pub mod models;
 mod rules;
+pub mod training;
 
 use std::collections::BTreeMap;
 

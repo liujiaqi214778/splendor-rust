@@ -1,0 +1,587 @@
+//! Splendor neural/AI representation (Single Source of Truth for training & serving):
+//! - 72-action discrete space & 5! color-permutation bijection
+//! - 541-dim canonical viewer-isolated observation encoder
+//! - Zero-mean terminal payoffs & hidden-information determinization
+//! - `NeuralState` implementation for generic online MCTS
+
+use rand::seq::SliceRandom;
+use rand::{Rng, RngCore};
+use serde_json::{Value, json};
+
+use crate::base::{NeuralState, RuleError};
+use crate::mcts::MAX_SEATS;
+use crate::splendor::models::{
+    COLOR_CODES, Card, MAX_RESERVED, MAX_TOKENS, NUM_COLORS, PlayerState, SplendorMove,
+    SplendorState, TurnPhase, compute_payment, parse_gem_color,
+};
+
+/// Canonical observation dimension (2-4 players, viewer-isolated):
+/// Global/Bank (22) + Board 3x4x18 (216) + Nobles 5x8 (40) + Self (74) + Opponents 3x63 (189) = 541.
+pub const OBS_DIM: usize = 541;
+
+/// Fixed 72-action discrete space across all phases:
+/// `0..12` buy_board | `12..15` buy_reserved | `15..27` reserve_board | `27..30` reserve_blind
+/// `30..35` take_2_same | `35..45` take_3_diff | `45..55` take_2_diff | `55..60` take_1
+/// `60` pass | `61..66` discard_color | `66` discard_gold | `67..72` choose_noble
+pub const ACTION_DIM: usize = 72;
+pub const MAX_PLAYERS: usize = MAX_SEATS;
+pub const AUX_DIM: usize = 2; // [final_score_margin_norm, remaining_turns_norm]
+
+pub const IDENTITY_PERM: [usize; NUM_COLORS] = [0, 1, 2, 3, 4];
+
+pub const ACTION_BUY_BOARD_START: usize = 0;
+pub const ACTION_BUY_RESERVED_START: usize = 12;
+pub const ACTION_RESERVE_BOARD_START: usize = 15;
+pub const ACTION_RESERVE_BLIND_START: usize = 27;
+pub const ACTION_TAKE_2_SAME_START: usize = 30;
+pub const ACTION_TAKE_3_DIFF_START: usize = 35;
+pub const ACTION_TAKE_2_DIFF_START: usize = 45;
+pub const ACTION_TAKE_1_START: usize = 55;
+pub const ACTION_PASS: usize = 60;
+pub const ACTION_DISCARD_COLOR_START: usize = 61;
+pub const ACTION_DISCARD_GOLD: usize = 66;
+pub const ACTION_CHOOSE_NOBLE_START: usize = 67;
+
+pub const TRIPLES: [(usize, usize, usize); 10] = [
+    (0, 1, 2), (0, 1, 3), (0, 1, 4), (0, 2, 3), (0, 2, 4),
+    (0, 3, 4), (1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4),
+];
+
+pub const PAIRS: [(usize, usize); 10] = [
+    (0, 1), (0, 2), (0, 3), (0, 4), (1, 2),
+    (1, 3), (1, 4), (2, 3), (2, 4), (3, 4),
+];
+
+// ======================================================================
+// 5! Color-Permutation Symmetry & Action ID Conversion
+// ======================================================================
+
+#[inline]
+pub fn triple_to_offset(mut a: usize, mut b: usize, mut c: usize) -> usize {
+    if a > b { std::mem::swap(&mut a, &mut b); }
+    if b > c { std::mem::swap(&mut b, &mut c); }
+    if a > b { std::mem::swap(&mut a, &mut b); }
+    TRIPLES
+        .iter()
+        .position(|&t| t == (a, b, c))
+        .expect("invalid color triple")
+}
+
+#[inline]
+pub fn pair_to_offset(mut a: usize, mut b: usize) -> usize {
+    if a > b { std::mem::swap(&mut a, &mut b); }
+    PAIRS
+        .iter()
+        .position(|&p| p == (a, b))
+        .expect("invalid color pair")
+}
+
+pub fn random_color_perm<R: Rng + ?Sized>(rng: &mut R) -> [usize; NUM_COLORS] {
+    let mut perm = IDENTITY_PERM;
+    perm.shuffle(rng);
+    perm
+}
+
+#[inline]
+pub fn invert_perm(perm: &[usize; NUM_COLORS]) -> [usize; NUM_COLORS] {
+    let mut inv = [0usize; NUM_COLORS];
+    for (old_c, &new_c) in perm.iter().enumerate() {
+        inv[new_c] = old_c;
+    }
+    inv
+}
+
+#[inline]
+pub fn permute_action_id(action_id: usize, perm: &[usize; NUM_COLORS]) -> usize {
+    match action_id {
+        30..=34 => ACTION_TAKE_2_SAME_START + perm[action_id - ACTION_TAKE_2_SAME_START],
+        35..=44 => {
+            let (a, b, c) = TRIPLES[action_id - ACTION_TAKE_3_DIFF_START];
+            ACTION_TAKE_3_DIFF_START + triple_to_offset(perm[a], perm[b], perm[c])
+        }
+        45..=54 => {
+            let (a, b) = PAIRS[action_id - ACTION_TAKE_2_DIFF_START];
+            ACTION_TAKE_2_DIFF_START + pair_to_offset(perm[a], perm[b])
+        }
+        55..=59 => ACTION_TAKE_1_START + perm[action_id - ACTION_TAKE_1_START],
+        61..=65 => ACTION_DISCARD_COLOR_START + perm[action_id - ACTION_DISCARD_COLOR_START],
+        _ => action_id,
+    }
+}
+
+pub fn action_id_to_move(action_id: usize) -> Result<SplendorMove, RuleError> {
+    let mv = match action_id {
+        0..=11 => SplendorMove::BuyBoard { tier: action_id / 4, slot: action_id % 4 },
+        12..=14 => SplendorMove::BuyReserved { index: action_id - ACTION_BUY_RESERVED_START },
+        15..=26 => {
+            let rel = action_id - ACTION_RESERVE_BOARD_START;
+            SplendorMove::ReserveBoard { tier: rel / 4, slot: rel % 4 }
+        }
+        27..=29 => SplendorMove::ReserveBlind { tier: action_id - ACTION_RESERVE_BLIND_START },
+        30..=34 => {
+            let mut delta = [0u32; NUM_COLORS];
+            delta[action_id - ACTION_TAKE_2_SAME_START] = 2;
+            SplendorMove::TakeGems(delta)
+        }
+        35..=44 => {
+            let (a, b, c) = TRIPLES[action_id - ACTION_TAKE_3_DIFF_START];
+            let mut delta = [0u32; NUM_COLORS];
+            delta[a] = 1;
+            delta[b] = 1;
+            delta[c] = 1;
+            SplendorMove::TakeGems(delta)
+        }
+        45..=54 => {
+            let (a, b) = PAIRS[action_id - ACTION_TAKE_2_DIFF_START];
+            let mut delta = [0u32; NUM_COLORS];
+            delta[a] = 1;
+            delta[b] = 1;
+            SplendorMove::TakeGems(delta)
+        }
+        55..=59 => {
+            let mut delta = [0u32; NUM_COLORS];
+            delta[action_id - ACTION_TAKE_1_START] = 1;
+            SplendorMove::TakeGems(delta)
+        }
+        60 => SplendorMove::Pass,
+        61..=65 => {
+            let mut gems = [0u32; NUM_COLORS];
+            gems[action_id - ACTION_DISCARD_COLOR_START] = 1;
+            SplendorMove::Discard { gems, gold: 0 }
+        }
+        66 => SplendorMove::Discard { gems: [0; NUM_COLORS], gold: 1 },
+        67..=71 => SplendorMove::ChooseNoble { index: action_id - ACTION_CHOOSE_NOBLE_START },
+        _ => return Err(RuleError::new("Action ID out of range")),
+    };
+    Ok(mv)
+}
+
+/// Apply a discrete action ID directly onto `SplendorState` (zero JSON, zero String allocs).
+#[inline]
+pub fn apply_action_id(state: &mut SplendorState, action_id: usize) -> Result<(), RuleError> {
+    let mv = action_id_to_move(action_id)?;
+    state.apply_move(&mv).map(|_| ())
+}
+
+#[inline]
+pub fn legal_action_mask(state: &SplendorState, player_id: &str) -> [bool; ACTION_DIM] {
+    legal_action_mask_with_perm(state, player_id, &IDENTITY_PERM)
+}
+
+#[inline]
+pub fn legal_action_mask_with_perm(
+    state: &SplendorState,
+    player_id: &str,
+    perm: &[usize; NUM_COLORS],
+) -> [bool; ACTION_DIM] {
+    match state.player_idx(player_id) {
+        Some(idx) => state.legal_mask_with_perm(idx, perm),
+        None => [false; ACTION_DIM],
+    }
+}
+
+/// Convert fixed action ID `0..72` into the JSON payload accepted by `SplendorMatch::apply_action`.
+pub fn action_id_to_json(action_id: usize) -> Value {
+    let code = |c: usize| COLOR_CODES[c].to_lowercase();
+    match action_id {
+        0..=11 => json!({"type": "buy_board", "tier": action_id / 4 + 1, "slot": action_id % 4 + 1}),
+        12..=14 => json!({"type": "buy_reserved", "index": action_id - ACTION_BUY_RESERVED_START + 1}),
+        15..=26 => {
+            let rel = action_id - ACTION_RESERVE_BOARD_START;
+            json!({"type": "reserve", "tier": rel / 4 + 1, "slot": rel % 4 + 1})
+        }
+        27..=29 => json!({"type": "reserve", "tier": action_id - ACTION_RESERVE_BLIND_START + 1, "slot": null}),
+        30..=34 => {
+            let c = code(action_id - ACTION_TAKE_2_SAME_START);
+            json!({"type": "take_gems", "colors": [c, c]})
+        }
+        35..=44 => {
+            let (a, b, c) = TRIPLES[action_id - ACTION_TAKE_3_DIFF_START];
+            json!({"type": "take_gems", "colors": [code(a), code(b), code(c)]})
+        }
+        45..=54 => {
+            let (a, b) = PAIRS[action_id - ACTION_TAKE_2_DIFF_START];
+            json!({"type": "take_gems", "colors": [code(a), code(b)]})
+        }
+        55..=59 => json!({"type": "take_gems", "colors": [code(action_id - ACTION_TAKE_1_START)]}),
+        60 => json!({"type": "pass"}),
+        61..=65 => json!({"type": "discard_gems", "colors": [code(action_id - ACTION_DISCARD_COLOR_START)]}),
+        66 => json!({"type": "discard_gems", "colors": ["y"]}),
+        67..=71 => json!({"type": "choose_noble", "index": action_id - ACTION_CHOOSE_NOBLE_START + 1}),
+        _ => json!({"type": "pass"}),
+    }
+}
+
+pub fn json_to_action_id(action: &Value) -> Option<usize> {
+    match action.get("type")?.as_str()? {
+        "buy_board" => {
+            let (t, s) = (action.get("tier")?.as_u64()? as usize, action.get("slot")?.as_u64()? as usize);
+            ((1..=3).contains(&t) && (1..=4).contains(&s))
+                .then(|| ACTION_BUY_BOARD_START + (t - 1) * 4 + (s - 1))
+        }
+        "buy_reserved" => {
+            let idx = action.get("index").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            (1..=MAX_RESERVED).contains(&idx).then(|| ACTION_BUY_RESERVED_START + idx - 1)
+        }
+        "reserve" => {
+            let t = action.get("tier")?.as_u64()? as usize;
+            if !(1..=3).contains(&t) { return None; }
+            match action.get("slot") {
+                None | Some(Value::Null) => Some(ACTION_RESERVE_BLIND_START + t - 1),
+                Some(v) => {
+                    let s = v.as_u64()? as usize;
+                    (1..=4).contains(&s).then(|| ACTION_RESERVE_BOARD_START + (t - 1) * 4 + (s - 1))
+                }
+            }
+        }
+        "take_gems" => {
+            let cols: Option<Vec<usize>> = action
+                .get("colors")?
+                .as_array()?
+                .iter()
+                .map(|v| parse_gem_color(v.as_str()?, false).ok())
+                .collect();
+            let cols = cols?;
+            match cols.as_slice() {
+                [c] => Some(ACTION_TAKE_1_START + c),
+                [a, b] if a == b => Some(ACTION_TAKE_2_SAME_START + a),
+                [a, b] => Some(ACTION_TAKE_2_DIFF_START + pair_to_offset(*a, *b)),
+                [a, b, c] => Some(ACTION_TAKE_3_DIFF_START + triple_to_offset(*a, *b, *c)),
+                _ => None,
+            }
+        }
+        "pass" => Some(ACTION_PASS),
+        "discard_gems" => {
+            let arr = action.get("colors")?.as_array()?;
+            if arr.len() != 1 { return None; }
+            let c = parse_gem_color(arr[0].as_str()?, true).ok()?;
+            Some(if c == NUM_COLORS { ACTION_DISCARD_GOLD } else { ACTION_DISCARD_COLOR_START + c })
+        }
+        "choose_noble" => {
+            let idx = action.get("index")?.as_u64()? as usize;
+            (1..=5).contains(&idx).then(|| ACTION_CHOOSE_NOBLE_START + idx - 1)
+        }
+        _ => None,
+    }
+}
+
+// ======================================================================
+// Canonical 541-Dim Observation Encoder (Viewer-Isolated)
+// ======================================================================
+
+struct ObsWriter {
+    buf: [f32; OBS_DIM],
+    idx: usize,
+}
+
+impl ObsWriter {
+    fn new() -> Self {
+        Self { buf: [0.0; OBS_DIM], idx: 0 }
+    }
+    #[inline]
+    fn push(&mut self, v: f32) {
+        self.buf[self.idx] = v;
+        self.idx += 1;
+    }
+    #[inline]
+    fn push_bool(&mut self, b: bool) {
+        self.push(if b { 1.0 } else { 0.0 });
+    }
+    #[inline]
+    fn push_one_hot(&mut self, hot: usize, len: usize) {
+        self.buf[self.idx + hot] = 1.0;
+        self.idx += len;
+    }
+    #[inline]
+    fn skip(&mut self, n: usize) {
+        self.idx += n;
+    }
+    #[inline]
+    fn push_card(
+        &mut self,
+        card: &Card,
+        viewer: &PlayerState,
+        perm: &[usize; NUM_COLORS],
+        inv: &[usize; NUM_COLORS],
+    ) -> bool {
+        self.push(1.0);
+        self.push(card.points as f32 / 5.0);
+        self.push_one_hot(perm[card.bonus], NUM_COLORS);
+        for &old_c in inv {
+            self.push(card.cost[old_c] as f32 / 7.0);
+        }
+        let mut total_sf = 0u32;
+        for &old_c in inv {
+            let sf = card.cost[old_c]
+                .saturating_sub(viewer.bonuses[old_c])
+                .saturating_sub(viewer.gems[old_c]);
+            self.push(sf as f32 / 7.0);
+            total_sf += sf;
+        }
+        let affordable = total_sf <= viewer.gold;
+        self.push_bool(affordable);
+        affordable
+    }
+}
+
+#[inline]
+pub fn encode_observation(state: &SplendorState, player_id: &str) -> [f32; OBS_DIM] {
+    encode_observation_with_perm(state, player_id, &IDENTITY_PERM)
+}
+
+/// Encode state from `player_id`'s perspective under color bijection `perm` (`old -> new`).
+/// Opponents' blind reserved cards expose only `tier`, never cost, bonus, or points.
+pub fn encode_observation_with_perm(
+    state: &SplendorState,
+    player_id: &str,
+    perm: &[usize; NUM_COLORS],
+) -> [f32; OBS_DIM] {
+    let Some(my_idx) = state.player_idx(player_id) else {
+        return [0.0; OBS_DIM];
+    };
+    encode_observation_by_idx(state, my_idx, perm)
+}
+
+pub fn encode_observation_by_idx(
+    state: &SplendorState,
+    my_idx: usize,
+    perm: &[usize; NUM_COLORS],
+) -> [f32; OBS_DIM] {
+    let inv = invert_perm(perm);
+    let mut w = ObsWriter::new();
+    let me = &state.players[my_idx];
+    let n_players = state.players.len().max(2);
+    let win_f = state.winning_score.max(1) as f32;
+
+    // 1. Global & Bank (22 floats)
+    for &c in &inv { w.push(state.bank_gems[c] as f32 / 7.0); }
+    for &c in &inv { w.push_bool(state.bank_gems[c] >= 4); }
+    w.push(state.bank_gold as f32 / 5.0);
+    for (t, denom) in [40.0f32, 30.0, 20.0].into_iter().enumerate() {
+        w.push(state.decks[t].len() as f32 / denom);
+    }
+    w.push((state.round_num as f32 / 40.0).min(1.5));
+    w.push_bool(state.final_round);
+    let phase_hot = match state.phase {
+        TurnPhase::Main => 0,
+        TurnPhase::DiscardGems => 1,
+        TurnPhase::ChooseNoble => 2,
+    };
+    w.push_one_hot(phase_hot, 3);
+    w.push((n_players.saturating_sub(2) as f32) / 2.0);
+    w.push(state.winning_score as f32 / 15.0);
+    let excess = if state.phase == TurnPhase::DiscardGems {
+        me.total_tokens().saturating_sub(MAX_TOKENS) as f32 / 3.0
+    } else {
+        0.0
+    };
+    w.push(excess);
+    debug_assert_eq!(w.idx, 22);
+
+    // 2. Board Cards: 3 tiers x 4 slots x 18 = 216 floats
+    let mut can_buy_board = false;
+    for row in &state.board {
+        for slot in 0..4 {
+            if let Some(card) = row.get(slot) {
+                can_buy_board |= w.push_card(card, me, perm, &inv);
+            } else {
+                w.skip(18);
+            }
+        }
+    }
+    debug_assert_eq!(w.idx, 238);
+
+    // 3. Nobles: 5 slots x 8 = 40 floats
+    for slot in 0..5 {
+        if let Some(noble) = state.nobles.get(slot) {
+            w.push(1.0);
+            w.push(noble.points as f32 / 3.0);
+            let mut sf_sum = 0u32;
+            for &c in &inv {
+                w.push(noble.cost[c] as f32 / 4.0);
+                sf_sum += noble.cost[c].saturating_sub(me.bonuses[c]);
+            }
+            if state.phase == TurnPhase::ChooseNoble {
+                w.push_bool(state.eligible_nobles.contains(&slot));
+            } else {
+                w.push(1.0 - (sf_sum as f32 / 12.0).min(1.0));
+            }
+        } else {
+            w.skip(8);
+        }
+    }
+    debug_assert_eq!(w.idx, 278);
+
+    // 4. Self Summary + Reserved: 20 + 3x18 = 74 floats
+    let best_opp_score = state
+        .players
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != my_idx)
+        .map(|(_, p)| p.score)
+        .max()
+        .unwrap_or(0);
+    let can_buy_res = me.reserved.iter().any(|r| compute_payment(me, &r.card).is_ok());
+
+    w.push(me.score as f32 / win_f);
+    w.push((me.purchased_count as f32 / 20.0).min(1.5));
+    for &c in &inv { w.push(me.gems[c] as f32 / 7.0); }
+    w.push(me.gold as f32 / 5.0);
+    w.push(me.total_tokens() as f32 / MAX_TOKENS as f32);
+    for &c in &inv { w.push((me.bonuses[c] as f32 / 7.0).min(1.5)); }
+    w.push(me.reserved.len() as f32 / MAX_RESERVED as f32);
+    w.push(me.nobles.len() as f32 / 3.0);
+    w.push(((me.score as f32 - best_opp_score as f32) / 15.0).clamp(-1.0, 1.0));
+    w.push((state.winning_score.saturating_sub(me.score) as f32 / 15.0).min(1.0));
+    w.push_bool(can_buy_board);
+    w.push_bool(can_buy_res);
+
+    for slot in 0..MAX_RESERVED {
+        if let Some(res) = me.reserved.get(slot) {
+            w.push_card(&res.card, me, perm, &inv);
+        } else {
+            w.skip(18);
+        }
+    }
+    debug_assert_eq!(w.idx, 352);
+
+    // 5. Opponents in clockwise order: 3 x (18 + 3x15) = 189 floats
+    for offset in 1..=3 {
+        if offset < n_players {
+            let opp = &state.players[(my_idx + offset) % n_players];
+            w.push(1.0);
+            w.push(opp.score as f32 / win_f);
+            w.push((opp.purchased_count as f32 / 20.0).min(1.5));
+            for &c in &inv { w.push(opp.gems[c] as f32 / 7.0); }
+            w.push(opp.gold as f32 / 5.0);
+            w.push(opp.total_tokens() as f32 / MAX_TOKENS as f32);
+            for &c in &inv { w.push((opp.bonuses[c] as f32 / 7.0).min(1.5)); }
+            w.push(opp.reserved.len() as f32 / MAX_RESERVED as f32);
+            w.push(opp.nobles.len() as f32 / 3.0);
+            w.push_bool(opp.score + 3 >= state.winning_score);
+
+            for slot in 0..MAX_RESERVED {
+                if let Some(res) = opp.reserved.get(slot) {
+                    let visible = !res.blind || state.is_over;
+                    w.push(1.0);
+                    w.push_bool(visible);
+                    w.push(res.card.tier as f32 / 3.0);
+                    if visible {
+                        w.push(res.card.points as f32 / 5.0);
+                        w.push_one_hot(perm[res.card.bonus], NUM_COLORS);
+                        for &c in &inv { w.push(res.card.cost[c] as f32 / 7.0); }
+                        w.push_bool(compute_payment(opp, &res.card).is_ok());
+                    } else {
+                        w.skip(12);
+                    }
+                } else {
+                    w.skip(15);
+                }
+            }
+        } else {
+            w.skip(63);
+        }
+    }
+    debug_assert_eq!(w.idx, OBS_DIM);
+    w.buf
+}
+
+// ======================================================================
+// Zero-Mean Multi-Player Terminal Payoffs & Determinization
+// ======================================================================
+
+/// Exact zero-sum terminal payoff in `[-1.0, 1.0]` per seat (`2P: +1/-1`, `4P: +1/-⅓/-⅓/-⅓`).
+pub fn terminal_values(state: &SplendorState) -> Vec<f32> {
+    let n = state.players.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let best = state
+        .players
+        .iter()
+        .map(|p| (p.score, std::cmp::Reverse(p.purchased_count)))
+        .max()
+        .unwrap();
+    let is_winner: Vec<bool> = state
+        .players
+        .iter()
+        .map(|p| (p.score, std::cmp::Reverse(p.purchased_count)) == best)
+        .collect();
+    let k = is_winner.iter().filter(|&&w| w).count();
+    if k == 0 || k == n {
+        return vec![0.0; n];
+    }
+    let denom = (n - 1) as f32;
+    let win_v = if k == 1 { 1.0 } else { ((n - k) as f32) / ((k as f32) * denom) };
+    let loss_v = -1.0 / denom;
+    is_winner.into_iter().map(|w| if w { win_v } else { loss_v }).collect()
+}
+
+/// Uniformly resample hidden decks + opponents' blind reserved cards while keeping
+/// every fact observable to `viewer_idx` intact.
+pub fn determinize_by_idx<R: Rng + ?Sized>(
+    state: &SplendorState,
+    viewer_idx: usize,
+    rng: &mut R,
+) -> SplendorState {
+    let mut det = state.clone();
+    for tier_idx in 0..3 {
+        let tier_u8 = (tier_idx + 1) as u8;
+        let mut pool: Vec<Card> = std::mem::take(&mut det.decks[tier_idx]);
+        let mut blind_slots: Vec<(usize, usize)> = Vec::new();
+
+        for (pidx, p) in det.players.iter().enumerate() {
+            if pidx == viewer_idx {
+                continue;
+            }
+            for (r_idx, r) in p.reserved.iter().enumerate() {
+                if r.blind && r.card.tier == tier_u8 {
+                    pool.push(r.card);
+                    blind_slots.push((pidx, r_idx));
+                }
+            }
+        }
+
+        pool.shuffle(rng);
+        for (pidx, r_idx) in blind_slots {
+            if let Some(card) = pool.pop() {
+                det.players[pidx].reserved[r_idx].card = card;
+            }
+        }
+        det.decks[tier_idx] = pool;
+    }
+    det
+}
+
+pub fn determinize_for_player<R: Rng + ?Sized>(
+    state: &SplendorState,
+    viewer_id: &str,
+    rng: &mut R,
+) -> SplendorState {
+    let viewer_idx = state.player_idx(viewer_id).unwrap_or(usize::MAX);
+    determinize_by_idx(state, viewer_idx, rng)
+}
+
+impl NeuralState for SplendorState {
+    fn game_name(&self) -> &'static str { "Splendor" }
+    fn obs_dim(&self) -> usize { OBS_DIM }
+    fn action_dim(&self) -> usize { ACTION_DIM }
+    fn num_players(&self) -> usize { self.players.len() }
+    fn current_player_idx(&self) -> usize { self.current_idx }
+    fn is_over(&self) -> bool { self.is_over }
+    fn encode_obs(&self) -> Vec<f32> {
+        encode_observation_by_idx(self, self.current_idx, &IDENTITY_PERM).to_vec()
+    }
+    fn legal_mask(&self) -> Vec<bool> {
+        self.legal_mask_with_perm(self.current_idx, &IDENTITY_PERM).to_vec()
+    }
+    fn step_action(&mut self, action_id: usize) -> Result<(), RuleError> {
+        apply_action_id(self, action_id)
+    }
+    fn terminal_values(&self) -> Vec<f32> { terminal_values(self) }
+    fn action_to_json(&self, action_id: usize) -> Value { action_id_to_json(action_id) }
+    fn determinize(&self, viewer_idx: usize, rng: &mut dyn RngCore) -> Box<dyn NeuralState> {
+        Box::new(determinize_by_idx(self, viewer_idx, rng))
+    }
+    fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(self.clone()) }
+}

@@ -12,5 +12,3 @@ crate-type = ["cdylib"]
 boardgame-engine = { path = "../engine" }
 numpy = "0.24"
 pyo3 = { version = "0.24", features = ["extension-module"] }
-rand = "0.9"
-rayon = "1.10"

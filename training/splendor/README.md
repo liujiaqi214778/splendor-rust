@@ -10,8 +10,8 @@ Zero BC warm-start, zero teacher bots, zero hand-crafted reward shaping.
 
 | Component | Source | Design |
 |---|---|---|
-| **Single-Source Rules & Obs** | `crates/engine/src/splendor/ai.rs` | `541`-dim viewer-isolated obs, `72` discrete actions, `determinize_by_idx`, exact $5!=120$ color symmetry. |
-| **Batched Gumbel MCTS** | `crates/engine-py/src/lib.rs` | Lockstep Rayon-parallel Determinized Gumbel AlphaZero (Sequential Halving + completed-Q `v_mix`), single batched GPU forward per step. |
+| **Single-Source Rules & Obs** | `crates/engine/src/splendor/{rules,encoding}.rs` | `541`-dim viewer-isolated obs, `72` discrete actions, `determinize_by_idx`, exact $5!=120$ color symmetry. |
+| **Batched Gumbel MCTS** | `crates/engine/src/{gumbel_mcts,training}.rs` | Game-agnostic Rayon-parallel Determinized Gumbel AlphaZero (Sequential Halving + completed-Q `v_mix`), exposed via thin PyO3 glue (`crates/engine-py`). |
 | **Entity Transformer** | `splendor_train/model.py` | 39 entity tokens (global, 12 board + 3 reserved cards, 5 nobles, self, 3 opponents + 9 opp-reserved, 5 colors) -> Pre-Norm Transformer + SwiGLU -> action-aligned heads + 4-seat value + game-end aux. Pure ONNX opset-17. |
 | **Training Loop** | `splendor_train/az_train.py` | Pure from-scratch self-play -> circular Replay Buffer -> supervised fit on `(improved_policy, 4-seat outcome, aux)` -> milestone checkpoints + auto ONNX export. |
 | **Serving MCTS** | `crates/engine/src/mcts.rs` & `crates/server/src/bot.rs` | Pure-Rust `tract-onnx` + Rayon-parallel multi-world Determinized PUCT MCTS. |

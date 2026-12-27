@@ -466,8 +466,6 @@ dependencies = [
  "boardgame-engine",
  "numpy",
  "pyo3",
- "rand",
- "rayon",
 ]
 
 [[package]]

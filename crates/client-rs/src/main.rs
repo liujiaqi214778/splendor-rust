@@ -4,6 +4,7 @@
 mod gui;
 mod net;
 mod render;
+mod splendor_cli;
 
 use std::io::{self, Write};
 
@@ -14,9 +15,36 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::net::NetworkClient;
 use crate::render::{
-    command_help, lobby_help, parse_splendor_command, render_bot_list, render_lobby,
-    render_room_detail, render_splendor_board, splendor_help,
+    lobby_command_help, lobby_help, render_bot_list, render_lobby, render_room_detail,
 };
+
+fn render_game_board(game: Option<&str>, view: &Value, viewer: &str) -> String {
+    match game.unwrap_or("").to_lowercase().as_str() {
+        "splendor" | "" => splendor_cli::render_board(view, viewer),
+        _ => serde_json::to_string_pretty(view).unwrap_or_default(),
+    }
+}
+
+fn parse_game_command(game: Option<&str>, tokens: &[&str]) -> Result<Value, String> {
+    match game.unwrap_or("").to_lowercase().as_str() {
+        "splendor" | "" => splendor_cli::parse_command(tokens),
+        other => Err(format!("CLI parser not implemented for game '{other}'")),
+    }
+}
+
+fn game_help(game: Option<&str>) -> &'static str {
+    match game.unwrap_or("").to_lowercase().as_str() {
+        "splendor" | "" => splendor_cli::help(),
+        _ => lobby_help(),
+    }
+}
+
+fn resolve_command_help(game: Option<&str>, cmd: &str) -> Option<&'static str> {
+    lobby_command_help(cmd).or_else(|| match game.unwrap_or("").to_lowercase().as_str() {
+        "splendor" | "" => splendor_cli::command_help(cmd),
+        _ => None,
+    })
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "boardgame-client", about = "Rust Board Game Client (CLI + optional iced GUI)")]
@@ -282,7 +310,7 @@ fn handle_server_event(state: &mut CliState, event: &str, data: Value) -> bool {
                         .collect()
                 })
                 .unwrap_or_default();
-            out.push(render_splendor_board(view, &state.username));
+            out.push(render_game_board(state.active_game.as_deref(), view, &state.username));
             state.emit_async(&out.join("\n"), true);
             false
         }
@@ -335,7 +363,7 @@ async fn handle_user_line(net: &NetworkClient, state: &mut CliState, line: &str)
     let args = &tokens[1..];
 
     if args.iter().any(|&a| a == "-h" || a == "--help") {
-        match command_help(&cmd) {
+        match resolve_command_help(state.active_game.as_deref(), &cmd) {
             Some(msg) => println!("{msg}"),
             None => println!("No help entry for '{cmd}'. Type 'help' to list all commands."),
         }
@@ -345,7 +373,14 @@ async fn handle_user_line(net: &NetworkClient, state: &mut CliState, line: &str)
     // Global commands
     match cmd.as_str() {
         "help" | "h" | "?" => {
-            println!("{}", if state.active_game.is_some() { splendor_help() } else { lobby_help() });
+            println!(
+                "{}",
+                if state.active_game.is_some() {
+                    game_help(state.active_game.as_deref())
+                } else {
+                    lobby_help()
+                }
+            );
             return false;
         }
         "chat" | "say" => {
@@ -386,12 +421,12 @@ async fn handle_game_cmd(
     match cmd {
         "board" | "show" => {
             if let Some(view) = &state.current_view {
-                println!("{}", render_splendor_board(view, &state.username));
+                println!("{}", render_game_board(state.active_game.as_deref(), view, &state.username));
             }
         }
         "auto" | "delegate" => {
             let Some(first) = args.first() else {
-                if let Some(h) = command_help("auto") {
+                if let Some(h) = lobby_command_help("auto") {
                     println!("{h}");
                 }
                 return;
@@ -438,7 +473,7 @@ async fn handle_game_cmd(
             }
         }
         "leave" | "quit" => leave_room(net, state, true).await,
-        _ => match parse_splendor_command(tokens) {
+        _ => match parse_game_command(state.active_game.as_deref(), tokens) {
             Ok(action) => {
                 rpc(net, "game.action", json!({ "action": action })).await;
             }
@@ -455,8 +490,11 @@ async fn handle_lobby_cmd(net: &NetworkClient, state: &mut CliState, cmd: &str, 
             }
         }
         "create" => {
-            let game = args.first().copied().unwrap_or("Splendor");
-            if let Some(res) = rpc(net, "room.create", json!({ "game": game })).await {
+            let payload = match args.first().copied() {
+                Some(game) => json!({ "game": game }),
+                None => json!({}),
+            };
+            if let Some(res) = rpc(net, "room.create", payload).await {
                 state.sync_room(res["room"].clone());
                 println!("{}", render_room_detail(&res["room"]));
             }
@@ -602,7 +640,7 @@ async fn handle_room_config_cmd(net: &NetworkClient, state: &mut CliState, args:
 
 async fn handle_bot_cmd(net: &NetworkClient, state: &mut CliState, args: &[&str]) {
     let Some(sub) = args.first() else {
-        if let Some(msg) = command_help("bot") {
+        if let Some(msg) = lobby_command_help("bot") {
             println!("{msg}");
         }
         return;
