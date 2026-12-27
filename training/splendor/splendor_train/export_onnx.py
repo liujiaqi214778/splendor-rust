@@ -9,7 +9,7 @@ from pathlib import Path
 import onnx
 import torch
 
-from splendor_train.model import OnnxExportWrapper, load_checkpoint
+from splendor_train.model import OnnxExportWrapper, default_onnx_filename, load_checkpoint
 
 
 def export_to_onnx(
@@ -20,7 +20,8 @@ def export_to_onnx(
 ) -> Path:
     core, ckpt = load_checkpoint(checkpoint_path, torch.device("cpu"))
     num_players = int(ckpt.get("config", {}).get("num_players", 2))
-    out_path = Path(onnx_output_path or f"../../models/splendor_az_{num_players}.onnx")
+    default_name = default_onnx_filename(num_players, core.count_parameters())
+    out_path = Path(onnx_output_path or (Path("../../models") / default_name))
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     wrapper = OnnxExportWrapper(core).eval()

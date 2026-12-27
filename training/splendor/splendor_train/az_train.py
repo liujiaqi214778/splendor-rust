@@ -32,8 +32,10 @@ from splendor_train.model import (
     OBS_DIM,
     VALUE_DIM,
     SplendorTransformer,
+    default_onnx_filename,
     detect_hardware_profile,
     load_checkpoint,
+    resolve_run_dir,
     save_checkpoint,
     select_device,
 )
@@ -196,7 +198,7 @@ def run_az_train(
     max_iters: int | None = None,
     output_dir: str | None = None,
     onnx_output: str | None = None,
-    resume: bool = False,
+    resume: str | int | None = None,
     num_envs: int | None = None,
     num_sims: int | None = None,
     samples_per_iter: int | None = None,
@@ -220,13 +222,17 @@ def run_az_train(
     eval_interval = prof.eval_every_sec if eval_every_sec is None else eval_every_sec
     n_eval_deals = eval_deals or prof.eval_deals
 
-    out_dir = Path(output_dir or f"checkpoints/az_p{num_players}")
+    if output_dir is not None:
+        out_dir = Path(output_dir)
+        is_resuming = resume is not None
+    else:
+        out_dir, _run_id, is_resuming = resolve_run_dir("checkpoints", num_players, resume)
+
     milestone_dir = out_dir / "milestones"
     out_dir.mkdir(parents=True, exist_ok=True)
     milestone_dir.mkdir(parents=True, exist_ok=True)
     latest_path = out_dir / "latest.pt"
     best_path = out_dir / "best.pt"
-    onnx_path = Path(onnx_output or f"../../models/splendor_az_{num_players}.onnx")
 
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -246,7 +252,7 @@ def run_az_train(
     history: list[dict] = []
     prev_milestone_path: Path | None = None
 
-    if resume and latest_path.exists():
+    if is_resuming and latest_path.exists():
         print(f"[AZ-{num_players}P] Resuming from {latest_path}")
         model, ckpt = load_checkpoint(latest_path, device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-4)
@@ -267,8 +273,12 @@ def run_az_train(
         if metrics_file.exists():
             history = json.loads(metrics_file.read_text(encoding="utf-8"))
     else:
+        if is_resuming:
+            print(f"[AZ-{num_players}P] Warning: {latest_path} not found; starting fresh in {out_dir}")
         model = SplendorTransformer.from_preset(prof.model_preset).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-4)
+
+    onnx_path = Path(onnx_output or (Path("../../models") / default_onnx_filename(num_players, model.count_parameters())))
 
     buf = ReplayBuffer(prof.buffer_capacity)
     sp_pool = engine.GumbelSelfPlayPool(
@@ -510,7 +520,13 @@ def main() -> None:
     p.add_argument("--max-iters", type=int, default=None, help="Stop after N iterations (overrides --hours)")
     p.add_argument("--output-dir", type=str, default=None)
     p.add_argument("--onnx-output", type=str, default=None)
-    p.add_argument("--resume", action="store_true", help="Resume from <output-dir>/latest.pt")
+    p.add_argument(
+        "--resume",
+        nargs="?",
+        const="latest",
+        default=None,
+        help="Resume latest run id (no value) or specific run id (e.g. --resume 2 -> checkpoints/az_p<N>_2)",
+    )
     p.add_argument("--num-envs", type=int, default=None)
     p.add_argument("--num-sims", type=int, default=None)
     p.add_argument("--samples-per-iter", type=int, default=None)

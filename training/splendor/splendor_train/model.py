@@ -15,6 +15,7 @@ Exports strictly using standard ONNX opset-17 primitives for pure-Rust `tract-on
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Tuple
@@ -383,3 +384,62 @@ def detect_hardware_profile(preferred: str = "auto") -> str:
     if torch.cuda.is_available():
         return "4070ti"
     return "m5"
+
+
+def format_param_size(num_params: int) -> str:
+    """Format parameter count as integer + unit (e.g., 964k, 3m, 8b)."""
+    if num_params >= 1_000_000_000:
+        return f"{round(num_params / 1_000_000_000)}b"
+    if num_params >= 1_000_000:
+        return f"{round(num_params / 1_000_000)}m"
+    if num_params >= 1_000:
+        return f"{round(num_params / 1_000)}k"
+    return str(num_params)
+
+
+def default_onnx_filename(num_players: int, num_params: int) -> str:
+    return f"splendor_az_p{num_players}_{format_param_size(num_params)}.onnx"
+
+
+def resolve_run_dir(
+    checkpoints_root: str | Path,
+    num_players: int,
+    resume: str | int | None = None,
+) -> tuple[Path, int, bool]:
+    """Resolve `checkpoints/az_p{N}_{id}` directory.
+
+    - `resume=None`: creates next sequential run id (`max_existing + 1`, starting at 1).
+    - `resume="latest"` (i.e. `--resume` with no id): picks highest existing id.
+    - `resume=<int>` (e.g. `--resume 2`): picks `az_p{N}_2`.
+    Returns `(run_dir, run_id, is_resuming)`.
+    """
+    root = Path(checkpoints_root)
+    prefix = f"az_p{num_players}_"
+    pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+    existing_ids: list[int] = []
+    if root.is_dir():
+        for child in root.iterdir():
+            if child.is_dir():
+                m = pat.match(child.name)
+                if m:
+                    existing_ids.append(int(m.group(1)))
+    existing_ids.sort()
+
+    if resume is None:
+        next_id = (existing_ids[-1] + 1) if existing_ids else 1
+        return root / f"{prefix}{next_id}", next_id, False
+
+    if str(resume).lower() in ("latest", "true"):
+        if not existing_ids:
+            return root / f"{prefix}1", 1, False
+        latest_id = existing_ids[-1]
+        return root / f"{prefix}{latest_id}", latest_id, True
+
+    try:
+        target_id = int(resume)
+    except ValueError as exc:
+        raise ValueError(f"--resume expects an integer run id or no value (got '{resume}')") from exc
+    if target_id < 1:
+        raise ValueError(f"--resume run id must be >= 1 (got {target_id})")
+    return root / f"{prefix}{target_id}", target_id, True
+

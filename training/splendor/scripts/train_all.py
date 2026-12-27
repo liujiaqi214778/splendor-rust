@@ -2,14 +2,15 @@
 """Cross-platform (macOS / Linux / Windows) end-to-end Splendor Gumbel AlphaZero runner.
 
 Usage (from `training/splendor/`):
-  uv run python scripts/train_all.py 2                 # Auto profile (CUDA -> 4070ti, MPS -> m5)
-  uv run python scripts/train_all.py 4                 # 4P specialist -> models/splendor_az_4.onnx
-  uv run python scripts/train_all.py 2 m5              # Apple M5 16GB preset (~2h)
-  uv run python scripts/train_all.py 2 4070ti          # RTX 4070 Ti 16GB preset (~24h)
-  uv run python scripts/train_all.py 2 4070ti --hours 12 --resume
+  uv run python scripts/train_all.py 2                    # Auto profile, new run checkpoints/az_p2_<id>
+  uv run python scripts/train_all.py 4                    # 4P specialist -> models/splendor_az_p4_<params>.onnx
+  uv run python scripts/train_all.py 2 m5                 # Apple M5 16GB preset (~2h)
+  uv run python scripts/train_all.py 2 4070ti             # RTX 4070 Ti 16GB preset (~24h)
+  uv run python scripts/train_all.py 2 m5 --resume        # Resume latest run id (checkpoints/az_p2_<latest>)
+  uv run python scripts/train_all.py 2 m5 --resume 2      # Resume specific run id (checkpoints/az_p2_2)
 
-Environment overrides (identical to legacy train_all.sh):
-  NUM_PLAYERS, PROFILE, HOURS, MAX_ITERS, NUM_ENVS, NUM_SIMS, RESUME=1
+Environment overrides:
+  NUM_PLAYERS, PROFILE, HOURS, MAX_ITERS, NUM_ENVS, NUM_SIMS, RESUME (latest or <id>)
 """
 
 from __future__ import annotations
@@ -21,6 +22,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+TRAIN_DIR = SCRIPT_DIR.parent
+if str(TRAIN_DIR) not in sys.path:
+    sys.path.insert(0, str(TRAIN_DIR))
+
+from splendor_train.model import (  # noqa: E402
+    SplendorTransformer,
+    default_onnx_filename,
+    detect_hardware_profile,
+    resolve_run_dir,
+)
+
 
 def _env_int(name: str) -> int | None:
     raw = os.environ.get(name, "").strip()
@@ -30,6 +43,15 @@ def _env_int(name: str) -> int | None:
 def _env_float(name: str) -> float | None:
     raw = os.environ.get(name, "").strip()
     return float(raw) if raw else None
+
+
+def _env_resume() -> str | None:
+    raw = os.environ.get("RESUME", "").strip()
+    if not raw or raw == "0":
+        return None
+    if raw.lower() in ("latest", "true"):
+        return "latest"
+    return raw
 
 
 def _build_env() -> dict[str, str]:
@@ -87,22 +109,25 @@ def main() -> None:
     p.add_argument("--num-sims", type=int, default=_env_int("NUM_SIMS"), help="Override Gumbel MCTS sims/move")
     p.add_argument(
         "--resume",
-        action="store_true",
-        default=os.environ.get("RESUME", "0") == "1",
-        help="Resume from checkpoints/az_p<N>/latest.pt",
+        nargs="?",
+        const="latest",
+        default=_env_resume(),
+        help="Resume latest run id (no value) or specific run id (e.g. --resume 2 -> checkpoints/az_p<N>_2)",
     )
     p.add_argument("--deals", type=int, default=50, help="Duplicate deals for final 4-layer benchmark")
     p.add_argument("--skip-build", action="store_true", help="Skip Rust PyO3 maturin build step")
     args = p.parse_args()
 
-    script_dir = Path(__file__).resolve().parent
-    train_dir = script_dir.parent
-    repo_root = train_dir.parent.parent
-
-    ckpt_dir = train_dir / "checkpoints" / f"az_p{args.num_players}"
+    repo_root = TRAIN_DIR.parent.parent
+    ckpt_dir, run_id, is_resuming = resolve_run_dir(
+        TRAIN_DIR / "checkpoints", args.num_players, args.resume
+    )
     best_ckpt = ckpt_dir / "best.pt"
-    out_onnx = repo_root / "models" / f"splendor_az_{args.num_players}.onnx"
     manifest = repo_root / "crates" / "engine-py" / "Cargo.toml"
+
+    resolved_profile = detect_hardware_profile(args.profile)
+    preview_params = SplendorTransformer.from_preset(resolved_profile).count_parameters()
+    out_onnx = repo_root / "models" / default_onnx_filename(args.num_players, preview_params)
 
     env = _build_env()
     py = sys.executable
@@ -110,9 +135,10 @@ def main() -> None:
     budget_tag = f" (hours={args.hours})" if args.hours is not None else ""
     if args.max_iters is not None:
         budget_tag = f" (max_iters={args.max_iters})"
+    resume_tag = f" [resume id={run_id}]" if is_resuming else f" [new run id={run_id}]"
 
     print(f"=== Splendor {args.num_players}P Gumbel AlphaZero (From Scratch) ===")
-    print(f"    Profile     : {args.profile}{budget_tag}")
+    print(f"    Profile     : {resolved_profile}{budget_tag}{resume_tag}")
     print(f"    Checkpoints : {ckpt_dir}")
     print(f"    ONNX Output : {out_onnx}")
     print()
@@ -126,7 +152,7 @@ def main() -> None:
             "--manifest-path",
             str(manifest),
         ]
-        _run(maturin_cmd, cwd=train_dir, env=env)
+        _run(maturin_cmd, cwd=TRAIN_DIR, env=env)
 
     print(f"=== [2/4] Training Entity Transformer via Gumbel AlphaZero ({args.num_players}P) ===")
     train_cmd = [
@@ -139,8 +165,6 @@ def main() -> None:
         args.profile,
         "--output-dir",
         str(ckpt_dir),
-        "--onnx-output",
-        str(out_onnx),
     ]
     if args.hours is not None:
         train_cmd += ["--hours", str(args.hours)]
@@ -150,11 +174,11 @@ def main() -> None:
         train_cmd += ["--num-envs", str(args.num_envs)]
     if args.num_sims is not None:
         train_cmd += ["--num-sims", str(args.num_sims)]
-    if args.resume:
-        train_cmd.append("--resume")
-    _run(train_cmd, cwd=train_dir, env=env)
+    if is_resuming:
+        train_cmd += ["--resume", str(run_id)]
+    _run(train_cmd, cwd=TRAIN_DIR, env=env)
 
-    print(f"=== [3/4] Exporting Final ONNX Model -> {out_onnx} ===")
+    print("=== [3/4] Exporting Final ONNX Model ===")
     _run(
         [
             py,
@@ -162,10 +186,8 @@ def main() -> None:
             "splendor_train.export_onnx",
             "--checkpoint",
             str(best_ckpt),
-            "--output",
-            str(out_onnx),
         ],
-        cwd=train_dir,
+        cwd=TRAIN_DIR,
         env=env,
     )
 
@@ -182,7 +204,7 @@ def main() -> None:
             "--deals",
             str(args.deals),
         ],
-        cwd=train_dir,
+        cwd=TRAIN_DIR,
         env=env,
     )
 

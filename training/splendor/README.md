@@ -1,6 +1,6 @@
 # Splendor AI — From-Scratch Gumbel AlphaZero + Entity Transformer
 
-Pure self-play RL pipeline for dedicated 2P / 3P / 4P **Splendor** bots (`models/splendor_az_{2,4}.onnx`), served natively in `boardgame-server` via pure-Rust `tract-onnx` and parallel Determinized MCTS.
+Pure self-play RL pipeline for dedicated 2P / 3P / 4P **Splendor** bots (`models/splendor_az_p{N}_{params}.onnx`), served natively in `boardgame-server` via pure-Rust `tract-onnx` and parallel Determinized MCTS.
 
 Zero BC warm-start, zero teacher bots, zero hand-crafted reward shaping.
 
@@ -18,14 +18,15 @@ Zero BC warm-start, zero teacher bots, zero hand-crafted reward shaping.
 
 ---
 
-## 2. Hardware Profiles
+## 2. Hardware Profiles & Naming
 
-| Profile | Target Hardware | Model Size | Envs × Sims | Buffer | Default Budget |
-|---|---|---|---:|---:|---:|
-| **`m5`** | Apple M5 (16GB Unified, MPS FP16 infer) | `d=128, L=4, H=4` (~0.91M, ~3.6 MB ONNX) | `128 × 16` | 250K | **2h** |
-| **`4070ti`** | RTX 4070 Ti (16GB VRAM, CUDA BF16) | `d=192, L=6, H=6` (~2.89M, ~11.5 MB ONNX) | `512 × 32` | 1M | **24h** |
+| Profile | Target Hardware | Model Size | Envs × Sims | Buffer | Default Budget | ONNX Output (2P example) |
+|---|---|---|---:|---:|---:|---|
+| **`m5`** | Apple M5 (16GB Unified, MPS FP16 infer) | `d=128, L=4, H=4` (964k, ~3.7 MB) | `128 × 16` | 250K | **2h** | `models/splendor_az_p2_964k.onnx` |
+| **`4070ti`** | RTX 4070 Ti (16GB VRAM, CUDA BF16) | `d=192, L=6, H=6` (3m, ~11.6 MB) | `512 × 32` | 1M | **24h** | `models/splendor_az_p2_3m.onnx` |
 
-Both models deploy directly on Apple M5 via `tract-onnx` with zero C++ dependencies.
+- **Checkpoints**: auto-incremented per run as `checkpoints/az_p{N}_{id}/` (e.g., `checkpoints/az_p2_1/`, `checkpoints/az_p2_2/`).
+- **ONNX**: named `models/splendor_az_p{N}_{param_size}.onnx` (overwritten in place per player count & parameter size).
 
 ---
 
@@ -35,14 +36,16 @@ Both models deploy directly on Apple M5 via `tract-onnx` with zero C++ dependenc
 cd training/splendor
 uv sync --python 3.13
 
-# Auto-detects hardware (CUDA -> 4070ti, MPS -> m5) and trains specialist model:
-uv run python scripts/train_all.py 2            # 2P specialist -> models/splendor_az_2.onnx
-uv run python scripts/train_all.py 4            # 4P specialist -> models/splendor_az_4.onnx
+# Auto-detects hardware (CUDA -> 4070ti, MPS -> m5); creates checkpoints/az_p{N}_{next_id}/:
+uv run python scripts/train_all.py 2
+uv run python scripts/train_all.py 4
 
-# Explicit profile / time override / resume (works identically on macOS, Linux, Windows):
-uv run python scripts/train_all.py 2 m5
-uv run python scripts/train_all.py 2 4070ti
-uv run python scripts/train_all.py 2 4070ti --hours 12 --resume
+# Explicit profile / hours / resume (macOS, Linux, Windows):
+uv run python scripts/train_all.py 2 m5 --hours 1
+uv run python scripts/train_all.py 2 4070ti --hours 24
+uv run python scripts/train_all.py 2 m5 --resume             # resume latest id (az_p2_<latest>)
+uv run python scripts/train_all.py 2 m5 --resume 2           # resume specific id (az_p2_2)
+uv run python scripts/train_all.py 2 4070ti --hours 12 --resume 1
 ```
 
 Individual steps:
@@ -50,7 +53,7 @@ Individual steps:
 ```bash
 uv run maturin develop --uv --release --manifest-path ../../crates/engine-py/Cargo.toml
 uv run python -m splendor_train.az_train --num-players 2 --profile 4070ti --hours 24
-uv run python -m splendor_train.export_onnx --checkpoint checkpoints/az_p2/best.pt
+uv run python -m splendor_train.export_onnx --checkpoint checkpoints/az_p2_1/best.pt
 ```
 
 ---
@@ -61,20 +64,20 @@ All evaluations use **Duplicate Deals** (identical shuffled deck rotated across 
 
 1. **Sanity Floor (`0-sim`)**: `vs Random`, `vs Heuristic (0-ply)`, `vs Strong1Ply (1-ply)`
 2. **Strong Search Baseline**: `vs HeuristicMCTS-128` (pure-Rust lookahead search)
-3. **Elo Ladder**: Bradley-Terry Elo across saved milestones (`checkpoints/az_p{N}/milestones/*.pt`, anchored at `Strong1Ply = 1000`)
+3. **Elo Ladder**: Bradley-Terry Elo across saved milestones (`checkpoints/az_p{N}_{id}/milestones/*.pt`, anchored at `Strong1Ply = 1000`)
 4. **MCTS Scaling & Calibration**: `32-sim vs 0-sim` and `128-sim vs 32-sim` self-duels, average winning rounds (top human 2P ≈ 22–24), and Value Brier/MSE
 
 ```bash
 # Python 4-layer benchmark:
 cd training/splendor
-uv run python -m splendor_train.evaluate --checkpoint checkpoints/az_p2/best.pt --deals 50
+uv run python -m splendor_train.evaluate --checkpoint checkpoints/az_p2_1/best.pt --deals 50
 
 # Deployed Rust ONNX + parallel MCTS vs legacy PPO or HeuristicMCTS (from repo root):
-TEST_ONNX_MODEL=models/splendor_az_2.onnx BENCH_OPP=models/splendor_ppo_2.onnx \
+TEST_ONNX_MODEL=models/splendor_az_p2_3m.onnx BENCH_OPP=models/splendor_ppo_2.onnx \
   BENCH_PLAYERS=2 BENCH_GAMES=100 TEST_MCTS_SIMS=64 \
   cargo test --release -p boardgame-server onnx_tests -- --nocapture
 
-TEST_ONNX_MODEL=models/splendor_az_2.onnx BENCH_OPP=heuristic_mcts \
+TEST_ONNX_MODEL=models/splendor_az_p2_3m.onnx BENCH_OPP=heuristic_mcts \
   BENCH_PLAYERS=2 BENCH_GAMES=100 TEST_MCTS_SIMS=64 \
   cargo test --release -p boardgame-server onnx_tests -- --nocapture
 ```

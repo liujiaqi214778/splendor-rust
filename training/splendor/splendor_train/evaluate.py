@@ -19,7 +19,12 @@ import numpy as np
 import torch
 
 import splendor_engine_py as engine
-from splendor_train.model import SplendorTransformer, load_checkpoint, select_device
+from splendor_train.model import (
+    SplendorTransformer,
+    default_onnx_filename,
+    load_checkpoint,
+    select_device,
+)
 
 
 def _infer_ctx(device: torch.device):
@@ -273,9 +278,10 @@ def run_benchmark(
         print(_fmt_row("128-sim vs 32-sim", r_128_32))
 
     # Hint for deployed Rust ONNX vs Legacy PPO head-to-head
+    onnx_name = default_onnx_filename(n_players, model.count_parameters())
     print(
         f"\n[Deployed Rust ONNX vs Legacy PPO] Run from repo root:\n"
-        f"  TEST_ONNX_MODEL=models/splendor_az_{n_players}.onnx "
+        f"  TEST_ONNX_MODEL=models/{onnx_name} "
         f"BENCH_OPP=models/splendor_ppo_{n_players}.onnx "
         f"BENCH_PLAYERS={n_players} BENCH_GAMES=100 TEST_MCTS_SIMS=64 "
         f"cargo test --release -p boardgame-server onnx_tests -- --nocapture"
