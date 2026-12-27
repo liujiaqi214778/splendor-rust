@@ -36,13 +36,13 @@ cd training/splendor
 uv sync --python 3.13
 
 # Auto-detects hardware (CUDA -> 4070ti, MPS -> m5) and trains specialist model:
-./scripts/train_all.sh 2            # 2P specialist -> models/splendor_az_2.onnx
-./scripts/train_all.sh 4            # 4P specialist -> models/splendor_az_4.onnx
+uv run python scripts/train_all.py 2            # 2P specialist -> models/splendor_az_2.onnx
+uv run python scripts/train_all.py 4            # 4P specialist -> models/splendor_az_4.onnx
 
-# Explicit profile / time override / resume:
-./scripts/train_all.sh 2 m5
-./scripts/train_all.sh 2 4070ti
-HOURS=12 RESUME=1 ./scripts/train_all.sh 2 4070ti
+# Explicit profile / time override / resume (works identically on macOS, Linux, Windows):
+uv run python scripts/train_all.py 2 m5
+uv run python scripts/train_all.py 2 4070ti
+uv run python scripts/train_all.py 2 4070ti --hours 12 --resume
 ```
 
 Individual steps:
