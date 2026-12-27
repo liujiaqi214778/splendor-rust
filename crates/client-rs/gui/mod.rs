@@ -3,7 +3,7 @@
 //! Shares `crate::net::NetworkClient` and `boardgame-protocol` v2.0 with the pure CLI client.
 //! Zero game rules live here—all validation and state transitions remain on `boardgame-server`.
 
-mod board;
+mod splendor_gui;
 mod theme;
 
 use std::sync::Arc;
@@ -18,11 +18,12 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::net::NetworkClient;
 use crate::render::format_room_config;
+use splendor_gui::{SplendorMsg, SplendorUiState};
 use theme::{
-    BG_OBSIDIAN, CYAN, CYAN_BG, DANGER, DANGER_BG, EMERALD, EMERALD_BG, GEM_CODES, GOLD,
-    GOLD_BRIGHT, GOLD_DARK, TEXT_MUTED, TEXT_PRIMARY, app_theme, danger_button_style,
-    dark_input_style, emerald_button_style, gold_button_style, header_style, panel_style,
-    pill_style, player_card_style, secondary_button_style,
+    BG_OBSIDIAN, CYAN, CYAN_BG, DANGER, DANGER_BG, EMERALD, EMERALD_BG, GOLD, GOLD_BRIGHT,
+    GOLD_DARK, TEXT_MUTED, TEXT_PRIMARY, app_theme, danger_button_style, dark_input_style,
+    emerald_button_style, gold_button_style, header_style, panel_style, pill_style,
+    player_card_style, secondary_button_style,
 };
 
 type EventRx = Arc<Mutex<Option<mpsc::UnboundedReceiver<(String, Value)>>>>;
@@ -43,13 +44,13 @@ enum Screen {
     Game,
 }
 
-pub(super) struct App {
+struct App {
     screen: Screen,
     // Connection / Login
     host_input: String,
     port_input: String,
     name_input: String,
-    pub(super) username: String,
+    username: String,
     connecting: bool,
     status_error: Option<String>,
     net: Option<NetworkClient>,
@@ -57,27 +58,26 @@ pub(super) struct App {
     session_gen: u64,
     // Lobby & Room
     lobby: Option<Value>,
-    pub(super) current_room: Option<Value>,
+    current_room: Option<Value>,
     seat: Option<usize>,
     ready: bool,
-    pub(super) delegated_model: Option<String>,
+    delegated_model: Option<String>,
     timeout_input: String,
     target_score_input: String,
-    pub(super) available_bots: Vec<Value>,
+    available_bots: Vec<Value>,
     // Active Game
     active_game: Option<String>,
-    pub(super) game_view: Option<Value>,
-    pub(super) game_over_summary: Option<String>,
-    pub(super) turn_timeout_sec: u64,
-    pub(super) selected_gems: Vec<usize>,
-    pub(super) inspected_player: Option<String>,
+    game_view: Option<Value>,
+    game_over_summary: Option<String>,
+    turn_timeout_sec: u64,
+    splendor: SplendorUiState,
     // Sidebar feed & chat
     logs: Vec<String>,
     chat_input: String,
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum Message {
+enum Message {
     // Login
     HostChanged(String),
     PortChanged(String),
@@ -111,21 +111,11 @@ pub(super) enum Message {
     RemoveBot,
     BotRemoved(Result<Value, String>),
     // Gameplay
-    ToggleGem(usize),
-    ClearSelectedGems,
-    ConfirmTakeGems,
-    BuyBoardCard(u64, u64),
-    ReserveBoardCard(u64, Option<u64>),
-    RedeemReserved(u64),
-    DiscardGem(usize),
-    ChooseNoble(u64),
-    PassTurn,
+    Splendor(SplendorMsg),
     ActionResult(Result<Value, String>),
     DelegateTo(String),
     StopDelegate,
     DelegateUpdated(Result<Value, String>),
-    ToggleInspectPlayer(String),
-    CloseInspectPlayer,
     ReturnToRoomAfterGame,
     // Chat
     ChatInputChanged(String),
@@ -163,8 +153,7 @@ impl App {
             game_view: None,
             game_over_summary: None,
             turn_timeout_sec: 0,
-            selected_gems: Vec::new(),
-            inspected_player: None,
+            splendor: SplendorUiState::default(),
             logs: Vec::new(),
             chat_input: String::new(),
         };
@@ -174,15 +163,15 @@ impl App {
 
     fn title(&self) -> String {
         match self.screen {
-            Screen::Login => "Splendor Rust — Connect".to_string(),
-            Screen::Lobby => format!("Splendor Rust — Lobby ({})", self.username),
+            Screen::Login => "BoardGame Rust — Connect".to_string(),
+            Screen::Lobby => format!("BoardGame Rust — Lobby ({})", self.username),
             Screen::Room => {
                 let rid = self.current_room.as_ref().and_then(|r| r["room_id"].as_u64()).unwrap_or(0);
-                format!("Splendor Rust — Room #{rid} ({})", self.username)
+                format!("BoardGame Rust — Room #{rid} ({})", self.username)
             }
             Screen::Game => format!(
-                "Splendor Rust — {} ({})",
-                self.active_game.as_deref().unwrap_or("Splendor"),
+                "BoardGame Rust — {} ({})",
+                self.active_game.as_deref().unwrap_or("Game"),
                 self.username
             ),
         }
@@ -215,8 +204,7 @@ impl App {
         self.active_game = None;
         self.game_view = None;
         self.game_over_summary = None;
-        self.selected_gems.clear();
-        self.inspected_player = None;
+        self.splendor.reset();
     }
 
     fn reset_room_state(&mut self) {
@@ -380,7 +368,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::CreateRoom => self.rpc("room.create", json!({ "game": "Splendor" }), Message::RoomEntered),
+            Message::CreateRoom => self.rpc("room.create", json!({}), Message::RoomEntered),
             Message::JoinRoom(room_id) => self.rpc("room.join", json!({ "room_id": room_id }), Message::RoomEntered),
             Message::RoomEntered(res) => match res {
                 Ok(data) => {
@@ -389,7 +377,7 @@ impl App {
                     let rid = room_val["room_id"].as_u64().unwrap_or(0);
                     self.sync_room_state(room_val);
                     self.game_over_summary = None;
-                    self.selected_gems.clear();
+                    self.splendor.reset();
                     self.status_error = None;
                     if is_playing {
                         self.screen = if self.game_view.is_some() { Screen::Game } else { Screen::Room };
@@ -473,48 +461,7 @@ impl App {
             Message::BotRemoved(res) => self.apply_room_result(res, false, |app, data| {
                 app.push_log(format!("Removed bot {}.", data["removed"].as_str().unwrap_or("Bot")));
             }),
-            Message::ToggleGem(c_idx) => {
-                self.toggle_gem(c_idx);
-                Task::none()
-            }
-            Message::ClearSelectedGems => {
-                self.selected_gems.clear();
-                Task::none()
-            }
-            Message::ConfirmTakeGems => {
-                if self.selected_gems.is_empty() {
-                    return Task::none();
-                }
-                let colors: Vec<String> = self
-                    .selected_gems
-                    .drain(..)
-                    .map(|i| GEM_CODES[i].to_lowercase())
-                    .collect();
-                self.spawn_game_action(json!({ "type": "take_gems", "colors": colors }))
-            }
-            Message::BuyBoardCard(tier, slot) => {
-                self.selected_gems.clear();
-                self.spawn_game_action(json!({ "type": "buy_board", "tier": tier, "slot": slot }))
-            }
-            Message::ReserveBoardCard(tier, slot) => {
-                self.selected_gems.clear();
-                self.spawn_game_action(json!({ "type": "reserve", "tier": tier, "slot": slot }))
-            }
-            Message::RedeemReserved(idx) => {
-                self.selected_gems.clear();
-                self.spawn_game_action(json!({ "type": "buy_reserved", "index": idx }))
-            }
-            Message::DiscardGem(c_idx) => {
-                let code = GEM_CODES[c_idx.min(5)].to_lowercase();
-                self.spawn_game_action(json!({ "type": "discard_gems", "colors": [code] }))
-            }
-            Message::ChooseNoble(idx) => {
-                self.spawn_game_action(json!({ "type": "choose_noble", "index": idx }))
-            }
-            Message::PassTurn => {
-                self.selected_gems.clear();
-                self.spawn_game_action(json!({ "type": "pass" }))
-            }
+            Message::Splendor(msg) => self.update_splendor(msg),
             Message::ActionResult(res) => {
                 match res {
                     Ok(_) => self.status_error = None,
@@ -526,19 +473,11 @@ impl App {
                 Task::none()
             }
             Message::DelegateTo(target) => {
-                self.selected_gems.clear();
+                self.splendor.selected_gems.clear();
                 self.rpc("game.delegate", json!({ "target": target }), Message::DelegateUpdated)
             }
             Message::StopDelegate => self.rpc("game.delegate", json!({ "off": true }), Message::DelegateUpdated),
             Message::DelegateUpdated(res) => self.apply_room_result(res, true, |_, _| {}),
-            Message::ToggleInspectPlayer(name) => {
-                self.inspected_player = (self.inspected_player.as_deref() != Some(name.as_str())).then_some(name);
-                Task::none()
-            }
-            Message::CloseInspectPlayer => {
-                self.inspected_player = None;
-                Task::none()
-            }
             Message::ReturnToRoomAfterGame => {
                 self.reset_game_state();
                 self.screen = Screen::Room;
@@ -554,37 +493,6 @@ impl App {
                     self.status_error = Some(e);
                 }
                 Task::none()
-            }
-        }
-    }
-
-    fn toggle_gem(&mut self, c_idx: usize) {
-        if c_idx >= 5 {
-            return;
-        }
-        let bank_qty = self
-            .game_view
-            .as_ref()
-            .and_then(|v| v["bank"]["gems"][c_idx].as_u64())
-            .unwrap_or(0);
-        if bank_qty == 0 {
-            return;
-        }
-        let count = self.selected_gems.iter().filter(|&&x| x == c_idx).count();
-        if count == 2 {
-            self.selected_gems.retain(|&x| x != c_idx);
-        } else if count == 1 {
-            if self.selected_gems.len() == 1 && bank_qty >= 4 {
-                self.selected_gems.push(c_idx);
-            } else {
-                self.selected_gems.retain(|&x| x != c_idx);
-            }
-        } else {
-            if self.selected_gems.len() == 2 && self.selected_gems[0] == self.selected_gems[1] {
-                self.selected_gems.clear();
-            }
-            if self.selected_gems.len() < 3 {
-                self.selected_gems.push(c_idx);
             }
         }
     }
@@ -620,13 +528,12 @@ impl App {
                 }
             }
             "game.started" => {
-                let gname = data["game"].as_str().unwrap_or("Splendor").to_string();
+                let gname = data["game"].as_str().unwrap_or("Game").to_string();
                 self.active_game = Some(gname.clone());
                 self.turn_timeout_sec = data["turn_timeout_sec"].as_u64().unwrap_or(0);
                 self.game_over_summary = None;
                 self.delegated_model = None;
-                self.selected_gems.clear();
-                self.inspected_player = None;
+                self.splendor.reset();
                 self.screen = Screen::Game;
                 self.push_log(format!("=== {gname} Match Started ==="));
                 if self.available_bots.is_empty() {
@@ -645,7 +552,7 @@ impl App {
                 if let Some(view) = data.get("view") {
                     self.game_view = Some(view.clone());
                     if self.screen != Screen::Game {
-                        let g = data["game"].as_str().or_else(|| view["game"].as_str()).unwrap_or("Splendor");
+                        let g = data["game"].as_str().or_else(|| view["game"].as_str()).unwrap_or("Game");
                         self.active_game = Some(g.to_string());
                         self.screen = Screen::Game;
                     }
@@ -671,7 +578,7 @@ impl App {
             "server.closed" | "connection.lost" => {
                 let reason = data["reason"].as_str().unwrap_or("Disconnected from server").to_string();
                 self.net = None;
-                self.inspected_player = None;
+                self.splendor.inspected_player = None;
                 self.screen = Screen::Login;
                 self.status_error = Some(reason.clone());
                 self.push_log(format!("[Disconnected] {reason}"));
@@ -703,7 +610,22 @@ impl App {
             .into()
     }
 
-    pub(super) fn view_page_shell<'a>(
+    fn view_game(&self) -> Element<'_, Message> {
+        let game = self
+            .active_game
+            .as_deref()
+            .or_else(|| self.game_view.as_ref().and_then(|v| v["game"].as_str()))
+            .unwrap_or("splendor");
+        if game.eq_ignore_ascii_case("splendor") {
+            return self.view_splendor_game();
+        }
+        container(text(format!("No GUI renderer available for game '{game}'.")).size(16).color(TEXT_MUTED))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+    }
+
+    fn view_page_shell<'a>(
         &'a self,
         header: Element<'a, Message>,
         body: Element<'a, Message>,
@@ -744,7 +666,7 @@ impl App {
         .on_press_maybe((!self.connecting).then_some(Message::ConnectPressed));
 
         let mut form = column![
-            text("SPLENDOR RUST").size(30).color(GOLD_BRIGHT),
+            text("BOARDGAME RUST").size(30).color(GOLD_BRIGHT),
             text("Native Rust Desktop GUI Client (Protocol v2.0)").size(14).color(TEXT_MUTED),
             Space::with_height(14),
             row![
@@ -779,12 +701,12 @@ impl App {
     fn view_lobby(&self) -> Element<'_, Message> {
         let header = container(
             row![
-                text("SPLENDOR RUST").size(19).color(GOLD_BRIGHT),
+                text("BOARDGAME RUST").size(19).color(GOLD_BRIGHT),
                 Space::with_width(14),
                 text(format!("Lobby  ·  Logged in as {}", self.username)).size(14).color(TEXT_MUTED),
                 Space::with_width(Length::Fill),
                 button(text("Refresh").size(13)).padding([7, 14]).style(secondary_button_style).on_press(Message::RefreshLobby),
-                button(text("+ New Splendor Room").size(13)).padding([7, 14]).style(gold_button_style).on_press(Message::CreateRoom),
+                button(text("+ New Room").size(13)).padding([7, 14]).style(gold_button_style).on_press(Message::CreateRoom),
                 button(text("Disconnect").size(13)).padding([7, 14]).style(danger_button_style).on_press(Message::DisconnectPressed),
             ]
             .spacing(10)
@@ -798,7 +720,7 @@ impl App {
         let mut room_list = Column::new().spacing(10);
         if rooms.is_empty() {
             room_list = room_list.push(
-                text("No rooms yet — click '+ New Splendor Room' to open one.").size(14).color(TEXT_MUTED),
+                text("No rooms yet — click '+ New Room' to open one.").size(14).color(TEXT_MUTED),
             );
         } else {
             for r in rooms {
@@ -863,7 +785,7 @@ impl App {
     fn view_room(&self) -> Element<'_, Message> {
         let room = self.current_room.as_ref();
         let rid = room.and_then(|r| r["room_id"].as_u64()).unwrap_or(0);
-        let game = room.and_then(|r| r["game"].as_str()).unwrap_or("Splendor");
+        let game = room.and_then(|r| r["game"].as_str()).unwrap_or("Game");
         let pcnt = room.and_then(|r| r["player_count"].as_u64()).unwrap_or(0);
         let minp = room.and_then(|r| r["min_players"].as_u64()).unwrap_or(2);
         let maxp = room.and_then(|r| r["max_players"].as_u64()).unwrap_or(4);
@@ -875,7 +797,7 @@ impl App {
 
         let header = container(
             row![
-                text("SPLENDOR RUST").size(19).color(GOLD_BRIGHT),
+                text("BOARDGAME RUST").size(19).color(GOLD_BRIGHT),
                 Space::with_width(14),
                 text(format!("Room #{rid} [{game}]  ·  {pcnt}/{maxp} Seats")).size(14).color(TEXT_MUTED),
                 role_pill,
@@ -1092,7 +1014,7 @@ impl App {
         )
     }
 
-    pub(super) fn view_chat_panel(&self) -> Element<'_, Message> {
+    fn view_chat_panel(&self) -> Element<'_, Message> {
         let mut log_col = Column::new().spacing(4);
         for line in self.logs.iter().rev().take(60).rev() {
             let color = if line.starts_with("[Rejected]") || line.starts_with("[Disconnected]") {
@@ -1138,7 +1060,7 @@ impl App {
 
 fn view_lobby_room_card<'a>(r: &'a Value) -> Element<'a, Message> {
     let rid = r["room_id"].as_u64().unwrap_or(0);
-    let game = r["game"].as_str().unwrap_or("Splendor");
+    let game = r["game"].as_str().unwrap_or("Game");
     let status = r["status"].as_str().unwrap_or("WAITING");
     let pcnt = r["player_count"].as_u64().unwrap_or(0);
     let maxp = r["max_players"].as_u64().unwrap_or(4);
@@ -1193,7 +1115,7 @@ fn view_lobby_room_card<'a>(r: &'a Value) -> Element<'a, Message> {
     .into()
 }
 
-pub(super) fn pill<'a>(
+fn pill<'a>(
     label: impl Into<String>,
     size: u16,
     pad: [u16; 2],
@@ -1215,11 +1137,11 @@ fn status_pill<'a>(positive: bool, pos_label: &str, neg_label: &str) -> Element<
     }
 }
 
-pub(super) fn json_slice(val: &Value) -> &[Value] {
+fn json_slice(val: &Value) -> &[Value] {
     val.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
-pub(super) fn format_spectators(room: Option<&Value>, username: &str) -> Vec<String> {
+fn format_spectators(room: Option<&Value>, username: &str) -> Vec<String> {
     room.map(|r| json_slice(&r["spectators"]))
         .unwrap_or(&[])
         .iter()

@@ -1,21 +1,52 @@
-//! Splendor game board screen, player status sidebar, and detail inspection popover.
+//! Splendor-specific GUI state, actions, board rendering, and gem/card styles.
 
 use iced::widget::{
     Column, Row, Space, button, column, container, horizontal_rule, mouse_area, opaque, row,
     scrollable, stack, text,
 };
-use iced::{Alignment, Color, Element, Length, Padding};
-use serde_json::Value;
+use iced::{Alignment, Color, Element, Length, Padding, Shadow, Task, Theme, Vector};
+use serde_json::{Value, json};
 
 use super::theme::{
-    BG_CARD, BORDER_SUBTLE, CYAN, CYAN_BG, DANGER, EMERALD, EMERALD_BG, GEM_CODES, GOLD,
-    GOLD_BRIGHT, TEXT_DARK, TEXT_MUTED, TEXT_PRIMARY, backdrop_style, bonus_card_badge_style,
-    danger_button_style, dev_card_style, emerald_button_style, gem_bank_button_style, gem_color,
-    gem_dot_style, gem_text_color, gem_token_chip_style, gold_button_style, header_style,
-    noble_card_style, panel_style, pill_style, player_card_style, popover_card_style,
-    reserved_mini_card_style, secondary_button_style, status_zone_button_style,
+    BG_CARD, BORDER_SUBTLE, CYAN, CYAN_BG, DANGER, EMERALD, EMERALD_BG, GOLD, GOLD_BRIGHT,
+    TEXT_DARK, TEXT_MUTED, TEXT_PRIMARY, backdrop_style, box_style, danger_button_style,
+    emerald_button_style, gold_button_style, header_style, panel_style, pill_style,
+    player_card_style, popover_card_style, secondary_button_style, shadow, solid_btn,
+    status_zone_button_style,
 };
 use super::{App, Message, format_spectators, json_slice, pill};
+
+// ======================================================================
+// Splendor UI State & Messages
+// ======================================================================
+
+#[derive(Default)]
+pub(super) struct SplendorUiState {
+    pub(super) selected_gems: Vec<usize>,
+    pub(super) inspected_player: Option<String>,
+}
+
+impl SplendorUiState {
+    pub(super) fn reset(&mut self) {
+        self.selected_gems.clear();
+        self.inspected_player = None;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum SplendorMsg {
+    ToggleGem(usize),
+    ClearSelectedGems,
+    ConfirmTakeGems,
+    BuyBoardCard(u64, u64),
+    ReserveBoardCard(u64, Option<u64>),
+    RedeemReserved(u64),
+    DiscardGem(usize),
+    ChooseNoble(u64),
+    PassTurn,
+    ToggleInspectPlayer(String),
+    CloseInspectPlayer,
+}
 
 struct TurnCtx<'a> {
     view: &'a Value,
@@ -27,8 +58,101 @@ struct TurnCtx<'a> {
     me: Option<&'a Value>,
 }
 
+// ======================================================================
+// Splendor Update Handlers & Board Views
+// ======================================================================
+
 impl App {
-    pub(super) fn view_game(&self) -> Element<'_, Message> {
+    pub(super) fn update_splendor(&mut self, msg: SplendorMsg) -> Task<Message> {
+        match msg {
+            SplendorMsg::ToggleGem(c_idx) => {
+                self.toggle_gem(c_idx);
+                Task::none()
+            }
+            SplendorMsg::ClearSelectedGems => {
+                self.splendor.selected_gems.clear();
+                Task::none()
+            }
+            SplendorMsg::ConfirmTakeGems => {
+                if self.splendor.selected_gems.is_empty() {
+                    return Task::none();
+                }
+                let colors: Vec<String> = self
+                    .splendor
+                    .selected_gems
+                    .drain(..)
+                    .map(|i| GEM_CODES[i].to_lowercase())
+                    .collect();
+                self.spawn_game_action(json!({ "type": "take_gems", "colors": colors }))
+            }
+            SplendorMsg::BuyBoardCard(tier, slot) => {
+                self.splendor.selected_gems.clear();
+                self.spawn_game_action(json!({ "type": "buy_board", "tier": tier, "slot": slot }))
+            }
+            SplendorMsg::ReserveBoardCard(tier, slot) => {
+                self.splendor.selected_gems.clear();
+                self.spawn_game_action(json!({ "type": "reserve", "tier": tier, "slot": slot }))
+            }
+            SplendorMsg::RedeemReserved(idx) => {
+                self.splendor.selected_gems.clear();
+                self.spawn_game_action(json!({ "type": "buy_reserved", "index": idx }))
+            }
+            SplendorMsg::DiscardGem(c_idx) => {
+                let code = GEM_CODES[c_idx.min(5)].to_lowercase();
+                self.spawn_game_action(json!({ "type": "discard_gems", "colors": [code] }))
+            }
+            SplendorMsg::ChooseNoble(idx) => {
+                self.spawn_game_action(json!({ "type": "choose_noble", "index": idx }))
+            }
+            SplendorMsg::PassTurn => {
+                self.splendor.selected_gems.clear();
+                self.spawn_game_action(json!({ "type": "pass" }))
+            }
+            SplendorMsg::ToggleInspectPlayer(name) => {
+                self.splendor.inspected_player =
+                    (self.splendor.inspected_player.as_deref() != Some(name.as_str())).then_some(name);
+                Task::none()
+            }
+            SplendorMsg::CloseInspectPlayer => {
+                self.splendor.inspected_player = None;
+                Task::none()
+            }
+        }
+    }
+
+    fn toggle_gem(&mut self, c_idx: usize) {
+        if c_idx >= 5 {
+            return;
+        }
+        let bank_qty = self
+            .game_view
+            .as_ref()
+            .and_then(|v| v["bank"]["gems"][c_idx].as_u64())
+            .unwrap_or(0);
+        if bank_qty == 0 {
+            return;
+        }
+        let selected = &mut self.splendor.selected_gems;
+        let count = selected.iter().filter(|&&x| x == c_idx).count();
+        if count == 2 {
+            selected.retain(|&x| x != c_idx);
+        } else if count == 1 {
+            if selected.len() == 1 && bank_qty >= 4 {
+                selected.push(c_idx);
+            } else {
+                selected.retain(|&x| x != c_idx);
+            }
+        } else {
+            if selected.len() == 2 && selected[0] == selected[1] {
+                selected.clear();
+            }
+            if selected.len() < 3 {
+                selected.push(c_idx);
+            }
+        }
+    }
+
+    pub(super) fn view_splendor_game(&self) -> Element<'_, Message> {
         let Some(view) = &self.game_view else {
             return container(text("Waiting for initial game state...").size(16).color(TEXT_MUTED))
                 .center_x(Length::Fill)
@@ -74,7 +198,7 @@ impl App {
             12,
         );
 
-        if let Some(target_name) = self.inspected_player.as_deref()
+        if let Some(target_name) = self.splendor.inspected_player.as_deref()
             && let Some(target_p) = json_slice(&view["players"])
                 .iter()
                 .find(|p| p["name"].as_str() == Some(target_name))
@@ -89,7 +213,7 @@ impl App {
                     .padding(Padding { top: 62.0, right: 24.0, bottom: 20.0, left: 20.0 })
                     .style(backdrop_style),
             )
-            .on_press(Message::CloseInspectPlayer);
+            .on_press(Message::Splendor(SplendorMsg::CloseInspectPlayer));
             return stack![base_view, overlay].into();
         }
         base_view
@@ -174,7 +298,7 @@ impl App {
                     button(text("Claim").size(11))
                         .padding([3, 10])
                         .style(gold_button_style)
-                        .on_press(Message::ChooseNoble(n_num)),
+                        .on_press(Message::Splendor(SplendorMsg::ChooseNoble(n_num))),
                 );
             }
             nobles_row = nobles_row.push(
@@ -222,7 +346,10 @@ impl App {
             .height(Length::Fixed(106.0))
             .padding(8)
             .style(secondary_button_style)
-            .on_press_maybe((can_reserve && deck_left > 0).then_some(Message::ReserveBoardCard(tier, None)));
+            .on_press_maybe(
+                (can_reserve && deck_left > 0)
+                    .then_some(Message::Splendor(SplendorMsg::ReserveBoardCard(tier, None))),
+            );
 
             let mut tier_row = Row::new().spacing(10).align_y(Alignment::Center).push(deck_btn);
             let cards = json_slice(&ctx.view["board"][&t_key]);
@@ -238,11 +365,15 @@ impl App {
                         button(text("Buy").size(11))
                             .padding([3, 10])
                             .style(if affordable { emerald_button_style } else { secondary_button_style })
-                            .on_press_maybe(affordable.then_some(Message::BuyBoardCard(tier, slot_num))),
+                            .on_press_maybe(
+                                affordable.then_some(Message::Splendor(SplendorMsg::BuyBoardCard(tier, slot_num)))
+                            ),
                         button(text("Rsv").size(11))
                             .padding([3, 8])
                             .style(secondary_button_style)
-                            .on_press_maybe(can_reserve.then_some(Message::ReserveBoardCard(tier, Some(slot_num)))),
+                            .on_press_maybe(can_reserve.then_some(Message::Splendor(
+                                SplendorMsg::ReserveBoardCard(tier, Some(slot_num))
+                            ))),
                     ]
                     .spacing(6);
 
@@ -285,7 +416,11 @@ impl App {
         let mut auto_row = Row::new().spacing(8).align_y(Alignment::Center);
         if let Some(model) = &self.delegated_model {
             auto_row = auto_row
-                .push(text(format!("Auto-Play active: delegated to '{model}' — watching live moves...")).size(12).color(CYAN))
+                .push(
+                    text(format!("Auto-Play active: delegated to '{model}' — watching live moves..."))
+                        .size(12)
+                        .color(CYAN),
+                )
                 .push(Space::with_width(Length::Fill))
                 .push(
                     button(text("Stop Auto-Play").size(12))
@@ -351,7 +486,7 @@ impl App {
                         button(text(format!("-1 {} ({held})", GEM_CODES[c])).size(12))
                             .padding([6, 12])
                             .style(gem_bank_button_style(c, 0))
-                            .on_press(Message::DiscardGem(c)),
+                            .on_press(Message::Splendor(SplendorMsg::DiscardGem(c))),
                     );
                 }
             }
@@ -381,7 +516,7 @@ impl App {
 
         for c in 0..5usize {
             let qty = ctx.view["bank"]["gems"][c].as_u64().unwrap_or(0);
-            let sel = self.selected_gems.iter().filter(|&&x| x == c).count();
+            let sel = self.splendor.selected_gems.iter().filter(|&&x| x == c).count();
             let lbl = if sel > 0 {
                 format!("{}\nx{qty} (+{sel})", GEM_CODES[c])
             } else {
@@ -393,7 +528,7 @@ impl App {
                     .height(Length::Fixed(52.0))
                     .padding(4)
                     .style(gem_bank_button_style(c, sel))
-                    .on_press_maybe((can_pick && qty > 0).then_some(Message::ToggleGem(c))),
+                    .on_press_maybe((can_pick && qty > 0).then_some(Message::Splendor(SplendorMsg::ToggleGem(c)))),
             );
         }
 
@@ -418,10 +553,10 @@ impl App {
                 .push(Space::with_width(Length::Fill))
                 .push(pill("Spectating live match (read-only)", 12, [8, 14], CYAN_BG, CYAN, CYAN));
         } else {
-            let sel_preview = if self.selected_gems.is_empty() {
+            let sel_preview = if self.splendor.selected_gems.is_empty() {
                 "Take Gems".to_string()
             } else {
-                let picked: Vec<&str> = self.selected_gems.iter().map(|&i| GEM_CODES[i]).collect();
+                let picked: Vec<&str> = self.splendor.selected_gems.iter().map(|&i| GEM_CODES[i]).collect();
                 format!("Take [{}]", picked.join(" "))
             };
             bank_row = bank_row
@@ -430,19 +565,25 @@ impl App {
                     button(text(sel_preview).size(13))
                         .padding([10, 18])
                         .style(gold_button_style)
-                        .on_press_maybe((can_pick && !self.selected_gems.is_empty()).then_some(Message::ConfirmTakeGems)),
+                        .on_press_maybe(
+                            (can_pick && !self.splendor.selected_gems.is_empty())
+                                .then_some(Message::Splendor(SplendorMsg::ConfirmTakeGems)),
+                        ),
                 )
                 .push(
                     button(text("Clear").size(12))
                         .padding([10, 12])
                         .style(secondary_button_style)
-                        .on_press_maybe((!self.selected_gems.is_empty()).then_some(Message::ClearSelectedGems)),
+                        .on_press_maybe(
+                            (!self.splendor.selected_gems.is_empty())
+                                .then_some(Message::Splendor(SplendorMsg::ClearSelectedGems)),
+                        ),
                 )
                 .push(
                     button(text("Pass").size(13))
                         .padding([10, 14])
                         .style(secondary_button_style)
-                        .on_press_maybe(can_pick.then_some(Message::PassTurn)),
+                        .on_press_maybe(can_pick.then_some(Message::Splendor(SplendorMsg::PassTurn))),
                 );
         }
 
@@ -583,7 +724,7 @@ impl App {
             }
         }
 
-        let is_inspected = self.inspected_player.as_deref() == Some(pname);
+        let is_inspected = self.splendor.inspected_player.as_deref() == Some(pname);
         let status_zone = button(
             row![
                 column![token_row, card_row].spacing(5).width(Length::Fill),
@@ -597,7 +738,7 @@ impl App {
         .padding([6, 8])
         .width(Length::Fill)
         .style(status_zone_button_style(is_inspected))
-        .on_press(Message::ToggleInspectPlayer(pname.to_string()));
+        .on_press(Message::Splendor(SplendorMsg::ToggleInspectPlayer(pname.to_string())));
 
         let display_name = player_display_name(self.current_room.as_ref(), &self.username, pname, false);
         let mut p_col = column![
@@ -626,7 +767,7 @@ impl App {
                         button(text(format!("Redeem R{r_num} (T{t} {pts}pt)")).size(10))
                             .padding([3, 8])
                             .style(emerald_button_style)
-                            .on_press(Message::RedeemReserved(r_num)),
+                            .on_press(Message::Splendor(SplendorMsg::RedeemReserved(r_num))),
                     );
                 }
             }
@@ -658,16 +799,19 @@ impl App {
         let header = row![
             column![
                 text(title_name).size(15).color(name_color(is_turn, is_me)),
-                text(format!("{score} pt  ·  {pcards} purchased  ·  {tokens}/10 tokens  ·  {}/3 reserved", rsv.len()))
-                    .size(11)
-                    .color(TEXT_MUTED),
+                text(format!(
+                    "{score} pt  ·  {pcards} purchased  ·  {tokens}/10 tokens  ·  {}/3 reserved",
+                    rsv.len()
+                ))
+                .size(11)
+                .color(TEXT_MUTED),
             ]
             .spacing(2),
             Space::with_width(Length::Fill),
             button(text("Close").size(11))
                 .padding([4, 10])
                 .style(secondary_button_style)
-                .on_press(Message::CloseInspectPlayer),
+                .on_press(Message::Splendor(SplendorMsg::CloseInspectPlayer)),
         ]
         .align_y(Alignment::Center);
 
@@ -676,9 +820,15 @@ impl App {
         let mut grid_cols = Row::new().spacing(8).align_y(Alignment::Start).push(
             column![
                 Space::with_height(Length::Fixed(16.0)),
-                container(text("Tokens").size(11).color(TEXT_MUTED)).height(Length::Fixed(24.0)).center_y(Length::Fixed(24.0)),
-                container(text("Cards").size(11).color(TEXT_MUTED)).height(Length::Fixed(26.0)).center_y(Length::Fixed(26.0)),
-                container(text("Power").size(11).color(GOLD)).height(Length::Fixed(18.0)).center_y(Length::Fixed(18.0)),
+                container(text("Tokens").size(11).color(TEXT_MUTED))
+                    .height(Length::Fixed(24.0))
+                    .center_y(Length::Fixed(24.0)),
+                container(text("Cards").size(11).color(TEXT_MUTED))
+                    .height(Length::Fixed(26.0))
+                    .center_y(Length::Fixed(26.0)),
+                container(text("Power").size(11).color(GOLD))
+                    .height(Length::Fixed(18.0))
+                    .center_y(Length::Fixed(18.0)),
             ]
             .spacing(6)
             .width(Length::Fixed(46.0)),
@@ -814,7 +964,9 @@ impl App {
                             button(text("Redeem").size(11))
                                 .padding([5, 10])
                                 .style(if can_redeem { emerald_button_style } else { secondary_button_style })
-                                .on_press_maybe(can_redeem.then_some(Message::RedeemReserved(r_num))),
+                                .on_press_maybe(
+                                    can_redeem.then_some(Message::Splendor(SplendorMsg::RedeemReserved(r_num))),
+                                ),
                         );
                     }
                     rsv_sec = rsv_sec.push(
@@ -844,6 +996,135 @@ impl App {
         .width(Length::Fixed(404.0))
         .style(popover_card_style)
         .into()
+    }
+}
+
+// ======================================================================
+// Splendor Colors & Widget Styles
+// ======================================================================
+
+// Splendor gem colors: 0=W, 1=U, 2=G, 3=R, 4=B, 5=Y(Gold)
+const GEM_CODES: [&str; 6] = ["W", "U", "G", "R", "B", "Y"];
+
+fn gem_color(idx: usize) -> Color {
+    match idx {
+        0 => Color::from_rgb(0.898, 0.918, 0.949), // White Diamond
+        1 => Color::from_rgb(0.220, 0.525, 0.922), // Blue Sapphire
+        2 => Color::from_rgb(0.165, 0.686, 0.435), // Green Emerald
+        3 => Color::from_rgb(0.859, 0.255, 0.294), // Red Ruby
+        4 => Color::from_rgb(0.275, 0.302, 0.365), // Black Onyx
+        5 => Color::from_rgb(0.918, 0.722, 0.243), // Gold Wildcard
+        _ => BORDER_SUBTLE,
+    }
+}
+
+fn gem_text_color(idx: usize) -> Color {
+    if matches!(idx, 0 | 5) { TEXT_DARK } else { Color::WHITE }
+}
+
+fn card_tint_bg(bonus_idx: usize) -> Color {
+    match bonus_idx {
+        0 => Color::from_rgb(0.155, 0.176, 0.235),
+        1 => Color::from_rgb(0.102, 0.157, 0.263),
+        2 => Color::from_rgb(0.090, 0.188, 0.176),
+        3 => Color::from_rgb(0.220, 0.118, 0.161),
+        4 => Color::from_rgb(0.133, 0.145, 0.188),
+        _ => BG_CARD,
+    }
+}
+
+fn noble_card_style(eligible: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let (bg, border, w) = if eligible {
+            (Color::from_rgb(0.35, 0.27, 0.12), GOLD_BRIGHT, 2.0)
+        } else {
+            (Color::from_rgb(0.22, 0.18, 0.10), GOLD, 1.2)
+        };
+        box_style(bg, TEXT_PRIMARY, border, w, 8.0, shadow(0.30, 2.0, 6.0))
+    }
+}
+
+fn dev_card_style(bonus_idx: usize, affordable: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let sh = if affordable {
+            Shadow { color: Color::from_rgba(0.95, 0.81, 0.48, 0.22), offset: Vector::new(0.0, 2.0), blur_radius: 10.0 }
+        } else {
+            shadow(0.25, 2.0, 5.0)
+        };
+        box_style(
+            card_tint_bg(bonus_idx),
+            TEXT_PRIMARY,
+            if affordable { GOLD_BRIGHT } else { BORDER_SUBTLE },
+            if affordable { 2.0 } else { 1.0 },
+            9.0,
+            sh,
+        )
+    }
+}
+
+fn gem_dot_style(gem_idx: usize) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        box_style(
+            gem_color(gem_idx),
+            gem_text_color(gem_idx),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.25),
+            1.0,
+            10.0,
+            Shadow::default(),
+        )
+    }
+}
+
+fn gem_badge(gem_idx: usize, dimmed: bool, radius: f32, with_shadow: bool) -> container::Style {
+    let base = gem_color(gem_idx);
+    let bg = if dimmed { Color::from_rgba(base.r, base.g, base.b, 0.15) } else { base };
+    let border = if dimmed {
+        Color::from_rgba(base.r, base.g, base.b, 0.29)
+    } else if gem_idx == 5 {
+        GOLD_BRIGHT
+    } else if gem_idx == 4 {
+        Color::from_rgba(0.76, 0.81, 0.91, 0.58)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.40)
+    };
+    let fg = if dimmed { TEXT_MUTED } else { gem_text_color(gem_idx) };
+    let w = if gem_idx == 5 && !dimmed && !with_shadow { 1.8 } else { 1.2 };
+    let sh = if with_shadow && !dimmed { shadow(0.35, 1.0, 3.0) } else { Shadow::default() };
+    box_style(bg, fg, border, w, radius, sh)
+}
+
+/// Circular token chip for player gem/gold counts.
+fn gem_token_chip_style(gem_idx: usize, dimmed: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| gem_badge(gem_idx, dimmed, 12.0, false)
+}
+
+/// Rounded-square mini card badge for permanent bonus cards.
+fn bonus_card_badge_style(gem_idx: usize, dimmed: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| gem_badge(gem_idx, dimmed, 4.5, true)
+}
+
+/// Miniature golden-bordered card slot representing a reserved card.
+fn reserved_mini_card_style(bonus_idx: Option<usize>, can_redeem: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let bg = bonus_idx.map(card_tint_bg).unwrap_or(Color::from_rgb(0.09, 0.11, 0.17));
+        let border = if can_redeem { EMERALD } else if bonus_idx.is_some() { GOLD_BRIGHT } else { GOLD };
+        box_style(bg, TEXT_PRIMARY, border, if can_redeem { 1.8 } else { 1.3 }, 4.5, shadow(0.30, 1.0, 3.0))
+    }
+}
+
+fn gem_bank_button_style(gem_idx: usize, selected_count: usize) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let base = gem_color(gem_idx);
+        let (bg, fg) = match status {
+            button::Status::Disabled => (Color::from_rgba(base.r, base.g, base.b, 0.28), TEXT_MUTED),
+            button::Status::Hovered => (
+                Color::from_rgba((base.r + 0.08).min(1.0), (base.g + 0.08).min(1.0), (base.b + 0.08).min(1.0), 1.0),
+                gem_text_color(gem_idx),
+            ),
+            _ => (base, gem_text_color(gem_idx)),
+        };
+        let border = if selected_count > 0 { GOLD_BRIGHT } else { Color::from_rgba(1.0, 1.0, 1.0, 0.30) };
+        solid_btn(bg, fg, border, if selected_count > 0 { 2.5 } else { 1.2 }, 24.0)
     }
 }
 
