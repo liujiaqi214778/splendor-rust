@@ -2,40 +2,59 @@
 name: boardgame-engine-dev
 description: >-
   Guide and engineering checklist for adding or refactoring turn-based board game
-  engines in this Rust + Python workspace (GameMatch, GameFactory, legal_actions,
-  hidden-information view cropping, ComputePool CPU offloading, and dual CLI/TUI clients).
-  Use when implementing a new board game, modifying game rules, or adding client renderers.
+  engines in this Rust + Python workspace (flat crates/games/<game>/ layout,
+  GameMatch, GameFactory, NeuralState, legal_actions, hidden-information view
+  cropping, ComputePool CPU offloading, Rust CLI/iced GUI, and Python pure CLI/MCP).
+  Use when implementing a new board game, modifying game rules, or adding client UI.
 ---
 
 # Board Game Engine Development (`splendor-rust`)
 
-Follow these rules whenever adding a new board game or modifying an existing game engine in this repository.
+Follow these rules whenever adding a new board game or refactoring engine/client code in this repository.
 
-## 1. Core Architectural Invariants
-- **Pure Engine Isolation (`crates/engine`)**: Game rules MUST remain pure and transport-agnostic—never import Tokio networking, TCP, or room state into `crates/engine`.
-- **Single Source of Truth**: All validation, state transitions, tie-breakers, and hidden-information redaction live in `crates/engine/src/<game>/`. Clients (`crates/client-rs`, `client-py`) are thin renderers and command parsers only.
-- **Zero-Blocking Heavy Compute**: Never block Tokio async workers with CPU-intensive rules or search. Offload any computation > 2ms via `compute.spawn_cpu(...)` / `compute.spawn_cpu_timeout(...)` from `ComputePool`.
+## 1. Workspace Layout & Core Invariants
+
+- **Flat Crate Layout (No `src/` subdirs)**: All Rust crates place source files directly in the crate root (`lib.rs` / `main.rs` via `Cargo.toml`).
+  - `crates/engine/`: 100% game-agnostic traits & engines (`base.rs`, `registry.rs`, `compute.rs`, `gumbel_mcts.rs`, `mcts.rs`, `training.rs`, `rnad.rs`).
+  - `crates/games/<game>/`: One crate per game (`splendor/`, `holdem/`), e.g., `models.rs`, `rules.rs`, `encoding.rs`, `bots.rs`, `training.rs`, `README.md`, `README.zh-CN.md`.
+  - `docs/assets/<game>/`: Static game configs/assets (e.g., `docs/assets/splendor/cards.json`). All non-root docs live in `docs/`.
+- **Pure Engine Isolation**: `crates/engine/` and `crates/games/<game>/` MUST remain pure and transport-agnostic—never import Tokio networking, TCP, or room state.
+- **Single Source of Truth**: Validation, state transitions, tie-breakers, and hidden-info redaction live solely in `crates/games/<game>/`. Clients are thin renderers and command parsers.
+- **Zero-Blocking Heavy Compute**: Never block Tokio async workers with >2ms CPU work; offload via `compute.spawn_cpu(...)` / `compute.spawn_cpu_timeout(...)` (`crates/engine/compute.rs`).
 
 ## 2. Implementing a New Game (`GameMatch` + `GameFactory`)
-Refer to `ADDING_A_GAME.md` and `crates/engine/src/base.rs`:
-1. **State & Determinism**: Accept `seed: Option<u64>` in `create_match` and use `StdRng::seed_from_u64` for reproducible tests.
-2. **Atomic `apply_action`**: Validate completely before mutating state; return `Err(RuleError)` on illegal moves without partial state corruption.
-3. **Sub-phases**: Model multi-step turns (e.g., discard overflow, choose reward) via an explicit `TurnPhase` enum so `current_actors()` stays pinned to the active player until resolved.
-4. **Hidden Information (`get_view`)**: Always crop private cards/hands when `viewer_id != Some(owner)` and `!is_over`.
+
+Refer to `docs/ADDING_A_GAME.md` and `crates/engine/base.rs`:
+
+1. **Determinism**: Accept `seed: Option<u64>` in `create_match` and use `StdRng::seed_from_u64` for reproducible tests.
+2. **Atomic `apply_action`**: Validate fully before mutating state; return `Err(RuleError)` on illegal moves with zero partial state mutation.
+3. **Sub-phases**: Model multi-step turns (e.g., discard overflow, choose noble, betting streets) via an explicit phase enum so `current_actors()` stays pinned until resolved.
+4. **Hidden Info (`get_view`)**: Always redact opponents' private cards/hands when `viewer_id != Some(owner)` and `!is_over()`.
 5. **Action Enumeration (`legal_actions`)**: Return every legal `LegalAction { action, label }` for `player_id`. Every returned `action` MUST succeed when passed to `apply_action`.
-6. **Bot Hooks (Optional with Safe Fallbacks)**:
-   - Override `bot_rules_prompt` for concise rules/strategy guidance.
-   - Override `bot_prompt_summary` for a token-efficient board representation (otherwise falls back to `get_view` JSON).
-   - Override `heuristic_pick` for fast rule-based play and LLM timeout fallback (otherwise falls back to index `0`).
-7. **Registration**: Register the new `GameFactory` in `crates/engine/src/registry.rs`.
+6. **Bot & Neural Hooks**:
+   - Override `bot_rules_prompt`, `bot_prompt_summary`, and `heuristic_pick` (powers `HeuristicBot` and timeout/error fallback).
+   - Implement `NeuralState` (in `encoding.rs`) and return `Some(...)` from `GameMatch::neural_state()` for zero-code `OnnxMctsBot` support.
+   - For RL training, implement `TrainingGame` (Gumbel AlphaZero) or `RnadGame` (imperfect-information R-NaD) in `training.rs` and expose thin PyO3 bindings in `crates/engine-py/`.
+7. **Registration & Multi-Game Audit**:
+   - Register the factory (and optional `register_alias`) in `crates/server/lobby.rs::LobbyManager::new_with_initial_rooms`.
+   - Audit every shared server/UI touchpoint when adding a game:
+     - `crates/server/bot.rs`: `BotCatalog::infer_onnx_game` & per-game filtering (`list_available_for_game` / `create_bot_for_game`) so other games' ONNX bots never leak into rooms.
+     - `crates/server/main.rs`: Default startup room allocation.
+     - `crates/client-rs/gui/mod.rs`: Lobby quick-create buttons & `view_game` dispatch.
 
-## 3. Dual-Client & Universal `-h` Parity
-- Update both `crates/client-rs` and `client-py/client/renderers/` so CLI commands stay identical across Rust and Python.
-- Every new command MUST include `<cmd> -h` / `--help` documentation in both clients.
-- In Python Textual TUI (`client-py/client/tui/`), escape literal `[...]` brackets via `rich.markup.escape` or `\[` to prevent `MarkupError`.
+## 3. Client Separation & Parity
 
-## 4. Mandatory Verification Tests
+- **Rust CLI (`crates/client-rs/`)**: Put game-specific rendering & command parsing in `crates/client-rs/<game>_cli.rs` (`splendor_cli.rs`, `holdem_cli.rs`); keep `main.rs` and `render.rs` generic.
+- **Rust Native GUI (`crates/client-rs/gui/`)**: Put ALL game-specific state, `Msg` enum, update handler, views, and widgets in `crates/client-rs/gui/<game>_gui.rs` (`splendor_gui.rs`, `holdem_gui.rs`). Keep `gui/mod.rs` (generic `config_inputs`, scrollable 1–N seats, lobby/room shell) and `gui/theme.rs` strictly game-agnostic.
+- **Python Client (`client-py/`)**: Pure CLI + MCP server only (`client/cli.py`, `client/mcp_server.py`, `client/renderers/`). Do NOT reintroduce Textual/Rich TUI dependencies.
+- **Universal `-h`**: Every CLI command MUST provide `<cmd> -h` / `--help` help text.
+
+## 4. Mandatory Verification Checklist
+
 1. **`legal_actions` Executability**: Clone state and execute every action from `legal_actions(actor)`—all must return `Ok`.
-2. **Hidden-Info Redaction**: Assert opponents see `hidden: true` (or masked fields) for secret state while the owner sees full details.
-3. **Timeout & Forfeit**: Verify `handle_timeout` and `remove_player` advance turns cleanly and terminate the match when `< min_players` remain.
-4. **Cross-Language E2E**: Run `cargo test` and `cd client-py && uv run pytest -v`.
+2. **Hidden-Info Redaction**: Assert `get_view(Some(opponent))` and `get_view(None)` hide private state while owner sees full details.
+3. **Timeout & Forfeit**: Verify `handle_timeout` and `remove_player` advance turns cleanly and terminate when `< min_players` remain.
+4. **Build & Tests**:
+   - `cargo test --workspace`
+   - `cargo check -p boardgame-client --features gui`
+   - `cd client-py && uv run pytest -v`
