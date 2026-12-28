@@ -1,0 +1,28 @@
+{
+  "game": "Splendor",
+  "arch": "entity_transformer",
+  "num_players": 2,
+  "obs_dim": 541,
+  "action_dim": 72,
+  "value_dim": 4,
+  "d_model": 128,
+  "num_layers": 4,
+  "parameters": 964052,
+  "stage": "gumbel_az",
+  "profile": "m5",
+  "total_games": 114854,
+  "total_steps": 6572170,
+  "description": "Splendor 2P Gumbel AlphaZero · Entity Transformer (0.96M)",
+  "eval": {
+    "num_players": 2,
+    "vs_strong_win_rate": 0.7344,
+    "vs_strong_draw_rate": 0.0,
+    "vs_strong_avg_rounds": 30.27,
+    "vs_strong_avg_win_rounds": 31.32,
+    "value_mse": 0.685,
+    "value_brier": 0.1713,
+    "est_elo": 1176.7,
+    "vs_prev_milestone_win_rate": 0.5156
+  },
+  "download_url": "https://huggingface.co/liujiaqi0724/splendor-models/resolve/main/splendor_az_p2_1m.onnx"
+}

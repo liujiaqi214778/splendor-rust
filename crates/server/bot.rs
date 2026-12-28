@@ -712,6 +712,15 @@ impl BotAgent for OnnxMctsBot {
 }
 
 fn read_onnx_meta(onnx_path: &Path) -> OnnxModelMeta {
+    // Prefer `models/meta/<stem>.meta.json`; fall back to sibling `<stem>.meta.json`.
+    if let (Some(parent), Some(stem)) = (onnx_path.parent(), onnx_path.file_stem().and_then(|s| s.to_str())) {
+        let meta_sub = parent.join("meta").join(format!("{stem}.meta.json"));
+        if let Ok(raw) = std::fs::read_to_string(&meta_sub)
+            && let Ok(parsed) = serde_json::from_str(&raw)
+        {
+            return parsed;
+        }
+    }
     std::fs::read_to_string(onnx_path.with_extension("meta.json"))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())

@@ -65,6 +65,29 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob
 
 ---
 
+## ONNX Model Zoo
+
+Pre-trained Splendor ONNX weights are hosted on Hugging Face: **[liujiaqi0724/splendor-models](https://huggingface.co/liujiaqi0724/splendor-models)** (metadata tracked in [`models/meta/`](models/meta/)).
+
+| Model | Game / Mode | Params | Size | Eval (`vs Strong1Ply` / Elo) |
+|---|---|---:|---:|---|
+| `splendor_az_p2_8m_3h` | Splendor 2P · Gumbel AZ (8M, 3h) | 8.27M | 31 MB | **98.4%** · EstElo **1762** |
+| `splendor_az_p2_8m` | Splendor 2P · Gumbel AZ (8M) | 8.27M | 31 MB | 95.3% · EstElo 1385 |
+| `splendor_az_p2_3m` | Splendor 2P · Gumbel AZ (3M) | 3.00M | 11 MB | 81.0% · EstElo 1252 |
+| `splendor_az_p2_1m` | Splendor 2P · Gumbel AZ (1M, M5) | 0.96M | 3.7 MB | 73.4% · EstElo 1177 |
+| `splendor_ppo_2` / `splendor_ppo_4` | Splendor 2P / 4P · Legacy PPO | 0.82M | 3.2 MB | 73.5% / 72.5% |
+
+```bash
+# Download all pre-trained models into models/ (zero extra deps, Python stdlib only):
+python3 models/download.py
+
+# Or list / download specific models (set HF_ENDPOINT=https://hf-mirror.com if needed):
+python3 models/download.py --list
+python3 models/download.py splendor_az_p2_8m_3h
+```
+
+---
+
 ## Verification
 
 ```bash
