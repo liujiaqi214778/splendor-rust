@@ -28,9 +28,10 @@ use crate::encoding::{
     ACT_ALL_IN, ACT_BET_33, ACT_BET_66, ACT_BET_100, ACT_BET_150, ACT_BET_250, ACT_CHECK_CALL,
     ACT_FOLD, action_id_to_move, legal_action_mask, move_to_json,
 };
+use crate::eval::{evaluate_7, hand_category_name};
 pub use crate::models::{
     DEFAULT_MAX_HANDS, DEFAULT_SMALL_BLIND, DEFAULT_STARTING_CHIPS, HoldemMove, HoldemState,
-    MAX_PLAYERS, MIN_PLAYERS, PlayerSeat, Street, format_card_ascii, format_card_pretty,
+    MAX_PLAYERS, MIN_PLAYERS, PlayerSeat, Street, card_rank, format_card_ascii, format_card_pretty,
 };
 use crate::rules::{apply_move, compute_side_pots, create_initial_state, remove_player_from_state};
 
@@ -336,6 +337,61 @@ impl GameMatch for HoldemMatch {
                 } else {
                     json!([])
                 };
+                let hand_rank_json = if show_hole {
+                    let rank_str = if st.board.len() >= 3 {
+                        hand_category_name(evaluate_7(p.hole, &st.board))
+                    } else if card_rank(p.hole[0]) == card_rank(p.hole[1]) {
+                        "Pocket Pair"
+                    } else {
+                        "High Card"
+                    };
+                    json!(rank_str)
+                } else {
+                    Value::Null
+                };
+                let last_action = if p.eliminated {
+                    "Out".to_string()
+                } else if p.folded {
+                    "Folded".to_string()
+                } else if p.all_in {
+                    "All-in".to_string()
+                } else if let Some((rec_idx, rec)) = st
+                    .action_history
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, r)| r.seat == i as u8 && r.street == st.street as u8)
+                {
+                    match rec.kind {
+                        0 => "Folded".to_string(),
+                        1 => {
+                            if p.street_bet == 0 || rec.size_ratio_q100 == 0 {
+                                "Check".to_string()
+                            } else {
+                                format!("Call {}", p.street_bet)
+                            }
+                        }
+                        2 => {
+                            let had_prior_bet = st.street == Street::Preflop
+                                || st.action_history[..rec_idx].iter().any(|r| {
+                                    r.street == st.street as u8 && (r.kind == 2 || r.kind == 3)
+                                });
+                            if had_prior_bet {
+                                format!("Raise {}", p.street_bet)
+                            } else {
+                                format!("Bet {}", p.street_bet)
+                            }
+                        }
+                        3 => "All-in".to_string(),
+                        _ => String::new(),
+                    }
+                } else if st.street == Street::Preflop && i == st.sb_idx && p.street_bet > 0 {
+                    format!("SB {}", p.street_bet)
+                } else if st.street == Street::Preflop && i == st.bb_idx && p.street_bet > 0 {
+                    format!("BB {}", p.street_bet)
+                } else {
+                    String::new()
+                };
                 json!({
                     "seat": i + 1,
                     "name": p.id,
@@ -348,6 +404,8 @@ impl GameMatch for HoldemMatch {
                     "is_button": i == st.button_idx,
                     "is_sb": i == st.sb_idx,
                     "is_bb": i == st.bb_idx,
+                    "last_action": last_action,
+                    "hand_rank": hand_rank_json,
                     "hole": hole_json,
                 })
             })
@@ -491,12 +549,16 @@ mod tests {
 
         let v_alice = m.get_view(Some("Alice"));
         assert!(v_alice["players"][0]["hole"][0]["code"].is_string());
+        assert!(v_alice["players"][0]["hand_rank"].is_string());
         assert_eq!(v_alice["players"][1]["hole"][0]["hidden"], true);
+        assert!(v_alice["players"][1]["hand_rank"].is_null());
         assert_eq!(v_alice["players"][2]["hole"][0]["hidden"], true);
+        assert!(v_alice["players"][2]["hand_rank"].is_null());
 
         let v_spec = m.get_view(None);
         for i in 0..3 {
             assert_eq!(v_spec["players"][i]["hole"][0]["hidden"], true);
+            assert!(v_spec["players"][i]["hand_rank"].is_null());
         }
     }
 

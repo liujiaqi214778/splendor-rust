@@ -1,7 +1,60 @@
 //! Dark-velvet & brushed-gold theme palette and widget styles for the `iced` desktop GUI.
 
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, slider, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
+
+pub const DEFAULT_FONT_SCALE: f32 = 1.30;
+pub const MIN_FONT_SCALE: f32 = 0.90;
+pub const MAX_FONT_SCALE: f32 = 1.60;
+pub const FONT_SCALE_PRESETS: [f32; 4] = [1.00, 1.15, 1.30, 1.50];
+
+/// Global UI scale factor (default `1.30` = +30% text & adaptive dimensions).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiScale(pub f32);
+
+impl Default for UiScale {
+    fn default() -> Self {
+        Self(DEFAULT_FONT_SCALE)
+    }
+}
+
+impl UiScale {
+    pub fn clamped(value: f32) -> Self {
+        let snapped = (value * 20.0).round() / 20.0;
+        Self(snapped.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE))
+    }
+
+    pub fn stepped(self, delta: f32) -> Self {
+        Self::clamped(self.0 + delta)
+    }
+
+    /// Linear font size scaling (`base * scale`).
+    #[inline]
+    pub fn font(self, base: f32) -> f32 {
+        (base * self.0).round().max(9.0)
+    }
+
+    /// Linear dimension scaling for cards, containers, and drawers.
+    #[inline]
+    pub fn px(self, base: f32) -> f32 {
+        (base * self.0).round()
+    }
+
+    /// Gentler sqrt-damped scaling for spacing and padding.
+    #[inline]
+    pub fn sp(self, base: f32) -> f32 {
+        (base * self.0.sqrt()).round()
+    }
+
+    #[inline]
+    pub fn pad(self, v: f32, h: f32) -> [f32; 2] {
+        [self.sp(v), self.sp(h)]
+    }
+
+    pub fn pct_label(self) -> String {
+        format!("{}%", (self.0 * 100.0).round() as u32)
+    }
+}
 
 // Base surfaces
 pub const BG_OBSIDIAN: Color = Color::from_rgb(0.059, 0.078, 0.118); // #0F141E
@@ -171,5 +224,51 @@ pub fn dark_input_style(_: &Theme, status: text_input::Status) -> text_input::St
         placeholder: TEXT_MUTED,
         value: TEXT_PRIMARY,
         selection: GOLD_DARK,
+    }
+}
+
+pub fn dock_style(_: &Theme) -> container::Style {
+    box_style(
+        Color::from_rgb(0.072, 0.094, 0.142),
+        TEXT_PRIMARY,
+        BORDER_SUBTLE,
+        1.0,
+        0.0,
+        Shadow::default(),
+    )
+}
+
+pub fn corner_preview_button_style(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (bg, border) = match status {
+            button::Status::Hovered => (Color::from_rgb(0.125, 0.165, 0.245), GOLD),
+            button::Status::Pressed => (Color::from_rgb(0.105, 0.140, 0.210), GOLD_BRIGHT),
+            _ if open => (Color::from_rgb(0.120, 0.158, 0.235), GOLD_BRIGHT),
+            _ => (BG_PANEL, BORDER_SUBTLE),
+        };
+        solid_btn(bg, TEXT_PRIMARY, border, if open { 1.5 } else { 1.0 }, 10.0)
+    }
+}
+
+pub fn accent_slider_style(_: &Theme, status: slider::Status) -> slider::Style {
+    let handle_bg = match status {
+        slider::Status::Hovered | slider::Status::Dragged => GOLD_BRIGHT,
+        slider::Status::Active => GOLD,
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(GOLD),
+                Background::Color(Color::from_rgb(0.18, 0.23, 0.32)),
+            ),
+            width: 5.0,
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 8.5 },
+            background: Background::Color(handle_bg),
+            border_width: 1.5,
+            border_color: Color::from_rgb(1.0, 0.94, 0.74),
+        },
     }
 }

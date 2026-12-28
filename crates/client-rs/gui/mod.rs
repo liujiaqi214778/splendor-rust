@@ -1,33 +1,29 @@
 //! Native Rust desktop GUI client powered by `iced` (feature = `gui`).
 //!
-//! Shares `crate::net::NetworkClient` and `boardgame-protocol` v2.0 with the pure CLI client.
-//! Zero game rules live here—all validation and state transitions remain on `boardgame-server`.
+//! Game-agnostic application shell: connection, RPC, server event loop, unified `FeedStore`,
+//! global `UiScale` text sizing, and dynamic `GameGuiRegistry` dispatch.
+//! Concrete games live solely in `<game>_gui.rs` and register via `plugin::default_registry()`.
 
 mod holdem_gui;
+mod plugin;
+mod screens;
 mod splendor_gui;
 mod theme;
+mod widgets;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::SinkExt;
-use iced::widget::{
-    Column, Space, button, column, container, horizontal_rule, row, scrollable, text, text_input,
-};
-use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
+use iced::widget::{container, text};
+use iced::{Element, Length, Size, Subscription, Task, Theme};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::net::NetworkClient;
-use crate::render::format_room_config;
-use holdem_gui::{HoldemMsg, HoldemUiState};
-use splendor_gui::{SplendorMsg, SplendorUiState};
-use theme::{
-    BG_OBSIDIAN, CYAN, CYAN_BG, DANGER, DANGER_BG, EMERALD, EMERALD_BG, GOLD, GOLD_BRIGHT,
-    GOLD_DARK, TEXT_MUTED, TEXT_PRIMARY, app_theme, danger_button_style, dark_input_style,
-    emerald_button_style, gold_button_style, header_style, panel_style, pill_style,
-    player_card_style, secondary_button_style,
-};
+use plugin::{GameGui, GameGuiRegistry, GameUiEffect, GameUiMsg, GameViewCtx, default_registry};
+use theme::{BG_OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY, UiScale, app_theme};
+use widgets::{FeedKind, FeedStore, json_slice};
 
 type EventRx = Arc<Mutex<Option<mpsc::UnboundedReceiver<(String, Value)>>>>;
 
@@ -35,7 +31,7 @@ pub fn run(host: String, port: u16, initial_name: Option<String>) -> iced::Resul
     iced::application(App::title, App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
-        .window_size(Size::new(1380.0, 860.0))
+        .window_size(Size::new(1480.0, 920.0))
         .run_with(move || App::new(host, port, initial_name))
 }
 
@@ -49,6 +45,7 @@ enum Screen {
 
 struct App {
     screen: Screen,
+    ui_scale: UiScale,
     // Connection / Login
     host_input: String,
     port_input: String,
@@ -67,20 +64,23 @@ struct App {
     delegated_model: Option<String>,
     config_inputs: BTreeMap<String, String>,
     available_bots: Vec<Value>,
-    // Active Game
+    // Active Game (dynamically instantiated via GameGuiRegistry)
+    registry: GameGuiRegistry,
     active_game: Option<String>,
+    active_gui: Option<Box<dyn GameGui>>,
     game_view: Option<Value>,
     game_over_summary: Option<String>,
     turn_timeout_sec: u64,
-    splendor: SplendorUiState,
-    holdem: HoldemUiState,
-    // Sidebar feed & chat
-    logs: Vec<String>,
+    // Unified feed & chat input
+    feed: FeedStore,
     chat_input: String,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
+    // Global UI preferences
+    AdjustFontScale(f32),
+    SetFontScale(f32),
     // Login
     HostChanged(String),
     PortChanged(String),
@@ -112,9 +112,8 @@ enum Message {
     BotAdded(Result<Value, String>),
     RemoveBot,
     BotRemoved(Result<Value, String>),
-    // Gameplay
-    Splendor(SplendorMsg),
-    Holdem(HoldemMsg),
+    // Game plugin dispatch (100% game-agnostic)
+    GameUi(GameUiMsg),
     ActionResult(Result<Value, String>),
     DelegateTo(String),
     StopDelegate,
@@ -135,6 +134,7 @@ impl App {
 
         let mut app = Self {
             screen: Screen::Login,
+            ui_scale: UiScale::default(),
             host_input: host,
             port_input: port.to_string(),
             name_input: clean_name,
@@ -151,13 +151,13 @@ impl App {
             delegated_model: None,
             config_inputs: BTreeMap::new(),
             available_bots: Vec::new(),
+            registry: default_registry(),
             active_game: None,
+            active_gui: None,
             game_view: None,
             game_over_summary: None,
             turn_timeout_sec: 0,
-            splendor: SplendorUiState::default(),
-            holdem: HoldemUiState::default(),
-            logs: Vec::new(),
+            feed: FeedStore::default(),
             chat_input: String::new(),
         };
         let task = if auto_connect { app.start_connect() } else { Task::none() };
@@ -192,23 +192,25 @@ impl App {
         }
     }
 
-    fn push_log(&mut self, msg: impl Into<String>) {
-        let line = msg.into();
-        if !line.is_empty() {
-            self.logs.push(line);
-            if self.logs.len() > 160 {
-                let excess = self.logs.len() - 160;
-                self.logs.drain(0..excess);
-            }
+    fn ensure_game_gui(&mut self, game_name: &str, force_new: bool) {
+        let same_game = self
+            .active_game
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case(game_name));
+        self.active_game = Some(game_name.to_string());
+        if force_new || !same_game || self.active_gui.is_none() {
+            self.active_gui = self.registry.create(game_name);
+        } else if let Some(gui) = &mut self.active_gui {
+            gui.reset();
         }
     }
 
     fn reset_game_state(&mut self) {
         self.active_game = None;
+        self.active_gui = None;
         self.game_view = None;
         self.game_over_summary = None;
-        self.splendor.reset();
-        self.holdem.reset();
+        self.feed.clear_actions();
     }
 
     fn reset_room_state(&mut self) {
@@ -217,6 +219,7 @@ impl App {
         self.ready = false;
         self.delegated_model = None;
         self.available_bots.clear();
+        self.feed.clear_room();
         self.reset_game_state();
     }
 
@@ -281,7 +284,7 @@ impl App {
             }
             Err(e) => {
                 if log_err {
-                    self.push_log(format!("[Rejected] {e}"));
+                    self.feed.push(FeedKind::Action, format!("[Rejected] {e}"));
                 }
                 self.status_error = Some(e);
             }
@@ -319,6 +322,14 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::AdjustFontScale(delta) => {
+                self.ui_scale = self.ui_scale.stepped(delta);
+                Task::none()
+            }
+            Message::SetFontScale(val) => {
+                self.ui_scale = UiScale::clamped(val);
+                Task::none()
+            }
             Message::HostChanged(s) => {
                 self.host_input = s;
                 Task::none()
@@ -344,11 +355,11 @@ impl App {
                         self.lobby = Some(lobby);
                         self.screen = Screen::Lobby;
                         self.status_error = None;
-                        self.logs.clear();
-                        self.push_log(format!(
-                            "Connected to {}:{} as '{uname}'.",
-                            self.host_input, self.port_input
-                        ));
+                        self.feed.clear_all();
+                        self.feed.push(
+                            FeedKind::System,
+                            format!("Connected to {}:{} as '{uname}'.", self.host_input, self.port_input),
+                        );
                     }
                     Err(e) => self.status_error = Some(e),
                 }
@@ -387,19 +398,20 @@ impl App {
                     self.sync_room_state(room_val);
                     self.available_bots.clear();
                     self.game_over_summary = None;
-                    self.splendor.reset();
-                    self.holdem.reset();
                     self.status_error = None;
                     if is_playing {
                         self.screen = if self.game_view.is_some() { Screen::Game } else { Screen::Room };
-                        self.push_log(format!("Entered Room #{rid} (spectating live match)."));
+                        self.feed.push(
+                            FeedKind::System,
+                            format!("Entered Room #{rid} (spectating live match)."),
+                        );
                     } else {
                         self.screen = Screen::Room;
-                        self.active_game = None;
-                        self.game_view = None;
-                        self.push_log(format!(
-                            "Entered Room #{rid} (spectating — pick an empty seat 1-{maxp} to play)."
-                        ));
+                        self.reset_game_state();
+                        self.feed.push(
+                            FeedKind::System,
+                            format!("Entered Room #{rid} (spectating — pick an empty seat 1-{maxp} to play)."),
+                        );
                     }
                     self.rpc("bot.list", json!({}), Message::BotsLoaded)
                 }
@@ -416,7 +428,10 @@ impl App {
                         self.lobby = Some(data["lobby"].clone());
                         self.screen = Screen::Lobby;
                         self.status_error = None;
-                        self.push_log(format!("Left Room #{}.", data["left_room_id"].as_u64().unwrap_or(0)));
+                        self.feed.push(
+                            FeedKind::System,
+                            format!("Left Room #{}.", data["left_room_id"].as_u64().unwrap_or(0)),
+                        );
                     }
                     Err(e) => self.status_error = Some(e),
                 }
@@ -425,8 +440,8 @@ impl App {
             Message::SelectSeat(seat_opt) => self.rpc("room.seat", json!({ "seat": seat_opt }), Message::SeatUpdated),
             Message::SeatUpdated(res) => self.apply_room_result(res, false, |app, data| {
                 match data["seat"].as_u64() {
-                    Some(s) => app.push_log(format!("Seated at Seat #{s}.")),
-                    None => app.push_log("Returned to the spectator area."),
+                    Some(s) => app.feed.push(FeedKind::System, format!("Seated at Seat #{s}.")),
+                    None => app.feed.push(FeedKind::System, "Returned to the spectator area."),
                 }
             }),
             Message::ToggleReady => self.rpc("room.ready", json!({}), Message::ReadyToggled),
@@ -448,7 +463,7 @@ impl App {
                 self.rpc("room.config", json!({ "settings": settings }), Message::ConfigUpdated)
             }
             Message::ConfigUpdated(res) => self.apply_room_result(res, false, |app, _| {
-                app.push_log("Updated room settings.");
+                app.feed.push(FeedKind::System, "Updated room settings.");
             }),
             Message::FetchBots => self.rpc("bot.list", json!({}), Message::BotsLoaded),
             Message::BotsLoaded(res) => {
@@ -460,30 +475,37 @@ impl App {
             }
             Message::AddBot(target) => self.rpc("room.bot_add", json!({ "target": target }), Message::BotAdded),
             Message::BotAdded(res) => self.apply_room_result(res, false, |app, data| {
-                app.push_log(format!(
-                    "Added bot {} ({}).",
-                    data["bot_name"].as_str().unwrap_or("Bot"),
-                    data["model"].as_str().unwrap_or("?")
-                ));
+                app.feed.push(
+                    FeedKind::System,
+                    format!(
+                        "Added bot {} ({}).",
+                        data["bot_name"].as_str().unwrap_or("Bot"),
+                        data["model"].as_str().unwrap_or("?")
+                    ),
+                );
             }),
             Message::RemoveBot => self.rpc("room.bot_remove", json!({}), Message::BotRemoved),
             Message::BotRemoved(res) => self.apply_room_result(res, false, |app, data| {
-                app.push_log(format!("Removed bot {}.", data["removed"].as_str().unwrap_or("Bot")));
+                app.feed.push(
+                    FeedKind::System,
+                    format!("Removed bot {}.", data["removed"].as_str().unwrap_or("Bot")),
+                );
             }),
-            Message::Splendor(msg) => self.update_splendor(msg),
-            Message::Holdem(msg) => self.update_holdem(msg),
+            Message::GameUi(msg) => self.dispatch_game_ui(&msg),
             Message::ActionResult(res) => {
                 match res {
                     Ok(_) => self.status_error = None,
                     Err(e) => {
-                        self.push_log(format!("[Rejected] {e}"));
+                        self.feed.push(FeedKind::Action, format!("[Rejected] {e}"));
                         self.status_error = Some(e);
                     }
                 }
                 Task::none()
             }
             Message::DelegateTo(target) => {
-                self.splendor.selected_gems.clear();
+                if let Some(gui) = &mut self.active_gui {
+                    gui.on_delegate_started();
+                }
                 self.rpc("game.delegate", json!({ "target": target }), Message::DelegateUpdated)
             }
             Message::StopDelegate => self.rpc("game.delegate", json!({ "off": true }), Message::DelegateUpdated),
@@ -507,6 +529,49 @@ impl App {
         }
     }
 
+    fn dispatch_game_ui(&mut self, msg: &GameUiMsg) -> Task<Message> {
+        let Some(view) = &self.game_view else {
+            return Task::none();
+        };
+        let Some(mut gui) = self.active_gui.take() else {
+            return Task::none();
+        };
+        let effect = {
+            let ctx = self.build_game_ctx(view);
+            gui.update(msg, ctx)
+        };
+        self.active_gui = Some(gui);
+
+        match effect {
+            GameUiEffect::None => Task::none(),
+            GameUiEffect::ClearError => {
+                self.status_error = None;
+                Task::none()
+            }
+            GameUiEffect::Error(err) => {
+                self.status_error = Some(err);
+                Task::none()
+            }
+            GameUiEffect::Action(action) => self.spawn_game_action(action),
+        }
+    }
+
+    fn build_game_ctx<'a>(&'a self, view: &'a Value) -> GameViewCtx<'a> {
+        GameViewCtx {
+            username: &self.username,
+            room: self.current_room.as_ref(),
+            view,
+            game_over_summary: self.game_over_summary.as_deref(),
+            status_error: self.status_error.as_deref(),
+            turn_timeout_sec: self.turn_timeout_sec,
+            delegated_model: self.delegated_model.as_deref(),
+            available_bots: &self.available_bots,
+            feed: &self.feed,
+            chat_input: &self.chat_input,
+            scale: self.ui_scale,
+        }
+    }
+
     fn send_chat(&mut self) -> Task<Message> {
         let msg = self.chat_input.trim().to_string();
         self.chat_input.clear();
@@ -518,7 +583,7 @@ impl App {
             if let (Some(target), Some(body)) = (parts.next(), parts.next()) {
                 json!({ "to": target.trim(), "message": body.trim() })
             } else {
-                self.push_log("Usage: /w <username> <message>");
+                self.feed.push(FeedKind::Chat, "Usage: /w <username> <message>");
                 return Task::none();
             }
         } else {
@@ -531,7 +596,7 @@ impl App {
         match event {
             "room.updated" => {
                 if let Some(notice) = data["notice"].as_str() {
-                    self.push_log(format!("[Room] {notice}"));
+                    self.feed.push(FeedKind::System, format!("[Room] {notice}"));
                 }
                 if let Some(room) = data.get("room") {
                     self.sync_room_state(room.clone());
@@ -539,13 +604,13 @@ impl App {
             }
             "game.started" => {
                 let gname = data["game"].as_str().unwrap_or("Game").to_string();
-                self.active_game = Some(gname.clone());
                 self.turn_timeout_sec = data["turn_timeout_sec"].as_u64().unwrap_or(0);
                 self.game_over_summary = None;
                 self.delegated_model = None;
-                self.splendor.reset();
+                self.feed.clear_actions();
+                self.ensure_game_gui(&gname, true);
                 self.screen = Screen::Game;
-                self.push_log(format!("=== {gname} Match Started ==="));
+                self.feed.push(FeedKind::Action, format!("=== {gname} Match Started ==="));
                 if self.available_bots.is_empty() {
                     return self.rpc("bot.list", json!({}), Message::BotsLoaded);
                 }
@@ -553,28 +618,43 @@ impl App {
             "game.state" => {
                 for ev in json_slice(&data["events"]) {
                     if let Some(msg) = ev["message"].as_str() {
-                        self.push_log(format!("* {msg}"));
+                        self.feed.push(FeedKind::Action, format!("* {msg}"));
                     }
                 }
                 if let Some(t) = data["turn_timeout_sec"].as_u64() {
                     self.turn_timeout_sec = t;
                 }
                 if let Some(view) = data.get("view") {
+                    let gname = data["game"]
+                        .as_str()
+                        .or_else(|| view["game"].as_str())
+                        .or(self.active_game.as_deref())
+                        .unwrap_or("Game")
+                        .to_string();
+                    let need_create = self.active_gui.is_none()
+                        || self
+                            .active_game
+                            .as_deref()
+                            .is_none_or(|g| !g.eq_ignore_ascii_case(&gname));
+                    if need_create {
+                        self.ensure_game_gui(&gname, true);
+                    }
+                    if let Some(gui) = &mut self.active_gui {
+                        gui.on_state_update(view);
+                    }
                     self.game_view = Some(view.clone());
                     if self.screen != Screen::Game {
-                        let g = data["game"].as_str().or_else(|| view["game"].as_str()).unwrap_or("Game");
-                        self.active_game = Some(g.to_string());
                         self.screen = Screen::Game;
                     }
                 }
             }
             "game.timer_warning" => {
                 let secs = data["seconds_left"].as_u64().unwrap_or(10);
-                self.push_log(format!("[Timer] {secs}s remaining on your turn!"));
+                self.feed.push(FeedKind::Action, format!("[Timer] {secs}s remaining on your turn!"));
             }
             "game.ended" => {
                 let summary = data["result"]["summary"].as_str().unwrap_or("Match ended.").to_string();
-                self.push_log(format!("=== {summary} ==="));
+                self.feed.push(FeedKind::Action, format!("=== {summary} ==="));
                 self.game_over_summary = Some(summary);
                 self.ready = false;
                 self.delegated_model = None;
@@ -583,24 +663,20 @@ impl App {
                 let scope = data["scope"].as_str().unwrap_or("chat");
                 let from = data["from"].as_str().unwrap_or("?");
                 let msg = data["message"].as_str().unwrap_or("");
-                self.push_log(format!("[{scope}] {from}: {msg}"));
+                self.feed.push(FeedKind::Chat, format!("[{scope}] {from}: {msg}"));
             }
             "server.closed" | "connection.lost" => {
                 let reason = data["reason"].as_str().unwrap_or("Disconnected from server").to_string();
                 self.net = None;
-                self.splendor.inspected_player = None;
+                self.reset_room_state();
                 self.screen = Screen::Login;
                 self.status_error = Some(reason.clone());
-                self.push_log(format!("[Disconnected] {reason}"));
+                self.feed.push(FeedKind::System, format!("[Disconnected] {reason}"));
             }
             _ => {}
         }
         Task::none()
     }
-
-    // ======================================================================
-    // Shared View Shell & Screens (Login / Lobby / Room / Chat)
-    // ======================================================================
 
     fn view(&self) -> Element<'_, Message> {
         let body = match self.screen {
@@ -621,550 +697,27 @@ impl App {
     }
 
     fn view_game(&self) -> Element<'_, Message> {
-        let game = self
-            .active_game
-            .as_deref()
-            .or_else(|| self.game_view.as_ref().and_then(|v| v["game"].as_str()))
-            .unwrap_or("splendor");
-        if game.eq_ignore_ascii_case("splendor") {
-            return self.view_splendor_game();
-        }
-        if matches!(game.to_lowercase().as_str(), "texasholdem" | "holdem" | "poker") {
-            return self.view_holdem_game();
-        }
-        container(text(format!("No GUI renderer available for game '{game}'.")).size(16).color(TEXT_MUTED))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
-    }
-
-    fn view_page_shell<'a>(
-        &'a self,
-        header: Element<'a, Message>,
-        body: Element<'a, Message>,
-        pad: u16,
-    ) -> Element<'a, Message> {
-        let mut root = column![header].height(Length::Fill);
-        if let Some(err) = &self.status_error {
-            root = root.push(
-                container(text(err).size(12).color(DANGER))
-                    .padding([6, 16])
-                    .width(Length::Fill)
-                    .style(pill_style(DANGER_BG, DANGER, DANGER)),
-            );
-        }
-        root.push(container(body).padding(pad).height(Length::Fill)).into()
-    }
-
-    fn view_login(&self) -> Element<'_, Message> {
-        let field = |label: &'static str, ph: &'static str, val: &str, on_in: fn(String) -> Message| {
-            column![
-                text(label).size(12).color(TEXT_MUTED),
-                text_input(ph, val)
-                    .on_input(on_in)
-                    .on_submit(Message::ConnectPressed)
-                    .padding(10)
-                    .style(dark_input_style),
-            ]
-            .spacing(4)
+        let s = self.ui_scale;
+        let Some(view) = &self.game_view else {
+            return container(text("Waiting for initial game state...").size(s.font(15.0)).color(TEXT_MUTED))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .into();
         };
-
-        let btn_label = if self.connecting { "Connecting..." } else { "Connect to Server" };
-        let connect_btn = button(
-            text(btn_label).size(15).width(Length::Fill).align_x(iced::alignment::Horizontal::Center),
-        )
-        .width(Length::Fill)
-        .padding(12)
-        .style(gold_button_style)
-        .on_press_maybe((!self.connecting).then_some(Message::ConnectPressed));
-
-        let mut form = column![
-            text("BOARDGAME RUST").size(30).color(GOLD_BRIGHT),
-            text("Native Rust Desktop GUI Client (Protocol v2.0)").size(14).color(TEXT_MUTED),
-            Space::with_height(14),
-            row![
-                field("Server Host", "127.0.0.1", &self.host_input, Message::HostChanged).width(Length::FillPortion(3)),
-                field("Port", "26104", &self.port_input, Message::PortChanged).width(Length::FillPortion(1)),
-            ]
-            .spacing(10),
-            field("Username", "Your username (1-15 chars)", &self.name_input, Message::NameChanged),
-            Space::with_height(6),
-            connect_btn,
-        ]
-        .spacing(12)
-        .max_width(420);
-
-        if let Some(err) = &self.status_error {
-            form = form.push(
-                container(text(err).size(13).color(DANGER))
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(pill_style(DANGER_BG, DANGER, DANGER)),
-            );
-        }
-
-        container(container(form).padding(28).style(panel_style))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
-    }
-
-    fn view_lobby(&self) -> Element<'_, Message> {
-        let header = container(
-            row![
-                text("BOARDGAME RUST").size(19).color(GOLD_BRIGHT),
-                Space::with_width(14),
-                text(format!("Lobby  ·  Logged in as {}", self.username)).size(14).color(TEXT_MUTED),
-                Space::with_width(Length::Fill),
-                button(text("Refresh").size(13)).padding([7, 14]).style(secondary_button_style).on_press(Message::RefreshLobby),
-                button(text("+ Splendor").size(13)).padding([7, 14]).style(gold_button_style).on_press(Message::CreateRoom("Splendor".to_string())),
-                button(text("+ Hold'em").size(13)).padding([7, 14]).style(emerald_button_style).on_press(Message::CreateRoom("TexasHoldem".to_string())),
-                button(text("Disconnect").size(13)).padding([7, 14]).style(danger_button_style).on_press(Message::DisconnectPressed),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .padding([12, 18])
-        .width(Length::Fill)
-        .style(header_style);
-
-        let rooms = self.lobby.as_ref().map(|l| json_slice(&l["rooms"])).unwrap_or(&[]);
-        let mut room_list = Column::new().spacing(10);
-        if rooms.is_empty() {
-            room_list = room_list.push(
-                text("No rooms yet — click '+ New Room' to open one.").size(14).color(TEXT_MUTED),
-            );
-        } else {
-            for r in rooms {
-                room_list = room_list.push(view_lobby_room_card(r));
-            }
-        }
-
-        let left_panel = container(
-            column![
-                text(format!("GAME ROOMS ({})", rooms.len())).size(13).color(TEXT_MUTED),
-                scrollable(room_list).height(Length::Fill),
-            ]
-            .spacing(10),
-        )
-        .padding(16)
-        .width(Length::FillPortion(7))
-        .height(Length::Fill)
-        .style(panel_style);
-
-        let players = self.lobby.as_ref().map(|l| json_slice(&l["players"])).unwrap_or(&[]);
-        let mut p_col = Column::new().spacing(6);
-        for p in players {
-            let pname = p["name"].as_str().unwrap_or("?");
-            let st = p["status"].as_str().unwrap_or("LOBBY");
-            let rtag = p["room_id"].as_u64().map(|id| format!(" #{id}")).unwrap_or_default();
-            let is_me = pname == self.username;
-            p_col = p_col.push(
-                row![
-                    text(if is_me { format!("{pname} (YOU)") } else { pname.to_string() })
-                        .size(13)
-                        .color(if is_me { GOLD_BRIGHT } else { TEXT_PRIMARY }),
-                    Space::with_width(Length::Fill),
-                    text(format!("{st}{rtag}")).size(12).color(TEXT_MUTED),
-                ]
-                .align_y(Alignment::Center),
-            );
-        }
-
-        let players_box = container(
-            column![
-                text(format!("ONLINE PLAYERS ({})", players.len())).size(13).color(TEXT_MUTED),
-                scrollable(p_col).height(Length::Fixed(180.0)),
-            ]
-            .spacing(8),
-        )
-        .padding(14)
-        .width(Length::Fill)
-        .style(panel_style);
-
-        let right_col = column![players_box, self.view_chat_panel()]
-            .spacing(12)
-            .width(Length::FillPortion(3))
-            .height(Length::Fill);
-
-        self.view_page_shell(
-            header.into(),
-            row![left_panel, right_col].spacing(14).height(Length::Fill).into(),
-            14,
-        )
-    }
-
-    fn view_room(&self) -> Element<'_, Message> {
-        let room = self.current_room.as_ref();
-        let rid = room.and_then(|r| r["room_id"].as_u64()).unwrap_or(0);
-        let game = room.and_then(|r| r["game"].as_str()).unwrap_or("Game");
-        let pcnt = room.and_then(|r| r["player_count"].as_u64()).unwrap_or(0);
-        let minp = room.and_then(|r| r["min_players"].as_u64()).unwrap_or(2);
-        let maxp = room.and_then(|r| r["max_players"].as_u64()).unwrap_or(4);
-
-        let role_pill = match self.seat {
-            Some(s) => pill(format!("SEAT #{s}"), 12, [4, 10], GOLD_DARK, GOLD_BRIGHT, GOLD),
-            None => pill("SPECTATING", 12, [4, 10], CYAN_BG, CYAN, CYAN),
-        };
-
-        let header = container(
-            row![
-                text("BOARDGAME RUST").size(19).color(GOLD_BRIGHT),
-                Space::with_width(14),
-                text(format!("Room #{rid} [{game}]  ·  {pcnt}/{maxp} Seats")).size(14).color(TEXT_MUTED),
-                role_pill,
-                Space::with_width(Length::Fill),
-                button(text("Leave Room").size(13)).padding([7, 14]).style(danger_button_style).on_press(Message::LeaveRoom),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .padding([12, 18])
-        .width(Length::Fill)
-        .style(header_style);
-
-        let seat_slots = room.map(|r| json_slice(&r["seats"])).unwrap_or(&[]);
-        let players_arr = room.map(|r| json_slice(&r["players"])).unwrap_or(&[]);
-
-        let mut seat_col = Column::new().spacing(8);
-        for s_num in 1..=maxp {
-            let occ = seat_slots
-                .iter()
-                .find(|slot| slot["seat"].as_u64() == Some(s_num))
-                .and_then(|slot| slot.get("occupant").filter(|o| o.is_object()));
-
-            let card = if let Some(p) = occ {
-                let pname = p["name"].as_str().unwrap_or("?");
-                let is_ready = p["ready"].as_bool().unwrap_or(false);
-                let is_bot = p["is_bot"].as_bool().unwrap_or(false);
-                let is_me = pname == self.username;
-                let bot_tag = if is_bot {
-                    format!(" [BOT: {}]", p["bot_model"].as_str().unwrap_or("bot"))
-                } else {
-                    String::new()
-                };
-                let badge = status_pill(is_ready, "READY", "WAITING");
-                let mut s_row = row![
-                    text(format!("Seat {s_num}")).size(13).color(TEXT_MUTED),
-                    text(format!("{pname}{}{bot_tag}", if is_me { " (YOU)" } else { "" }))
-                        .size(14)
-                        .color(if is_me { GOLD_BRIGHT } else if is_bot { CYAN } else { TEXT_PRIMARY }),
-                    Space::with_width(Length::Fill),
-                    badge,
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center);
-
-                if is_me {
-                    s_row = s_row.push(
-                        button(text("Stand Up").size(12))
-                            .padding([4, 10])
-                            .style(secondary_button_style)
-                            .on_press(Message::SelectSeat(None)),
-                    );
-                }
-                container(s_row).padding([9, 14]).width(Length::Fill).style(player_card_style(false, is_me))
-            } else {
-                container(
-                    row![
-                        text(format!("Seat {s_num}")).size(13).color(TEXT_MUTED),
-                        text("(Empty)").size(13).color(TEXT_MUTED),
-                        Space::with_width(Length::Fill),
-                        button(text("Sit Here").size(12))
-                            .padding([4, 14])
-                            .style(emerald_button_style)
-                            .on_press(Message::SelectSeat(Some(s_num))),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                )
-                .padding([9, 14])
-                .width(Length::Fill)
-                .style(player_card_style(false, false))
-            };
-            seat_col = seat_col.push(card);
-        }
-
-        let spec_names = format_spectators(room, &self.username);
-        let spectators_row = row![
-            text(format!("SPECTATORS ({}):", spec_names.len())).size(12).color(CYAN),
-            text(if spec_names.is_empty() { "(none)".to_string() } else { spec_names.join(", ") })
-                .size(13)
-                .color(TEXT_PRIMARY),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-        let mut cfg_row = iced::widget::Row::new().spacing(10).align_y(Alignment::End);
-        for (k, val) in &self.config_inputs {
-            let key_clone = k.clone();
-            cfg_row = cfg_row.push(
-                column![
-                    text(k.as_str()).size(11).color(TEXT_MUTED),
-                    text_input("", val)
-                        .on_input(move |s| Message::ConfigInputChanged(key_clone.clone(), s))
-                        .padding(8)
-                        .style(dark_input_style),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(1)),
-            );
-        }
-        cfg_row = cfg_row.push(
-            button(text("Apply Settings").size(13))
-                .padding([9, 16])
-                .style(secondary_button_style)
-                .on_press(Message::ApplyRoomConfig),
-        );
-
-        let settings_box = container(
-            column![text("PRE-GAME SETTINGS").size(13).color(TEXT_MUTED), cfg_row].spacing(10),
-        )
-        .padding(14)
-        .width(Length::Fill)
-        .style(panel_style);
-
-        let mut bots_col = Column::new().spacing(6);
-        if self.available_bots.is_empty() {
-            bots_col = bots_col.push(
-                text("Click 'Refresh Bots' to view available server bots.").size(12).color(TEXT_MUTED),
-            );
-        } else {
-            for b in &self.available_bots {
-                let bid = b["id"].as_u64().unwrap_or(0);
-                let bname = b["name"].as_str().unwrap_or("?");
-                let bdesc = b["description"].as_str().unwrap_or("");
-                bots_col = bots_col.push(
-                    container(
-                        row![
-                            text(format!("#{bid}")).size(12).color(GOLD),
-                            text(bname).size(13).color(TEXT_PRIMARY),
-                            text(bdesc).size(12).color(TEXT_MUTED),
-                            Space::with_width(Length::Fill),
-                            button(text("+ Add").size(12))
-                                .padding([5, 12])
-                                .style(emerald_button_style)
-                                .on_press_maybe((pcnt < maxp).then(|| Message::AddBot(bid.to_string()))),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([7, 12])
-                    .width(Length::Fill)
-                    .style(player_card_style(false, false)),
-                );
-            }
-        }
-
-        let bots_box = container(
-            column![
-                row![
-                    text("SERVER BOTS").size(13).color(TEXT_MUTED),
-                    Space::with_width(Length::Fill),
-                    button(text("Refresh Bots").size(12)).padding([5, 10]).style(secondary_button_style).on_press(Message::FetchBots),
-                    button(text("- Remove Bot").size(12)).padding([5, 10]).style(danger_button_style).on_press(Message::RemoveBot),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                scrollable(bots_col).height(Length::Fixed(140.0)),
-            ]
-            .spacing(8),
-        )
-        .padding(14)
-        .width(Length::Fill)
-        .style(panel_style);
-
-        let all_bots = !players_arr.is_empty()
-            && players_arr.iter().all(|p| p["is_bot"].as_bool().unwrap_or(false));
-        type BtnStyle = fn(&Theme, button::Status) -> button::Style;
-        let (btn_text, btn_size, btn_style, btn_msg): (&str, u16, BtnStyle, Option<Message>) =
-            if self.seat.is_some() {
-                (
-                    if self.ready { "Cancel Ready" } else { "READY TO PLAY" },
-                    15,
-                    if self.ready { secondary_button_style } else { gold_button_style },
-                    Some(Message::ToggleReady),
-                )
-            } else if pcnt >= minp && all_bots {
-                ("Start Bot Match (Spectate)", 15, emerald_button_style, Some(Message::ToggleReady))
-            } else {
-                ("Pick an empty seat to play, or add 2+ bots to watch", 14, secondary_button_style, None)
-            };
-
-        let ready_btn = button(
-            text(btn_text).size(btn_size).width(Length::Fill).align_x(iced::alignment::Horizontal::Center),
-        )
-        .width(Length::Fill)
-        .padding(13)
-        .style(btn_style)
-        .on_press_maybe(btn_msg);
-
-        let left_main = column![
-            container(
-                column![
-                    text(format!("ROOM SEATS 1-{maxp} (Click 'Sit Here' to join a seat)")).size(13).color(TEXT_MUTED),
-                    scrollable(seat_col).height(Length::Fill),
-                    horizontal_rule(1),
-                    spectators_row,
-                ]
-                .spacing(8),
+        let Some(gui) = &self.active_gui else {
+            let game = self.active_game.as_deref().unwrap_or("Unknown");
+            return container(
+                text(format!("No GUI plugin registered for game '{game}'."))
+                    .size(s.font(15.0))
+                    .color(TEXT_MUTED),
             )
-            .padding(14)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(panel_style),
-            settings_box,
-            bots_box,
-            ready_btn,
-        ]
-        .spacing(12)
-        .width(Length::FillPortion(7))
-        .height(Length::Fill);
-
-        let right_col = column![self.view_chat_panel()].width(Length::FillPortion(3)).height(Length::Fill);
-        self.view_page_shell(
-            header.into(),
-            row![left_main, right_col].spacing(14).height(Length::Fill).into(),
-            14,
-        )
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
+        };
+        let ctx = self.build_game_ctx(view);
+        gui.view(ctx)
     }
-
-    fn view_chat_panel(&self) -> Element<'_, Message> {
-        let mut log_col = Column::new().spacing(4);
-        for line in self.logs.iter().rev().take(60).rev() {
-            let color = if line.starts_with("[Rejected]") || line.starts_with("[Disconnected]") {
-                DANGER
-            } else if line.starts_with("===") {
-                GOLD_BRIGHT
-            } else if line.starts_with('*') {
-                TEXT_PRIMARY
-            } else {
-                TEXT_MUTED
-            };
-            log_col = log_col.push(text(line).size(12).color(color));
-        }
-
-        let input_row = row![
-            text_input("Chat or /w <user> <msg>...", &self.chat_input)
-                .on_input(Message::ChatInputChanged)
-                .on_submit(Message::SendChat)
-                .padding(8)
-                .size(12)
-                .style(dark_input_style),
-            button(text("Send").size(12)).padding([8, 12]).style(secondary_button_style).on_press(Message::SendChat),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-        container(
-            column![
-                text("EVENT LOG & CHAT").size(12).color(TEXT_MUTED),
-                horizontal_rule(1),
-                scrollable(log_col).height(Length::Fill),
-                input_row,
-            ]
-            .spacing(8),
-        )
-        .padding(Padding::from([10, 12]))
-        .width(Length::Fill)
-        .height(Length::FillPortion(45))
-        .style(panel_style)
-        .into()
-    }
-}
-
-fn view_lobby_room_card<'a>(r: &'a Value) -> Element<'a, Message> {
-    let rid = r["room_id"].as_u64().unwrap_or(0);
-    let game = r["game"].as_str().unwrap_or("Game");
-    let status = r["status"].as_str().unwrap_or("WAITING");
-    let pcnt = r["player_count"].as_u64().unwrap_or(0);
-    let maxp = r["max_players"].as_u64().unwrap_or(4);
-    let spec_cnt = r["spectator_count"].as_u64().unwrap_or(0);
-    let cfg_str = format_room_config(&r["config"]);
-    let members: Vec<String> = json_slice(&r["players"])
-        .iter()
-        .map(|p| {
-            let name = p["name"].as_str().unwrap_or("?");
-            if p["is_bot"].as_bool().unwrap_or(false) {
-                format!("{name} [BOT:{}]", p["bot_model"].as_str().unwrap_or("bot"))
-            } else {
-                name.to_string()
-            }
-        })
-        .collect();
-    let mem_text = if members.is_empty() { "(empty)".to_string() } else { members.join(", ") };
-    let is_playing = status == "PLAYING";
-    let seat_label = if spec_cnt > 0 {
-        format!("{pcnt}/{maxp} seats · {spec_cnt} watching")
-    } else {
-        format!("{pcnt}/{maxp} seats")
-    };
-
-    container(
-        row![
-            column![
-                row![
-                    text(format!("Room #{rid}")).size(16).color(GOLD_BRIGHT),
-                    text(format!("[{game}]")).size(14).color(CYAN),
-                    status_pill(status == "WAITING", status, status),
-                    text(seat_label).size(13).color(TEXT_MUTED),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                text(format!("Seats: {mem_text}")).size(13).color(TEXT_PRIMARY),
-                text(format!("Settings: {cfg_str}")).size(12).color(TEXT_MUTED),
-            ]
-            .spacing(5)
-            .width(Length::Fill),
-            button(text(if is_playing { "Watch" } else { "Enter" }).size(13))
-                .padding([8, 18])
-                .style(if is_playing { secondary_button_style } else { gold_button_style })
-                .on_press(Message::JoinRoom(rid)),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12),
-    )
-    .padding(14)
-    .width(Length::Fill)
-    .style(player_card_style(false, false))
-    .into()
-}
-
-fn pill<'a>(
-    label: impl Into<String>,
-    size: u16,
-    pad: [u16; 2],
-    bg: Color,
-    fg: Color,
-    border: Color,
-) -> Element<'a, Message> {
-    container(text(label.into()).size(size))
-        .padding(pad)
-        .style(pill_style(bg, fg, border))
-        .into()
-}
-
-fn status_pill<'a>(positive: bool, pos_label: &str, neg_label: &str) -> Element<'a, Message> {
-    if positive {
-        pill(pos_label, 11, [3, 9], EMERALD_BG, EMERALD, EMERALD)
-    } else {
-        pill(neg_label, 11, [3, 9], GOLD_DARK, GOLD_BRIGHT, GOLD)
-    }
-}
-
-fn json_slice(val: &Value) -> &[Value] {
-    val.as_array().map(Vec::as_slice).unwrap_or(&[])
-}
-
-fn format_spectators(room: Option<&Value>, username: &str) -> Vec<String> {
-    room.map(|r| json_slice(&r["spectators"]))
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|s| s["name"].as_str())
-        .map(|n| if n == username { format!("{n} (YOU)") } else { n.to_string() })
-        .collect()
 }
 
 fn server_event_stream(rx_holder: EventRx) -> impl futures::Stream<Item = Message> {

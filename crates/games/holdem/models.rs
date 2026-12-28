@@ -13,6 +13,9 @@ pub const DEFAULT_MAX_HANDS: u32 = 0; // 0 = SNG until 1 player remains
 pub const RANK_CHARS: [char; 13] = [
     '2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A',
 ];
+pub const RANK_LABELS: [&str; 13] = [
+    "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A",
+];
 pub const SUIT_CHARS: [char; 4] = ['c', 'd', 'h', 's'];
 pub const SUIT_SYMBOLS: [char; 4] = ['♣', '♦', '♥', '♠'];
 
@@ -41,7 +44,7 @@ pub fn format_card_ascii(card: u8) -> String {
 pub fn format_card_pretty(card: u8) -> String {
     let r = (card_rank(card) as usize).min(12);
     let s = (card_suit(card) as usize).min(3);
-    format!("{}{}", RANK_CHARS[r], SUIT_SYMBOLS[s])
+    format!("{}{}", RANK_LABELS[r], SUIT_SYMBOLS[s])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
