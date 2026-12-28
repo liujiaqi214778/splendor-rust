@@ -61,8 +61,13 @@ def export_to_onnx(
         or f"Hold'em {num_players}P R-NaD ({core.count_parameters() / 1e6:.2f}M)",
         "eval": ckpt.get("eval", {}),
     }
-    meta_path = out_path.with_suffix(".meta.json")
-    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if out_path.parent.name == "models":
+        meta_dir = out_path.parent / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = meta_dir / f"{out_path.stem}.meta.json"
+    else:
+        meta_path = out_path.with_suffix(".meta.json")
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     print(
         f"[ONNX] Exported {out_path} ({out_path.stat().st_size / 1024:.1f} KB, "

@@ -10,8 +10,8 @@ crates/engine-py/target/
 # Python virtual environments, caches & training checkpoints
 .venv/
 client-py/.venv/
-training/splendor/.venv/
-training/splendor/checkpoints/
+training/*/.venv/
+training/*/checkpoints/
 **/__pycache__/
 *.py[cod]
 *$py.class
@@ -20,6 +20,10 @@ client-py/.pytest_cache/
 *.egg-info/
 dist/
 build/
+
+# Trained ONNX models (hosted externally; keep local models/ untracked)
+models/*.onnx
+models/*.meta.json
 
 # OS / IDE metadata
 .DS_Store

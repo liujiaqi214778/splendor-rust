@@ -31,6 +31,29 @@
 
 ---
 
+## ONNX 模型库（Model Zoo）
+
+预训练 Splendor ONNX 权重托管在 Hugging Face：**[liujiaqi0724/splendor-models](https://huggingface.co/liujiaqi0724/splendor-models)**（元数据保留在 [`models/meta/`](../models/meta/)）。
+
+| 模型 | 游戏 / 算法 | 参数量 | 体积 | 基准表现（`vs Strong1Ply` / Elo） |
+|---|---|---:|---:|---|
+| `splendor_az_p2_8m_3h` | 璀璨宝石 2P · Gumbel AZ (8M, 3h) | 8.27M | 31 MB | **98.4%** · EstElo **1762** |
+| `splendor_az_p2_8m` | 璀璨宝石 2P · Gumbel AZ (8M) | 8.27M | 31 MB | 95.3% · EstElo 1385 |
+| `splendor_az_p2_3m` | 璀璨宝石 2P · Gumbel AZ (3M) | 3.00M | 11 MB | 81.0% · EstElo 1252 |
+| `splendor_az_p2_1m` | 璀璨宝石 2P · Gumbel AZ (1M, M5) | 0.96M | 3.7 MB | 73.4% · EstElo 1177 |
+| `splendor_ppo_2` / `splendor_ppo_4` | 璀璨宝石 2P / 4P · 旧版 PPO | 0.82M | 3.2 MB | 73.5% / 72.5% |
+
+```bash
+# 一键下载全部模型到 models/（纯 Python 标准库，零额外依赖）：
+python3 models/download.py
+
+# 查看清单或只下载指定模型（国内可加 HF_ENDPOINT=https://hf-mirror.com 加速）：
+python3 models/download.py --list
+python3 models/download.py splendor_az_p2_8m_3h
+```
+
+---
+
 ## 快速开始
 
 ### 1. 启动服务端

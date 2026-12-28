@@ -7,7 +7,7 @@
   "parameters": 824756,
   "stage": "ppo_selfplay",
   "total_hero_steps": 2129920,
-  "description": "Splendor 4P Neural+MCTS \u00b7 Maskable PPO",
+  "description": "Splendor 4P Neural+MCTS · Maskable PPO",
   "eval": {
     "num_players": 4,
     "vs_heuristic_win_rate": 0.88,
@@ -16,5 +16,6 @@
     "vs_strong_win_rate": 0.725,
     "vs_strong_draw_rate": 0.01,
     "vs_strong_avg_rounds": 25.63
-  }
+  },
+  "download_url": "https://huggingface.co/liujiaqi0724/splendor-models/resolve/main/splendor_ppo_4.onnx"
 }
