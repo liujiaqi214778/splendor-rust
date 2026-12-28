@@ -14,17 +14,20 @@ description: >-
 Follow these principles when developing server bots (`crates/server/bot.rs`), search/RL engines (`crates/engine/`), or Python trainers (`training/<game>/`).
 
 ## 1. Strict Game-Agnostic Server & Per-Game Catalog
+
 - `crates/server/bot.rs` MUST remain **100% game-agnostic**—never import game crates into `bot.rs` (outside `#[cfg(test)]`). All game knowledge comes from `GameMatch` hooks (`legal_actions`, `bot_rules_prompt`, `bot_prompt_summary`, `heuristic_pick`, `neural_state`).
 - **Per-Game Filtering**: Rooms MUST query `BotCatalog::list_available_for_game(Some(game))` and `create_bot_for_game(target, Some(game))`. `heuristic` (`id=0`) and Ollama LLMs are universal; ONNX models are filtered strictly by `meta.game` (or filename prefix `splendor*` / `holdem*`) so cross-game ONNX bots never appear in the wrong room.
 - **Payload Privacy**: Never leak server infrastructure (`ollama_url`, online status, backend `kind`, local file paths) into client RPC payloads (`bot.list`, `room.bot_add`). Expose diagnostics only in admin commands.
 
 ## 2. Two-Phase Lock-Free Turn Dispatch
+
 - **Never hold `Room`'s `Mutex` during AI inference, MCTS, or HTTP calls.**
 - Phase 1 (locked, µs): Snapshot `BotTurnContext` (populate `neural_state` only if `needs_neural_state()`, prompts only if `needs_prompt()`) + `bot_gen`, then drop the lock.
 - Phase 2 (unlocked, async): `tokio::spawn` calling `agent.decide(ctx, &compute).await` (CPU-heavy inference runs inside `compute.spawn_cpu(...)`).
 - Phase 3 (re-locked): Verify `guard.bot_gen == expected_gen` and `status == Playing` before applying the move. Abort in-flight bot tasks on leave, forfeit, timeout, or empty room (when the last human leaves, clear all bots immediately).
 
 ## 3. `OnnxMctsBot` Serving Modes & Model Zoo
+
 - Pure-Rust `tract-onnx` loads `models/*.onnx` (gitignored locally; downloaded via `python3 models/download.py` from Hugging Face `liujiaqi0724/splendor-models`).
 - **Metadata Convention**: Track metadata in `models/meta/<stem>.meta.json` (includes `game`, `obs_dim`, `description`, optional `download_url`, `inference_mode`, `temperature`). `read_onnx_meta` prefers `models/meta/<stem>.meta.json` with sibling fallback.
 - **Two Inference Modes** (controlled by `meta.json`):
@@ -37,6 +40,7 @@ Follow these principles when developing server bots (`crates/server/bot.rs`), se
      - Required for strong imperfect-information / bluffing games (e.g., Texas Hold'em R-NaD), where determinized MCTS leaks private cards and destroys mixed-strategy Nash equilibria.
 
 ## 4. RL Training Architecture (`crates/engine/` + `crates/engine-py/` + `training/<game>/`)
+
 - **Keep Rust Engines Generic & Glue Thin**:
   - `crates/engine/training.rs` (`TrainingGame`, `GumbelSelfPlayEngine`, `BatchedEvalEngine`) powers Gumbel AlphaZero.
   - `crates/engine/rnad.rs` (`RnadGame`, `RnadRolloutEngine`, `RnadEvalEngine`) powers DeepMind R-NaD (V-trace + NeuRD + EMA target + periodic anchor sync).
@@ -48,15 +52,19 @@ Follow these principles when developing server bots (`crates/server/bot.rs`), se
   - `export_onnx.py` writes `.onnx` into `models/` and metadata into `models/meta/<stem>.meta.json`.
 
 ## 5. `OllamaBot` Design Rules
+
 - **Multiple-Choice Legal Actions**: Constrain output via native JSON Schema `format` (`{thought, plan, choice, chat}`) picking an integer `choice` in `0..legal_actions.len()`.
 - **Micro-Context**: Compact `board_summary` + max 6 `recent_events` + rolling 1-sentence `last_plan` memo.
 - **Fault Tolerance**: Retry once on out-of-bounds `choice`; fall back immediately to `HeuristicBot::pick_best(&ctx)` on HTTP/timeout/parse failure.
 
 ## 6. Verification & Strength-Regression Checklist
+
 - **Unit & Integration**: `cargo test -p boardgame-server` and `cd client-py && uv run pytest -v`.
 - **Mandatory Win-Rate Regression Check**: Whenever touching `gumbel_mcts.rs`, `bot.rs` inference, or ONNX export, legality & speed tests alone are **NOT enough**—always verify search strength does not regress (e.g., MCTS beats `TEST_MCTS_SIMS=0` and stronger models beat weaker models via duplicate-deal benchmark):
+
   ```bash
   TEST_ONNX_MODEL=models/splendor_az_p2_8m.onnx TEST_MCTS_SIMS=64 BENCH_GAMES=100 BENCH_OPP=models/splendor_az_p2_3m.onnx \
     cargo test --release -p boardgame-server onnx_tests -- --nocapture
   ```
+
   For Hold'em `policy_sample`: `TEST_HOLDEM_ONNX_MODEL=... cargo test --release -p boardgame-server test_holdem_policy_sample_onnx_bot -- --nocapture`.
