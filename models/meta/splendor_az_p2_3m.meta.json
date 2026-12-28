@@ -9,7 +9,7 @@
   "num_layers": 6,
   "parameters": 3002036,
   "stage": "gumbel_az",
-  "profile": "4070ti",
+  "profile": "3m",
   "total_games": 146813,
   "total_steps": 8466414,
   "description": "Splendor 2P Gumbel AlphaZero · Entity Transformer (3.00M)",
