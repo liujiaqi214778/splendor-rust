@@ -129,6 +129,16 @@ impl App {
             .style(header_style);
 
         let rooms = self.lobby.as_ref().map(|l| json_slice(&l["rooms"])).unwrap_or(&[]);
+        let total_rooms = self
+            .lobby
+            .as_ref()
+            .and_then(|l| l["total_rooms"].as_u64())
+            .unwrap_or(rooms.len() as u64);
+        let rooms_title = if total_rooms > rooms.len() as u64 {
+            format!("GAME ROOMS ({}/{total_rooms})", rooms.len())
+        } else {
+            format!("GAME ROOMS ({})", rooms.len())
+        };
         let mut room_list = Column::new().spacing(s.sp(10.0));
         if rooms.is_empty() {
             room_list = room_list.push(
@@ -144,7 +154,7 @@ impl App {
 
         let left_panel = container(
             column![
-                text(format!("GAME ROOMS ({})", rooms.len())).size(s.font(12.5)).color(TEXT_MUTED),
+                text(rooms_title).size(s.font(12.5)).color(TEXT_MUTED),
                 scrollable(room_list).height(Length::Fill),
             ]
             .spacing(s.sp(9.0)),
@@ -155,6 +165,16 @@ impl App {
         .style(panel_style);
 
         let players = self.lobby.as_ref().map(|l| json_slice(&l["players"])).unwrap_or(&[]);
+        let total_players = self
+            .lobby
+            .as_ref()
+            .and_then(|l| l["total_players"].as_u64())
+            .unwrap_or(players.len() as u64);
+        let players_title = if total_players > players.len() as u64 {
+            format!("ONLINE PLAYERS ({}/{total_players})", players.len())
+        } else {
+            format!("ONLINE PLAYERS ({})", players.len())
+        };
         let mut p_col = Column::new().spacing(s.sp(5.0));
         for p in players {
             let pname = p["name"].as_str().unwrap_or("?");
@@ -175,7 +195,7 @@ impl App {
 
         let players_box = container(
             column![
-                text(format!("ONLINE PLAYERS ({})", players.len())).size(s.font(12.5)).color(TEXT_MUTED),
+                text(players_title).size(s.font(12.5)).color(TEXT_MUTED),
                 scrollable(p_col).height(Length::Fixed(s.px(160.0).min(240.0))),
             ]
             .spacing(s.sp(7.0)),

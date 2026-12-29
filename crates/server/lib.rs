@@ -8,6 +8,7 @@ pub mod session;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use boardgame_protocol::transport::{read_envelope, write_envelope};
 use boardgame_protocol::{Envelope, PROTOCOL_VERSION, ProtocolError};
@@ -16,7 +17,7 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 
 use crate::lobby::LobbyManager;
-use crate::session::ClientHandle;
+use crate::session::{ClientHandle, OUTBOUND_QUEUE_CAPACITY};
 
 pub struct GameServer {
     pub lobby: Arc<LobbyManager>,
@@ -179,27 +180,51 @@ async fn handle_connection(
 ) {
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Envelope>();
+    let (tx, mut rx) = mpsc::channel::<Envelope>(OUTBOUND_QUEUE_CAPACITY);
     let closed = Arc::new(AtomicBool::new(false));
-    let handle = ClientHandle::new(conn_id, peer, tx, closed.clone());
+    let evicted = Arc::new(AtomicBool::new(false));
+    let close_notify = Arc::new(Notify::new());
+    let handle = ClientHandle::new(
+        conn_id,
+        peer,
+        tx,
+        closed.clone(),
+        evicted.clone(),
+        close_notify.clone(),
+    );
 
     let writer_closed = closed.clone();
-    let writer_task = tokio::spawn(async move {
+    let writer_evicted = evicted.clone();
+    let writer_notify = close_notify.clone();
+    let mut writer_task = tokio::spawn(async move {
         while let Some(env) = rx.recv().await {
-            if write_envelope(&mut writer, &env).await.is_err() {
+            if writer_evicted.load(Ordering::Acquire) {
                 break;
             }
-            if writer_closed.load(Ordering::Relaxed) {
+            let is_close_evt =
+                matches!(&env, Envelope::Event { event, .. } if event == "server.closed");
+            if write_envelope(&mut writer, &env).await.is_err() {
+                if !writer_closed.swap(true, Ordering::AcqRel) {
+                    writer_notify.notify_waiters();
+                }
+                break;
+            }
+            if is_close_evt {
                 break;
             }
         }
     });
 
     loop {
-        if closed.load(Ordering::Relaxed) {
+        if closed.load(Ordering::Acquire) {
             break;
         }
-        match read_envelope(&mut reader).await {
+        let read_res = tokio::select! {
+            biased;
+            _ = close_notify.notified() => break,
+            res = read_envelope(&mut reader) => res,
+        };
+        match read_res {
             Ok(Some(Envelope::Request { id, action, data })) => {
                 if action == "auth.logout" {
                     break;
@@ -216,10 +241,18 @@ async fn handle_connection(
         }
     }
 
-    closed.store(true, Ordering::Relaxed);
+    let was_evicted = handle.is_evicted();
+    handle.close();
     lobby.disconnect(conn_id).await;
     drop(handle);
-    let _ = writer_task.await;
+    if was_evicted {
+        writer_task.abort();
+    } else if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 #[cfg(test)]
@@ -1244,6 +1277,145 @@ mod tests {
         }
         assert!(saw_hidden_view, "spectator must not see bots' live hole cards");
         assert!(saw_ended, "6-bot 2-hand Hold'em exhibition must complete cleanly");
+
+        server.shutdown_handle().notify_waiters();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_bounded_outbound_queue_evicts_slow_consumer() {
+        let (tx, _rx) = mpsc::channel::<Envelope>(OUTBOUND_QUEUE_CAPACITY);
+        let closed = Arc::new(AtomicBool::new(false));
+        let evicted = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let handle = ClientHandle::new(
+            1,
+            "127.0.0.1:9999".parse().unwrap(),
+            tx,
+            closed.clone(),
+            evicted.clone(),
+            notify.clone(),
+        );
+
+        let notified = notify.notified();
+        for i in 0..OUTBOUND_QUEUE_CAPACITY {
+            assert!(
+                handle.push("chat.message", json!({ "seq": i })),
+                "messages within queue capacity must succeed"
+            );
+        }
+        assert!(!handle.is_closed());
+        assert!(!handle.is_evicted());
+
+        // Exceeding bounded capacity immediately evicts the slow consumer without blocking.
+        assert!(!handle.push("chat.message", json!({ "seq": OUTBOUND_QUEUE_CAPACITY })));
+        assert!(handle.is_closed());
+        assert!(handle.is_evicted());
+        tokio::time::timeout(Duration::from_millis(50), notified)
+            .await
+            .expect("eviction must immediately wake the connection loop");
+    }
+
+    #[tokio::test]
+    async fn test_lobby_snapshot_pagination_budget_and_dynamic_room_gc() {
+        let pool = ComputePool::new(2).unwrap();
+        let catalog =
+            crate::bot::BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50));
+        let lobby = LobbyManager::new_with_initial_rooms(
+            10,
+            10,
+            &[("Splendor", 2), ("TexasHoldem", 1)],
+            "Splendor",
+            None,
+            pool,
+            catalog,
+        );
+        let server = Arc::new(GameServer::new(lobby.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = server.clone();
+        let srv_task = tokio::spawn(async move {
+            srv.serve_listener(listener).await.unwrap();
+        });
+
+        let mut alice = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+        alice
+            .send(&Envelope::request_with_id(
+                "l1",
+                "auth.login",
+                json!({"version": PROTOCOL_VERSION, "name": "alice"}),
+            ))
+            .await
+            .unwrap();
+        let res = alice.recv().await.unwrap().unwrap();
+        assert!(matches!(res, Envelope::Response { ok: true, .. }));
+
+        // Dynamic room creation adds Room #3
+        alice
+            .send(&Envelope::request_with_id(
+                "cr1",
+                "room.create",
+                json!({"game": "Splendor"}),
+            ))
+            .await
+            .unwrap();
+        let dyn_rid = loop {
+            if let Envelope::Response { id, ok, data, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "cr1"
+            {
+                assert!(ok);
+                break data["room"]["room_id"].as_u64().unwrap();
+            }
+        };
+        assert_eq!(dyn_rid, 3);
+
+        // Lean lobby projection + enforced pagination + game filter on lobby.state
+        alice
+            .send(&Envelope::request_with_id(
+                "ls1",
+                "lobby.state",
+                json!({"game": "Splendor", "offset": 1, "limit": 1}),
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, data, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "ls1"
+            {
+                assert!(ok);
+                assert_eq!(data["total_rooms"], json!(3));
+                assert_eq!(data["rooms"].as_array().unwrap().len(), 1);
+                assert_eq!(data["rooms"][0]["room_id"], json!(1));
+                // Lean lobby summary strips verbose per-room detail fields
+                assert!(data["rooms"][0].get("config_help").is_none());
+                assert!(data["rooms"][0].get("seats").is_none());
+                assert!(data["rooms"][0].get("spectators").is_none());
+                assert_eq!(data["has_more_rooms"], json!(true));
+                break;
+            }
+        }
+
+        // Enforced default pagination clamps oversized limits to MAX_LOBBY_ROOM_LIMIT
+        let clamped_snap = lobby.lobby_snapshot_page(0, 9999, 0, 9999, None);
+        assert_eq!(clamped_snap["limit"], json!(crate::lobby::MAX_LOBBY_ROOM_LIMIT));
+        assert_eq!(clamped_snap["has_more_rooms"], json!(false));
+
+        // Leaving the dynamic room auto-GCs it, while initial rooms (#0..#2) stay permanent
+        alice
+            .send(&Envelope::request_with_id("lv1", "room.leave", json!({})))
+            .await
+            .unwrap();
+        loop {
+            if let Envelope::Response { id, ok, data, .. } = alice.recv().await.unwrap().unwrap()
+                && id == "lv1"
+            {
+                assert!(ok);
+                let rooms = data["lobby"]["rooms"].as_array().unwrap();
+                assert_eq!(rooms.len(), 3);
+                assert!(rooms.iter().all(|r| r["room_id"] != json!(dyn_rid)));
+                break;
+            }
+        }
 
         server.shutdown_handle().notify_waiters();
         srv_task.await.unwrap();

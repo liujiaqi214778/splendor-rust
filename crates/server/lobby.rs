@@ -1,7 +1,7 @@
 //! Central Lobby coordinator routing logins, room lifecycles, chat, and admin reports.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use boardgame_engine::{ComputePool, GameRegistry};
@@ -12,14 +12,19 @@ use boardgame_protocol::{
     PROTOCOL_VERSION,
 };
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::bot::BotCatalog;
-use crate::room::{Room, RoomResult, RoomSummary};
+use crate::room::{LobbyRoomSummary, Room, RoomResult, RoomSummary};
 use crate::session::ClientHandle;
 
 type JsonObj = serde_json::Map<String, Value>;
+
+/// Enforced default and maximum page sizes for `lobby.state` and embedded lobby snapshots.
+pub const DEFAULT_LOBBY_ROOM_LIMIT: usize = 50;
+pub const MAX_LOBBY_ROOM_LIMIT: usize = 100;
+pub const DEFAULT_LOBBY_PLAYER_LIMIT: usize = 100;
+pub const MAX_LOBBY_PLAYER_LIMIT: usize = 200;
 
 #[derive(Clone)]
 struct PlayerEntry {
@@ -43,11 +48,13 @@ pub struct LobbyManager {
     max_rooms: usize,
     default_game: String,
     turn_timeout_override: Option<u64>,
+    initial_room_ids: HashSet<u32>,
     registry: GameRegistry,
     compute: ComputePool,
     bot_catalog: BotCatalog,
     started_at: Instant,
-    inner: Mutex<LobbyInner>,
+    /// Short-lived synchronous RwLock (never held across `.await`) for concurrent read scaling.
+    inner: RwLock<LobbyInner>,
 }
 
 impl LobbyManager {
@@ -87,6 +94,7 @@ impl LobbyManager {
         registry.register_alias("poker", "TexasHoldem");
         let default_factory = registry.get(default_game).expect("default game must be registered");
         let mut rooms = BTreeMap::new();
+        let mut initial_room_ids = HashSet::new();
         let mut next_rid = 0u32;
         for &(game_name, count) in initial_rooms {
             let factory = registry.get(game_name).expect("initial room game must be registered");
@@ -95,6 +103,7 @@ impl LobbyManager {
                     next_rid,
                     Room::new(next_rid, factory.clone(), compute.clone(), turn_timeout_override),
                 );
+                initial_room_ids.insert(next_rid);
                 next_rid += 1;
             }
         }
@@ -104,11 +113,12 @@ impl LobbyManager {
             max_rooms,
             default_game: default_factory.name().to_string(),
             turn_timeout_override,
+            initial_room_ids,
             registry,
             compute,
             bot_catalog,
             started_at: Instant::now(),
-            inner: Mutex::new(LobbyInner {
+            inner: RwLock::new(LobbyInner {
                 players: HashMap::new(),
                 conn_to_name: HashMap::new(),
                 rooms,
@@ -118,6 +128,31 @@ impl LobbyManager {
                 total_logins: 0,
             }),
         })
+    }
+
+    fn read_inner(&self) -> RwLockReadGuard<'_, LobbyInner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_inner(&self) -> RwLockWriteGuard<'_, LobbyInner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Garbage-collect an empty dynamically-created room (startup rooms remain permanent).
+    async fn maybe_gc_dynamic_room(&self, room: &Arc<Room>) {
+        if self.initial_room_ids.contains(&room.room_id) {
+            return;
+        }
+        if room.retire_if_empty().await {
+            let mut g = self.write_inner();
+            if g.rooms
+                .get(&room.room_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, room))
+            {
+                g.rooms.remove(&room.room_id);
+                info!("Garbage-collected empty dynamic Room #{}", room.room_id);
+            }
+        }
     }
 
     pub fn compute_pool(&self) -> &ComputePool {
@@ -132,25 +167,51 @@ impl LobbyManager {
         self.bot_catalog.ollama_url()
     }
 
-    async fn collect_room_summaries(&self) -> Vec<RoomSummary> {
-        let rooms: Vec<Arc<Room>> = self.inner.lock().await.rooms.values().cloned().collect();
-        let mut summaries = Vec::with_capacity(rooms.len());
-        for room in rooms {
-            summaries.push(room.summary_typed().await);
-        }
-        summaries
+    fn collect_room_summaries(&self) -> Vec<Arc<RoomSummary>> {
+        let rooms: Vec<Arc<Room>> = self.read_inner().rooms.values().cloned().collect();
+        rooms.into_iter().map(|r| r.summary_cached()).collect()
     }
 
     pub async fn lobby_snapshot(&self) -> Value {
-        let mut players_meta: Vec<(String, Option<u32>)> = {
-            let g = self.inner.lock().await;
-            g.players.values().map(|e| (e.name.clone(), e.room_id)).collect()
+        self.lobby_snapshot_page(
+            0,
+            DEFAULT_LOBBY_ROOM_LIMIT,
+            0,
+            DEFAULT_LOBBY_PLAYER_LIMIT,
+            None,
+        )
+    }
+
+    /// Build a lean, strictly paginated lobby snapshot from cached `Arc<RoomSummary>` values
+    /// without acquiring any Room's gameplay Mutex.
+    pub fn lobby_snapshot_page(
+        &self,
+        room_offset: usize,
+        room_limit: usize,
+        player_offset: usize,
+        player_limit: usize,
+        game_filter: Option<&str>,
+    ) -> Value {
+        let clamped_room_limit = room_limit.clamp(1, MAX_LOBBY_ROOM_LIMIT);
+        let clamped_player_limit = player_limit.clamp(1, MAX_LOBBY_PLAYER_LIMIT);
+
+        let (mut players_meta, rooms): (Vec<(String, Option<u32>)>, Vec<Arc<Room>>) = {
+            let g = self.read_inner();
+            let players = g
+                .players
+                .values()
+                .map(|e| (e.name.clone(), e.room_id))
+                .collect();
+            let rooms = g.rooms.values().cloned().collect();
+            (players, rooms)
         };
         players_meta.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let summaries = self.collect_room_summaries().await;
+        let all_summaries: Vec<Arc<RoomSummary>> =
+            rooms.into_iter().map(|r| r.summary_cached()).collect();
+
         let mut seat_states: HashMap<&str, (bool, bool, bool)> = HashMap::new();
-        for s in &summaries {
+        for s in &all_summaries {
             for p in &s.players {
                 seat_states.insert(&p.name, (true, p.ready, p.status == "PLAYING"));
             }
@@ -159,26 +220,57 @@ impl LobbyManager {
             }
         }
 
-        let players_json: Vec<Value> = players_meta
+        let filtered_rooms: Vec<&Arc<RoomSummary>> = all_summaries
             .iter()
+            .filter(|s| game_filter.is_none_or(|f| s.game.eq_ignore_ascii_case(f)))
+            .collect();
+        let total_rooms = filtered_rooms.len();
+        let rooms_page: Vec<LobbyRoomSummary> = filtered_rooms
+            .into_iter()
+            .skip(room_offset)
+            .take(clamped_room_limit)
+            .map(|s| s.to_lobby_summary())
+            .collect();
+        let has_more_rooms = room_offset.saturating_add(rooms_page.len()) < total_rooms;
+
+        let total_players = players_meta.len();
+        let players_page: Vec<Value> = players_meta
+            .iter()
+            .skip(player_offset)
+            .take(clamped_player_limit)
             .map(|(name, room_id)| {
-                let (seated, ready, playing) =
-                    seat_states.get(name.as_str()).copied().unwrap_or((false, false, false));
+                let (seated, ready, playing) = seat_states
+                    .get(name.as_str())
+                    .copied()
+                    .unwrap_or((false, false, false));
                 let status = if playing {
                     "PLAYING"
                 } else if room_id.is_some() {
-                    if !seated { "SPECTATING" } else if ready { "READY" } else { "IN_ROOM" }
+                    if !seated {
+                        "SPECTATING"
+                    } else if ready {
+                        "READY"
+                    } else {
+                        "IN_ROOM"
+                    }
                 } else {
                     "LOBBY"
                 };
                 json!({ "name": name, "status": status, "room_id": room_id, "ready": ready })
             })
             .collect();
+        let has_more_players = player_offset.saturating_add(players_page.len()) < total_players;
 
         json!({
-            "players": players_json,
-            "rooms": summaries,
+            "players": players_page,
+            "rooms": rooms_page,
             "games": self.registry.list_specs(),
+            "total_rooms": total_rooms,
+            "total_players": total_players,
+            "offset": room_offset,
+            "limit": clamped_room_limit,
+            "has_more_rooms": has_more_rooms,
+            "has_more_players": has_more_players,
         })
     }
 
@@ -197,7 +289,7 @@ impl LobbyManager {
         let result = if action == "auth.login" {
             self.handle_login(handle, obj).await
         } else {
-            let name = self.inner.lock().await.conn_to_name.get(&handle.conn_id).cloned();
+            let name = self.read_inner().conn_to_name.get(&handle.conn_id).cloned();
             match name {
                 Some(name) => self.dispatch_authenticated(&name, handle, action, obj).await,
                 None => Err((ERR_AUTH, "Authenticate with 'auth.login' first".to_string())),
@@ -232,7 +324,40 @@ impl LobbyManager {
                     .unwrap_or(0.0);
                 json!({ "ts": ts })
             }
-            "lobby.state" => self.lobby_snapshot().await,
+            "lobby.state" => {
+                let room_offset = obj
+                    .get("offset")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0);
+                let room_limit = obj
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(DEFAULT_LOBBY_ROOM_LIMIT);
+                let player_offset = obj
+                    .get("player_offset")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0);
+                let player_limit = obj
+                    .get("player_limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(DEFAULT_LOBBY_PLAYER_LIMIT);
+                let game_filter = obj
+                    .get("game")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                self.lobby_snapshot_page(
+                    room_offset,
+                    room_limit,
+                    player_offset,
+                    player_limit,
+                    game_filter,
+                )
+            }
             "room.create" => self.handle_room_create(name, handle, obj).await?,
             "room.join" => return self.handle_room_join(name, handle, obj).await,
             "room.seat" => self.handle_room_seat(name, obj).await?,
@@ -253,7 +378,7 @@ impl LobbyManager {
 
     pub async fn disconnect(&self, conn_id: u64) {
         let removed = {
-            let mut g = self.inner.lock().await;
+            let mut g = self.write_inner();
             let Some(name) = g.conn_to_name.remove(&conn_id) else {
                 return;
             };
@@ -265,7 +390,9 @@ impl LobbyManager {
             (name, room)
         };
         if let Some(room) = removed.1 {
-            room.remove_player(&removed.0, "disconnected from").await;
+            if room.remove_player(&removed.0, "disconnected from").await {
+                self.maybe_gc_dynamic_room(&room).await;
+            }
         }
         info!("Player '{}' disconnected", removed.0);
     }
@@ -280,7 +407,7 @@ impl LobbyManager {
         data: &JsonObj,
     ) -> RoomResult<(Value, Option<(&'static str, Value)>)> {
         let name = {
-            let mut g = self.inner.lock().await;
+            let mut g = self.write_inner();
             g.total_attempts += 1;
             if g.conn_to_name.contains_key(&handle.conn_id) {
                 return Err((ERR_AUTH, "Already logged in".to_string()));
@@ -350,7 +477,7 @@ impl LobbyManager {
         }
 
         let new_room = {
-            let mut g = self.inner.lock().await;
+            let mut g = self.write_inner();
             if g.rooms.len() >= self.max_rooms {
                 return Err((ERR_FULL, format!("Max rooms ({}) reached", self.max_rooms)));
             }
@@ -362,7 +489,9 @@ impl LobbyManager {
         };
 
         if let Some(old) = prev_room {
-            old.remove_player(name, "left").await;
+            if old.remove_player(name, "left").await {
+                self.maybe_gc_dynamic_room(&old).await;
+            }
         }
         let (mut summary, _) = new_room.add_spectator(name.to_string(), handle.clone()).await?;
         if let Some((seat_opt, auto_sit)) = parse_optional_seat(data)
@@ -370,7 +499,7 @@ impl LobbyManager {
         {
             summary = updated;
         }
-        if let Some(p) = self.inner.lock().await.players.get_mut(name) {
+        if let Some(p) = self.write_inner().players.get_mut(name) {
             p.room_id = Some(new_room.room_id);
         }
         Ok(json!({ "room": summary }))
@@ -389,7 +518,7 @@ impl LobbyManager {
             .ok_or_else(|| (ERR_INVALID_REQ, "'room_id' must be a non-negative integer".to_string()))?;
 
         let (prev_room, target) = {
-            let g = self.inner.lock().await;
+            let g = self.read_inner();
             let prev = g
                 .players
                 .get(name)
@@ -415,9 +544,11 @@ impl LobbyManager {
 
         let (mut summary, live_state) = target.add_spectator(name.to_string(), handle.clone()).await?;
         if let Some(prev) = prev_room {
-            prev.remove_player(name, "left").await;
+            if prev.remove_player(name, "left").await {
+                self.maybe_gc_dynamic_room(&prev).await;
+            }
         }
-        if let Some(p) = self.inner.lock().await.players.get_mut(name) {
+        if let Some(p) = self.write_inner().players.get_mut(name) {
             p.room_id = Some(room_id);
         }
         if let Some((seat_opt, auto_sit)) = parse_optional_seat(data)
@@ -443,7 +574,7 @@ impl LobbyManager {
 
     async fn handle_room_leave(&self, name: &str) -> RoomResult<Value> {
         let prev = {
-            let mut g = self.inner.lock().await;
+            let mut g = self.write_inner();
             let rid = g.players.get_mut(name).and_then(|p| p.room_id.take());
             rid.map(|id| (id, g.rooms.get(&id).cloned()))
         };
@@ -451,7 +582,9 @@ impl LobbyManager {
             return Err((ERR_ROOM_STATE, "You are not in any room".to_string()));
         };
         if let Some(room) = room_opt {
-            room.remove_player(name, "left").await;
+            if room.remove_player(name, "left").await {
+                self.maybe_gc_dynamic_room(&room).await;
+            }
         }
         Ok(json!({ "left_room_id": prev_id, "lobby": self.lobby_snapshot().await }))
     }
@@ -463,14 +596,12 @@ impl LobbyManager {
                     .map(|n| n as u32)
                     .ok_or_else(|| (ERR_INVALID_REQ, "'room_id' must be an integer".to_string()))?,
             ),
-            _ => self.inner.lock().await.players.get(name).and_then(|p| p.room_id),
+            _ => self.read_inner().players.get(name).and_then(|p| p.room_id),
         };
         let rid = target_id
             .ok_or_else(|| (ERR_ROOM_STATE, "Specify a room_id or join a room first".to_string()))?;
         let room = self
-            .inner
-            .lock()
-            .await
+            .read_inner()
             .rooms
             .get(&rid)
             .cloned()
@@ -601,9 +732,7 @@ impl LobbyManager {
 
         if let Some(target) = data.get("to").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
             let rec = self
-                .inner
-                .lock()
-                .await
+                .read_inner()
                 .players
                 .get(target)
                 .map(|p| p.handle.clone())
@@ -620,9 +749,7 @@ impl LobbyManager {
             room.broadcast_chat(name, text).await;
         } else {
             let peers: Vec<ClientHandle> = self
-                .inner
-                .lock()
-                .await
+                .read_inner()
                 .players
                 .values()
                 .filter(|p| p.room_id.is_none())
@@ -637,7 +764,7 @@ impl LobbyManager {
     }
 
     async fn current_room_of(&self, name: &str) -> Option<Arc<Room>> {
-        let g = self.inner.lock().await;
+        let g = self.read_inner();
         let rid = g.players.get(name)?.room_id?;
         g.rooms.get(&rid).cloned()
     }
@@ -653,11 +780,11 @@ impl LobbyManager {
     // ------------------------------------------------------------------
 
     pub async fn set_locked(&self, locked: bool) {
-        self.inner.lock().await.locked = locked;
+        self.write_inner().locked = locked;
     }
 
     pub async fn kick_player(&self, name: &str, reason: &str) -> bool {
-        let target = self.inner.lock().await.players.get(name).map(|p| p.handle.clone());
+        let target = self.read_inner().players.get(name).map(|p| p.handle.clone());
         if let Some(h) = target {
             h.kick(reason);
             self.disconnect(h.conn_id).await;
@@ -669,9 +796,7 @@ impl LobbyManager {
 
     pub async fn kick_all(&self, reason: &str) {
         let handles: Vec<ClientHandle> = self
-            .inner
-            .lock()
-            .await
+            .read_inner()
             .players
             .values()
             .map(|p| p.handle.clone())
@@ -684,7 +809,7 @@ impl LobbyManager {
 
     pub async fn shutdown(&self) {
         self.set_locked(true).await;
-        let rooms: Vec<Arc<Room>> = self.inner.lock().await.rooms.values().cloned().collect();
+        let rooms: Vec<Arc<Room>> = self.read_inner().rooms.values().cloned().collect();
         for r in rooms {
             r.shutdown().await;
         }
@@ -714,7 +839,7 @@ impl LobbyManager {
 
         let mut sections = Vec::new();
         let (online, locked, logins, attempts) = {
-            let g = self.inner.lock().await;
+            let g = self.read_inner();
             (g.players.len(), g.locked, g.total_logins, g.total_attempts)
         };
 
@@ -772,7 +897,7 @@ impl LobbyManager {
         }
 
         if mode == "room" || mode == "all" {
-            let summaries = self.collect_room_summaries().await;
+            let summaries = self.collect_room_summaries();
             let mut lines = vec!["Rooms:".to_string()];
             for s in summaries {
                 let members: Vec<String> = s

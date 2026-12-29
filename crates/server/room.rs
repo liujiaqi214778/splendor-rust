@@ -3,7 +3,7 @@
 //! generation-guarded turn timers, and two-phase lock-free BotAgent dispatch.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use boardgame_engine::{ComputePool, DomainEvent, GameFactory, GameMatch, RuleError};
@@ -66,6 +66,27 @@ pub struct SpectatorSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LobbySeatBrief {
+    pub name: String,
+    pub is_bot: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_model: Option<String>,
+}
+
+/// Lean room summary for paginated lobby listings (omits `config_help`, `seats`, `spectators`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LobbyRoomSummary {
+    pub room_id: u32,
+    pub game: &'static str,
+    pub status: &'static str,
+    pub player_count: usize,
+    pub spectator_count: usize,
+    pub max_players: usize,
+    pub config: BTreeMap<String, Value>,
+    pub players: Vec<LobbySeatBrief>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RoomSummary {
     pub room_id: u32,
     pub game: &'static str,
@@ -79,6 +100,30 @@ pub struct RoomSummary {
     pub players: Vec<SeatSummary>,
     pub seats: Vec<SeatSlotSummary>,
     pub spectators: Vec<SpectatorSummary>,
+}
+
+impl RoomSummary {
+    /// Project into the compact lobby-list wire representation.
+    pub fn to_lobby_summary(&self) -> LobbyRoomSummary {
+        LobbyRoomSummary {
+            room_id: self.room_id,
+            game: self.game,
+            status: self.status,
+            player_count: self.player_count,
+            spectator_count: self.spectator_count,
+            max_players: self.max_players,
+            config: self.config.clone(),
+            players: self
+                .players
+                .iter()
+                .map(|p| LobbySeatBrief {
+                    name: p.name.clone(),
+                    is_bot: p.is_bot,
+                    bot_model: p.bot_model.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 // ======================================================================
@@ -169,6 +214,8 @@ struct RoomInner {
     timer_task: Option<JoinHandle<()>>,
     bot_gen: u64,
     bot_task: Option<JoinHandle<()>>,
+    retired: bool,
+    summary_cache: Arc<RwLock<Arc<RoomSummary>>>,
 }
 
 impl RoomInner {
@@ -252,6 +299,16 @@ impl RoomInner {
         serde_json::to_value(self.build_summary()).unwrap_or_else(|_| json!({}))
     }
 
+    /// Publish an immutable `Arc<RoomSummary>` snapshot for lock-free lobby reads.
+    fn sync_summary_cache(&self) {
+        let summary = Arc::new(self.build_summary());
+        let mut guard = self
+            .summary_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = summary;
+    }
+
     fn broadcast(&self, exclude_conn: Option<u64>, event: &str, data: Value) {
         let human_handles = self
             .seats
@@ -271,6 +328,7 @@ impl RoomInner {
     }
 
     fn broadcast_updated(&self, exclude_conn: Option<u64>, notice: impl Into<String>) -> Value {
+        self.sync_summary_cache();
         let summary = self.summary_json();
         self.broadcast(
             exclude_conn,
@@ -313,6 +371,7 @@ impl RoomInner {
         self.recent_events.clear();
         self.seats.fill(None);
         self.spectators.clear();
+        self.sync_summary_cache();
     }
 
     fn maybe_auto_start(&mut self, room: &Arc<Room>) {
@@ -343,6 +402,7 @@ impl RoomInner {
         for seat in self.seats.iter_mut().flatten() {
             seat.in_game = true;
         }
+        self.sync_summary_cache();
 
         let timeout = self.turn_timeout();
         info!(
@@ -569,6 +629,7 @@ pub struct Room {
     pub room_id: u32,
     game_name: &'static str,
     compute: ComputePool,
+    summary_cache: Arc<RwLock<Arc<RoomSummary>>>,
     inner: Mutex<RoomInner>,
 }
 
@@ -585,24 +646,46 @@ impl Room {
         let max_seats = factory.max_players();
         let game_name = factory.name();
 
+        let placeholder = Arc::new(RoomSummary {
+            room_id,
+            game: game_name,
+            status: RoomStatus::Waiting.as_str(),
+            player_count: 0,
+            spectator_count: 0,
+            min_players: factory.min_players(),
+            max_players: max_seats,
+            config: config.clone(),
+            config_help: BTreeMap::new(),
+            players: Vec::new(),
+            seats: Vec::new(),
+            spectators: Vec::new(),
+        });
+        let summary_cache = Arc::new(RwLock::new(placeholder));
+
+        let inner = RoomInner {
+            room_id,
+            factory,
+            config,
+            status: RoomStatus::Waiting,
+            seats: vec![None; max_seats],
+            spectators: Vec::new(),
+            active_match: None,
+            recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
+            timer_gen: 0,
+            timer_task: None,
+            bot_gen: 0,
+            bot_task: None,
+            retired: false,
+            summary_cache: summary_cache.clone(),
+        };
+        inner.sync_summary_cache();
+
         Arc::new(Self {
             room_id,
             game_name,
             compute,
-            inner: Mutex::new(RoomInner {
-                room_id,
-                factory,
-                config,
-                status: RoomStatus::Waiting,
-                seats: vec![None; max_seats],
-                spectators: Vec::new(),
-                active_match: None,
-                recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
-                timer_gen: 0,
-                timer_task: None,
-                bot_gen: 0,
-                bot_task: None,
-            }),
+            summary_cache,
+            inner: Mutex::new(inner),
         })
     }
 
@@ -610,12 +693,20 @@ impl Room {
         self.game_name
     }
 
+    /// Lock-free (relative to Room's async Mutex) cached snapshot for fast lobby listing.
+    pub fn summary_cached(&self) -> Arc<RoomSummary> {
+        self.summary_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub async fn summary_typed(&self) -> RoomSummary {
-        self.inner.lock().await.build_summary()
+        (*self.summary_cached()).clone()
     }
 
     pub async fn summary(&self) -> Value {
-        self.inner.lock().await.summary_json()
+        serde_json::to_value(self.summary_cached().as_ref()).unwrap_or_else(|_| json!({}))
     }
 
     pub async fn is_user_actively_playing(&self, name: &str) -> bool {
@@ -630,6 +721,9 @@ impl Room {
         handle: ClientHandle,
     ) -> RoomResult<(Value, Option<Value>)> {
         let mut g = self.inner.lock().await;
+        if g.retired {
+            return Err((ERR_NOT_FOUND, format!("Room #{} no longer exists", g.room_id)));
+        }
         let conn = handle.conn_id;
         if g.find_seat(&name).is_none() && g.find_spectator(&name).is_none() {
             g.spectators.push(Spectator {
@@ -807,8 +901,21 @@ impl Room {
         Ok((removed.name, summary))
     }
 
+    /// Atomically mark a dynamic room retired if it currently holds zero human players/spectators.
+    pub async fn retire_if_empty(&self) -> bool {
+        let mut g = self.inner.lock().await;
+        if !g.has_any_human() {
+            g.reset_empty();
+            g.retired = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Remove a human player (spectator or seated); auto-clears all bots when last human leaves.
-    pub async fn remove_player(self: &Arc<Self>, name: &str, reason: &str) {
+    /// Returns `true` if the room now has zero humans remaining.
+    pub async fn remove_player(self: &Arc<Self>, name: &str, reason: &str) -> bool {
         let mut g = self.inner.lock().await;
         let was_spectator = if let Some(sp) = g.find_spectator(name) {
             g.spectators.remove(sp);
@@ -817,26 +924,28 @@ impl Room {
             g.seats[seat] = None;
             false
         } else {
-            return;
+            return !g.has_any_human();
         };
 
         if !g.has_any_human() {
             g.reset_empty();
-            return;
+            return true;
         }
         if was_spectator {
             g.broadcast_updated(None, format!("{name} (spectator) {reason} Room #{}.", g.room_id));
-            return;
+            return false;
         }
         if g.status == RoomStatus::Playing {
             g.cancel_bot();
             if let Some(events) = g.active_match.as_mut().map(|m| m.remove_player(name)) {
                 g.after_match_step(self, events);
             }
+            g.sync_summary_cache();
         } else {
             g.broadcast_updated(None, format!("{name} {reason} Room #{}.", g.room_id));
             g.maybe_auto_start(self);
         }
+        !g.has_any_human()
     }
 
     pub async fn update_config(

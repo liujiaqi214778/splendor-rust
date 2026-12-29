@@ -81,11 +81,23 @@ def format_room_config(config: Dict[str, Any]) -> str:
 def render_lobby_overview(lobby: Dict[str, Any], viewer_name: str, width: int = 88) -> str:
     players = lobby.get("players") or []
     rooms = lobby.get("rooms") or []
+    total_players = int(lobby.get("total_players") or len(players))
+    total_rooms = int(lobby.get("total_rooms") or len(rooms))
+    players_hdr = (
+        f"Online Players ({len(players)}/{total_players}):"
+        if total_players > len(players)
+        else f"Online Players ({len(players)}):"
+    )
+    rooms_hdr = (
+        f"Game Rooms ({len(rooms)}/{total_rooms}):"
+        if total_rooms > len(rooms)
+        else f"Game Rooms ({len(rooms)}):"
+    )
     lines = [
         box_divider(width, "="),
         box_line(f"ONLINE BOARD GAME LOBBY  |  Logged in as: {viewer_name}", width),
         box_divider(width, "-"),
-        box_line(f"Online Players ({len(players)}):", width),
+        box_line(players_hdr, width),
     ]
 
     if not players:
@@ -107,7 +119,7 @@ def render_lobby_overview(lobby: Dict[str, Any], viewer_name: str, width: int = 
             lines.append(box_line("  ".join(cells[i : i + 2]), width))
 
     lines.append(box_divider(width, "-"))
-    lines.append(box_line(f"Game Rooms ({len(rooms)}):", width))
+    lines.append(box_line(rooms_hdr, width))
     if not rooms:
         lines.append(box_line("  (no rooms available - use 'create' to open one)", width))
     else:

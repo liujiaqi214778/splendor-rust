@@ -57,12 +57,24 @@ pub fn render_lobby(lobby: &Value, viewer: &str) -> String {
     let w = 88;
     let players = json_slice(&lobby["players"]);
     let rooms = json_slice(&lobby["rooms"]);
+    let total_players = lobby["total_players"].as_u64().unwrap_or(players.len() as u64);
+    let total_rooms = lobby["total_rooms"].as_u64().unwrap_or(rooms.len() as u64);
+    let players_hdr = if total_players > players.len() as u64 {
+        format!("Online Players ({}/{total_players}):", players.len())
+    } else {
+        format!("Online Players ({}):", players.len())
+    };
+    let rooms_hdr = if total_rooms > rooms.len() as u64 {
+        format!("Game Rooms ({}/{total_rooms}):", rooms.len())
+    } else {
+        format!("Game Rooms ({}):", rooms.len())
+    };
 
     let mut lines = vec![
         box_divider(w, '='),
         box_line(&format!("ONLINE BOARD GAME LOBBY (Rust CLI)  |  Logged in as: {viewer}"), w),
         box_divider(w, '-'),
-        box_line(&format!("Online Players ({}):", players.len()), w),
+        box_line(&players_hdr, w),
     ];
 
     if players.is_empty() {
@@ -85,7 +97,7 @@ pub fn render_lobby(lobby: &Value, viewer: &str) -> String {
     }
 
     lines.push(box_divider(w, '-'));
-    lines.push(box_line(&format!("Game Rooms ({}):", rooms.len()), w));
+    lines.push(box_line(&rooms_hdr, w));
     if rooms.is_empty() {
         lines.push(box_line("  (no rooms available - use 'create' to open one)", w));
     } else {
