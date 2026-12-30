@@ -1,6 +1,6 @@
 //! Facade re-exporting Splendor AI encoding (`encoding.rs`) and built-in bots (`bots.rs`).
 
-pub use boardgame_engine::{LeafValue, MctsConfig, relative_seat_values};
+pub use boardgame_engine::{LeafValue, relative_seat_values};
 pub use crate::bots::*;
 pub use crate::encoding::*;
 
@@ -13,7 +13,7 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     use super::*;
-    use boardgame_engine::{GameMatch, run_determinized_mcts};
+    use boardgame_engine::{GameMatch, GumbelConfig, MAX_SEATS, run_determinized_gumbel_mcts};
     use crate::SplendorMatch;
     use crate::models::{Card, MAX_TOKENS, NUM_COLORS, SplendorState, TurnPhase};
 
@@ -159,13 +159,13 @@ mod tests {
         m.state.player_mut(&actor).unwrap().gems = [2, 2, 2, 2, 1];
 
         let mut rng = StdRng::seed_from_u64(11);
-        let cfg = MctsConfig { num_simulations: 24, num_determinizations: 2, ..MctsConfig::default() };
+        let cfg = GumbelConfig { num_sims: 24, max_considered: 6, add_gumbel: false, ..GumbelConfig::default() };
         let mask = legal_action_mask(&m.state, &actor);
         assert!((ACTION_TAKE_2_SAME_START..ACTION_TAKE_1_START).all(|a| !mask[a]));
         assert!((ACTION_TAKE_1_START..ACTION_PASS).any(|a| mask[a]));
 
-        let chosen = run_determinized_mcts(&m.state, &cfg, &mut rng, |_obs, _mask| {
-            (vec![0.0f32; ACTION_DIM], LeafValue::Scalar(0.0))
+        let chosen = run_determinized_gumbel_mcts(&m.state, cfg, 2, &mut rng, |_obs, bsz| {
+            (vec![0.0f32; bsz * ACTION_DIM], vec![0.0f32; bsz * MAX_SEATS])
         });
         assert!(mask[chosen]);
         apply_action_id(&mut m.state, chosen).unwrap();
@@ -194,9 +194,13 @@ mod tests {
         let actor = fresh.state.current_player_id().unwrap().to_string();
         let mask = legal_action_mask(&fresh.state, &actor);
         let mut rng = StdRng::seed_from_u64(5);
-        let cfg = MctsConfig { num_simulations: 20, num_determinizations: 2, ..MctsConfig::default() };
-        let chosen = run_determinized_mcts(&fresh.state, &cfg, &mut rng, |_, _| {
-            (vec![0.0f32; ACTION_DIM], LeafValue::PerSeat(vec![0.4, -0.1, -0.15, -0.15]))
+        let cfg = GumbelConfig { num_sims: 20, max_considered: 6, add_gumbel: false, ..GumbelConfig::default() };
+        let chosen = run_determinized_gumbel_mcts(&fresh.state, cfg, 2, &mut rng, |_obs, bsz| {
+            let mut vals = Vec::with_capacity(bsz * MAX_SEATS);
+            for _ in 0..bsz {
+                vals.extend_from_slice(&[0.4, -0.1, -0.15, -0.15]);
+            }
+            (vec![0.0f32; bsz * ACTION_DIM], vals)
         });
         assert!(mask[chosen]);
     }

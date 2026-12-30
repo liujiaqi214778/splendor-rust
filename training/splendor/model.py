@@ -15,7 +15,7 @@ Exports strictly using standard ONNX opset-17 primitives for pure-Rust `tract-on
 from __future__ import annotations
 
 import math
-import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Tuple
@@ -24,13 +24,24 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_TRAINING_ROOT = str(Path(__file__).resolve().parent.parent)
+if _TRAINING_ROOT not in sys.path:
+    sys.path.insert(0, _TRAINING_ROOT)
+
+from common import (  # noqa: E402
+    detect_hardware_profile as _detect_hardware_profile,
+    format_param_size,
+    resolve_run_dir as _resolve_run_dir,
+    select_device,
+)
+
 OBS_DIM = 541
 ACTION_DIM = 72
 AUX_DIM = 2  # [final_score_margin_norm, remaining_turns_norm]
 MAX_PLAYERS = 4
 VALUE_DIM = MAX_PLAYERS
 
-# Canonical 541-dim observation offsets (mirrors `crates/engine/src/splendor/ai.rs`)
+# Canonical 541-dim observation offsets (mirrors `crates/games/splendor/encoding.rs`)
 SL_GLOB = slice(0, 22)
 SL_BOARD = slice(22, 238)       # 12 x 18
 SL_NOBLES = slice(238, 278)     # 5 x 8
@@ -370,33 +381,8 @@ def load_checkpoint(path: str | Path, device: torch.device) -> Tuple[SplendorTra
     return model, ckpt
 
 
-def select_device(preferred: str = "auto") -> torch.device:
-    if preferred != "auto":
-        return torch.device(preferred)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
-
-
 def detect_hardware_profile(preferred: str = "auto") -> str:
-    if preferred != "auto":
-        return preferred
-    if torch.cuda.is_available():
-        return "3m"
-    return "1m"
-
-
-def format_param_size(num_params: int) -> str:
-    """Format parameter count as integer + unit (e.g., 964k, 3m, 8b)."""
-    if num_params >= 1_000_000_000:
-        return f"{round(num_params / 1_000_000_000)}b"
-    if num_params >= 1_000_000:
-        return f"{round(num_params / 1_000_000)}m"
-    if num_params >= 1_000:
-        return f"{round(num_params / 1_000)}k"
-    return str(num_params)
+    return _detect_hardware_profile(preferred, MODEL_PRESETS)
 
 
 def default_onnx_filename(num_players: int, num_params: int) -> str:
@@ -408,40 +394,6 @@ def resolve_run_dir(
     num_players: int,
     resume: str | int | None = None,
 ) -> tuple[Path, int, bool]:
-    """Resolve `checkpoints/az_p{N}_{id}` directory.
-
-    - `resume=None`: creates next sequential run id (`max_existing + 1`, starting at 1).
-    - `resume="latest"` (i.e. `--resume` with no id): picks highest existing id.
-    - `resume=<int>` (e.g. `--resume 2`): picks `az_p{N}_2`.
-    Returns `(run_dir, run_id, is_resuming)`.
-    """
-    root = Path(checkpoints_root)
-    prefix = f"az_p{num_players}_"
-    pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
-    existing_ids: list[int] = []
-    if root.is_dir():
-        for child in root.iterdir():
-            if child.is_dir():
-                m = pat.match(child.name)
-                if m:
-                    existing_ids.append(int(m.group(1)))
-    existing_ids.sort()
-
-    if resume is None:
-        next_id = (existing_ids[-1] + 1) if existing_ids else 1
-        return root / f"{prefix}{next_id}", next_id, False
-
-    if str(resume).lower() in ("latest", "true"):
-        if not existing_ids:
-            return root / f"{prefix}1", 1, False
-        latest_id = existing_ids[-1]
-        return root / f"{prefix}{latest_id}", latest_id, True
-
-    try:
-        target_id = int(resume)
-    except ValueError as exc:
-        raise ValueError(f"--resume expects an integer run id or no value (got '{resume}')") from exc
-    if target_id < 1:
-        raise ValueError(f"--resume run id must be >= 1 (got {target_id})")
-    return root / f"{prefix}{target_id}", target_id, True
+    """Resolve `checkpoints/az_p{N}_{id}` directory."""
+    return _resolve_run_dir(checkpoints_root, f"az_p{num_players}_", resume)
 

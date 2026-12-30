@@ -39,7 +39,7 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104
 ```
 
-Auto-discovers built-in `heuristic`, local `models/*.onnx` neural bots (`splendor_ppo_2`, `splendor_ppo_4`), and any running local Ollama models.
+Auto-discovers built-in `heuristic`, local `models/<game>/*.onnx` neural bots (`splendor_ppo_2`, `splendor_ppo_4`, `splendor_az_*`), and any running local Ollama models.
 
 ### 2. Connect a Client
 
@@ -68,7 +68,7 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob
 
 ## ONNX Model Zoo
 
-Pre-trained Splendor ONNX weights are hosted on Hugging Face: **[liujiaqi0724/splendor-models](https://huggingface.co/liujiaqi0724/splendor-models)** (metadata tracked in [`models/meta/`](models/meta/)).
+Pre-trained Splendor ONNX weights are hosted on Hugging Face: **[liujiaqi0724/splendor-models](https://huggingface.co/liujiaqi0724/splendor-models)** (metadata & SHA-256 checksums tracked alongside weights under [`models/splendor/`](models/splendor/)).
 
 | Model | Game / Mode | Params | Size | Eval (`vs Strong1Ply` / Elo) |
 |---|---|---:|---:|---|
@@ -79,11 +79,12 @@ Pre-trained Splendor ONNX weights are hosted on Hugging Face: **[liujiaqi0724/sp
 | `splendor_ppo_2` / `splendor_ppo_4` | Splendor 2P / 4P · Legacy PPO | 0.82M | 3.2 MB | 73.5% / 72.5% |
 
 ```bash
-# Download all pre-trained models into models/ (zero extra deps, Python stdlib only):
+# Download & verify all pre-trained models into models/<game>/ (zero extra deps, Python stdlib only):
 python3 models/download.py
 
-# Or list / download specific models (set HF_ENDPOINT=https://hf-mirror.com if needed):
+# Or list / verify checksums / download specific models or games (set HF_ENDPOINT=https://hf-mirror.com if needed):
 python3 models/download.py --list
+python3 models/download.py --verify
 python3 models/download.py splendor_az_p2_8m_3h
 ```
 

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use boardgame_engine::{ComputePool, GameRegistry};
+use boardgame_engine::GameRegistry;
 use boardgame_holdem::HoldemFactory;
 use boardgame_splendor::SplendorFactory;
 use boardgame_protocol::{
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tracing::info;
 
 use crate::bot::BotCatalog;
+use crate::compute::ComputePool;
 use crate::room::{LobbyRoomSummary, Room, RoomResult, RoomSummary};
 use crate::session::ClientHandle;
 
@@ -108,7 +109,9 @@ impl LobbyManager {
             }
         }
 
-        let bot_catalog = bot_catalog.with_compute_pool(compute.clone());
+        let bot_catalog = bot_catalog
+            .with_compute_pool(compute.clone())
+            .with_registry(registry.clone());
 
         Arc::new(Self {
             max_players,

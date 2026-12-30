@@ -10,7 +10,7 @@ for pure-Rust `tract-onnx` mixed-strategy policy sampling (`inference_mode: "pol
 
 from __future__ import annotations
 
-import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Tuple
@@ -18,6 +18,17 @@ from typing import Any, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+_TRAINING_ROOT = str(Path(__file__).resolve().parent.parent)
+if _TRAINING_ROOT not in sys.path:
+    sys.path.insert(0, _TRAINING_ROOT)
+
+from common import (  # noqa: E402
+    detect_hardware_profile as _detect_hardware_profile,
+    format_param_size,
+    resolve_run_dir as _resolve_run_dir,
+    select_device,
+)
 
 OBS_DIM = 279
 ACTION_DIM = 8
@@ -167,14 +178,6 @@ def load_checkpoint(path: str | Path, device: torch.device) -> Tuple[HoldemNet, 
     return model, ckpt
 
 
-def format_param_size(num_params: int) -> str:
-    if num_params >= 1_000_000_000:
-        return f"{round(num_params / 1e9)}b"
-    if num_params >= 1_000_000:
-        return f"{round(num_params / 1e6)}m"
-    return f"{max(1, round(num_params / 1e3))}k"
-
-
 def default_onnx_filename(num_players: int, num_params: int) -> str:
     return f"holdem_rnad_p{num_players}_{format_param_size(num_params)}.onnx"
 
@@ -184,49 +187,13 @@ def resolve_run_dir(
     num_players: int,
     resume: str | None = None,
 ) -> Tuple[Path, int, bool]:
-    root = Path(checkpoints_root)
-    prefix = f"rnad_p{num_players}_"
-    pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
-
-    existing_ids: list[int] = []
-    if root.is_dir():
-        for entry in root.iterdir():
-            if entry.is_dir():
-                m = pat.match(entry.name)
-                if m:
-                    existing_ids.append(int(m.group(1)))
-    existing_ids.sort()
-
-    if resume is None:
-        next_id = (existing_ids[-1] + 1) if existing_ids else 1
-        return root / f"{prefix}{next_id}", next_id, False
-
-    if resume == "latest":
-        if not existing_ids:
-            raise FileNotFoundError(f"No checkpoints found matching {root / f'{prefix}<id>'}")
-        rid = existing_ids[-1]
-        return root / f"{prefix}{rid}", rid, True
-
-    try:
-        rid = int(resume)
-    except ValueError as exc:
-        raise ValueError(f"--resume expects an integer run id or 'latest', got {resume!r}") from exc
-    return root / f"{prefix}{rid}", rid, True
-
-
-def select_device(preferred: str = "auto") -> torch.device:
-    if preferred != "auto":
-        return torch.device(preferred)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+    return _resolve_run_dir(
+        checkpoints_root,
+        f"rnad_p{num_players}_",
+        resume,
+        require_existing_on_latest=True,
+    )
 
 
 def detect_hardware_profile(requested: str = "auto") -> str:
-    if requested != "auto":
-        if requested not in MODEL_PRESETS:
-            raise ValueError(f"Unknown profile '{requested}' (expected: auto, 1m, 3m, 8m)")
-        return requested
-    return "3m" if torch.cuda.is_available() else "1m"
+    return _detect_hardware_profile(requested, MODEL_PRESETS)

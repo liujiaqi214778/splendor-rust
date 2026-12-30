@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime};
 
 use boardgame_engine::mcts::softmax_slice;
 use boardgame_engine::{
-    ComputePool, GumbelConfig, LeafValue, LegalAction, MAX_SEATS, NeuralState,
+    GameRegistry, GumbelConfig, LeafValue, LegalAction, MAX_SEATS, NeuralState,
     run_determinized_gumbel_mcts,
 };
+use crate::compute::ComputePool;
 use futures::future::BoxFuture;
 use rand::{Rng, SeedableRng};
 use rand::rngs::StdRng;
@@ -826,15 +827,7 @@ impl BotAgent for OnnxMctsBot {
 }
 
 fn read_onnx_meta(onnx_path: &Path) -> OnnxModelMeta {
-    // Prefer `models/meta/<stem>.meta.json`; fall back to sibling `<stem>.meta.json`.
-    if let (Some(parent), Some(stem)) = (onnx_path.parent(), onnx_path.file_stem().and_then(|s| s.to_str())) {
-        let meta_sub = parent.join("meta").join(format!("{stem}.meta.json"));
-        if let Ok(raw) = std::fs::read_to_string(&meta_sub)
-            && let Ok(parsed) = serde_json::from_str(&raw)
-        {
-            return parsed;
-        }
-    }
+    // Sibling `<stem>.meta.json` alongside `<stem>.onnx` inside `models/<game>/`.
     std::fs::read_to_string(onnx_path.with_extension("meta.json"))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -945,11 +938,7 @@ fn read_onnx_fingerprint(onnx_path: &Path) -> OnnxFileFingerprint {
         len: 0,
         modified: None,
     });
-    let meta = onnx_path
-        .parent()
-        .zip(onnx_path.file_stem().and_then(|s| s.to_str()))
-        .and_then(|(parent, stem)| read_file_stamp(&parent.join("meta").join(format!("{stem}.meta.json"))))
-        .or_else(|| read_file_stamp(&onnx_path.with_extension("meta.json")));
+    let meta = read_file_stamp(&onnx_path.with_extension("meta.json"));
     OnnxFileFingerprint { onnx, meta }
 }
 
@@ -969,49 +958,85 @@ struct CachedOllamaTags {
     admin_notice: Option<String>,
 }
 
-fn infer_onnx_game_with_meta(stem: &str, meta: &OnnxModelMeta) -> Option<String> {
+fn resolve_game_from_meta_or_dir(
+    meta: &OnnxModelMeta,
+    subdir_name: Option<&str>,
+    registry: Option<&GameRegistry>,
+) -> Option<String> {
     if let Some(g) = meta
         .game
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(g.to_string());
+        return Some(
+            registry
+                .and_then(|reg| reg.get(g).ok().map(|f| f.name().to_string()))
+                .unwrap_or_else(|| g.to_string()),
+        );
     }
-    let low = stem.to_lowercase();
-    if low.starts_with("splendor") {
-        Some("Splendor".to_string())
-    } else if low.starts_with("holdem") || low.starts_with("poker") || low.starts_with("texasholdem") {
-        Some("TexasHoldem".to_string())
-    } else {
-        None
-    }
+    subdir_name.map(|dir| {
+        registry
+            .and_then(|reg| reg.get(dir).ok().map(|f| f.name().to_string()))
+            .unwrap_or_else(|| dir.to_string())
+    })
 }
 
-fn scan_onnx_dir_blocking(models_dir: &Path, mcts_sims: usize) -> Vec<DiscoveredOnnx> {
+fn collect_onnx_paths(models_dir: &Path) -> Vec<(PathBuf, Option<String>)> {
     let Ok(entries) = std::fs::read_dir(models_dir) else {
         return Vec::new();
     };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
-        })
-        .collect();
-    paths.sort();
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let dir_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('.'))
+                .map(str::to_string);
+            if let Some(subdir) = dir_name
+                && let Ok(sub_entries) = std::fs::read_dir(&path)
+            {
+                for sub in sub_entries.flatten() {
+                    let sp = sub.path();
+                    if sp.is_file()
+                        && sp
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+                    {
+                        found.push((sp, Some(subdir.clone())));
+                    }
+                }
+            }
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+        {
+            found.push((path, None));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
 
-    paths
+fn scan_onnx_dir_blocking(
+    models_dir: &Path,
+    mcts_sims: usize,
+    registry: Option<&GameRegistry>,
+) -> Vec<DiscoveredOnnx> {
+    collect_onnx_paths(models_dir)
         .into_iter()
-        .filter_map(|p| {
+        .filter_map(|(p, subdir)| {
             let stem = p.file_stem()?.to_str()?.trim().to_string();
             (!stem.is_empty()).then(|| {
                 let meta = read_onnx_meta(&p);
                 let description = format_onnx_description_with_meta(&p, &meta, mcts_sims);
-                let game = infer_onnx_game_with_meta(&stem, &meta);
+                let game = resolve_game_from_meta_or_dir(&meta, subdir.as_deref(), registry);
                 let fingerprint = read_onnx_fingerprint(&p);
                 DiscoveredOnnx {
                     stem,
@@ -1025,12 +1050,11 @@ fn scan_onnx_dir_blocking(models_dir: &Path, mcts_sims: usize) -> Vec<Discovered
         .collect()
 }
 
-fn heuristic_entry(game_filter: Option<&str>) -> BotCatalogEntry {
+fn heuristic_entry(game_filter: Option<&str>, registry: Option<&GameRegistry>) -> BotCatalogEntry {
     let heur_desc = match game_filter {
-        Some(g) if g.eq_ignore_ascii_case("TexasHoldem") => {
-            "Built-in Hold'em heuristic bot (preflop + equity/pot-odds)".to_string()
-        }
-        Some(g) => format!("Built-in fast rule-based bot ({g})"),
+        Some(g) => registry
+            .and_then(|reg| reg.heuristic_description(g))
+            .unwrap_or_else(|| format!("Built-in fast rule-based bot ({g})")),
         None => "Built-in fast rule-based bot".to_string(),
     };
     BotCatalogEntry {
@@ -1053,6 +1077,7 @@ pub struct BotCatalog {
     models_dir: PathBuf,
     mcts_sims: usize,
     compute: Option<ComputePool>,
+    registry: Option<GameRegistry>,
     onnx_cache: Arc<std::sync::Mutex<HashMap<PathBuf, OnnxCacheEntry>>>,
     onnx_scan_cache: Arc<Mutex<Option<Vec<DiscoveredOnnx>>>>,
     ollama_tags_cache: Arc<Mutex<Option<CachedOllamaTags>>>,
@@ -1071,6 +1096,7 @@ impl BotCatalog {
             models_dir: PathBuf::from("models"),
             mcts_sims: 64,
             compute: None,
+            registry: None,
             onnx_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             onnx_scan_cache: Arc::new(Mutex::new(None)),
             ollama_tags_cache: Arc::new(Mutex::new(None)),
@@ -1086,6 +1112,12 @@ impl BotCatalog {
     /// Attach a dedicated `ComputePool` for offloading ONNX graph loading & optimization.
     pub fn with_compute_pool(mut self, compute: ComputePool) -> Self {
         self.compute = Some(compute);
+        self
+    }
+
+    /// Attach the server's `GameRegistry` for game-agnostic ONNX prefix resolution and descriptions.
+    pub fn with_registry(mut self, registry: GameRegistry) -> Self {
+        self.registry = Some(registry);
         self
     }
 
@@ -1105,9 +1137,12 @@ impl BotCatalog {
         }
         let dir = self.models_dir.clone();
         let sims = self.mcts_sims;
-        let models = tokio::task::spawn_blocking(move || scan_onnx_dir_blocking(&dir, sims))
-            .await
-            .unwrap_or_default();
+        let registry = self.registry.clone();
+        let models = tokio::task::spawn_blocking(move || {
+            scan_onnx_dir_blocking(&dir, sims, registry.as_ref())
+        })
+        .await
+        .unwrap_or_default();
 
         // Invalidate any cached ONNX plans whose file was removed or modified on disk.
         // Active matches holding an existing `Arc<OnnxMctsBot>` finish safely and drop v1 when done.
@@ -1202,7 +1237,7 @@ impl BotCatalog {
         game_filter: Option<&str>,
         force_refresh: bool,
     ) -> BotCatalogSnapshot {
-        let mut bots = vec![heuristic_entry(game_filter)];
+        let mut bots = vec![heuristic_entry(game_filter, self.registry.as_ref())];
 
         let (onnx_models, ollama_tags) = tokio::join!(
             self.discover_onnx_models(force_refresh),
@@ -1325,7 +1360,10 @@ impl BotCatalog {
 
         // Zero-IO fast path for the built-in heuristic bot (id=0)
         if query == "0" || query.eq_ignore_ascii_case("heuristic") {
-            return Ok((heuristic_entry(game_filter), Arc::new(HeuristicBot)));
+            return Ok((
+                heuristic_entry(game_filter, self.registry.as_ref()),
+                Arc::new(HeuristicBot),
+            ));
         }
 
         let snap = self.list_available_for_game(game_filter).await;
@@ -1473,7 +1511,7 @@ mod onnx_tests {
             assert!(resolved.is_file(), "TEST_ONNX_MODEL='{raw}' not found");
             resolved
         } else {
-            let models_dir = workspace_root.join("models");
+            let models_dir = workspace_root.join("models").join("splendor");
             let mut found = None;
             if let Ok(entries) = std::fs::read_dir(&models_dir) {
                 let mut onnx_files: Vec<PathBuf> = entries

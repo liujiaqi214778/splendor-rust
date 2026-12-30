@@ -157,6 +157,11 @@ pub trait GameFactory: Send + Sync {
         BTreeMap::new()
     }
 
+    /// Human-readable description for this game's built-in heuristic bot (`id=0`).
+    fn heuristic_bot_description(&self) -> String {
+        format!("Built-in fast rule-based bot ({})", self.name())
+    }
+
     fn parse_config_option(
         &self,
         key: &str,

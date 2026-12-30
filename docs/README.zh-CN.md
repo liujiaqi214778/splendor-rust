@@ -33,7 +33,7 @@
 
 ## ONNX 模型库（Model Zoo）
 
-预训练 Splendor ONNX 权重托管在 Hugging Face：**[liujiaqi0724/splendor-models](https://huggingface.co/liujiaqi0724/splendor-models)**（元数据保留在 [`models/meta/`](../models/meta/)）。
+预训练 Splendor ONNX 权重托管在 Hugging Face：**[liujiaqi0724/splendor-models](https://huggingface.co/liujiaqi0724/splendor-models)**（元数据与 SHA-256 校验信息保存在 [`models/splendor/`](../models/splendor/)）。
 
 | 模型 | 游戏 / 算法 | 参数量 | 体积 | 基准表现（`vs Strong1Ply` / Elo） |
 |---|---|---:|---:|---|
@@ -62,7 +62,7 @@ python3 models/download.py splendor_az_p2_8m_3h
 cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104
 ```
 
-启动时自动发现内置 `heuristic`、`models/*.onnx` 本地神经网络模型（`splendor_ppo_2`、`splendor_ppo_4`）及运行中的本地 Ollama 模型。
+启动时自动发现内置 `heuristic`、`models/<game>/*.onnx` 本地神经网络模型（`splendor_ppo_2`、`splendor_ppo_4`、`splendor_az_*`）及运行中的本地 Ollama 模型。
 
 ### 2. 启动客户端
 

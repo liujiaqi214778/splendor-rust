@@ -13,13 +13,10 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
-import contextlib
 import copy
 import json
 import math
 import os
-import shutil
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -30,6 +27,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_TRAINING_ROOT = str(Path(__file__).resolve().parent.parent)
+if _TRAINING_ROOT not in sys.path:
+    sys.path.insert(0, _TRAINING_ROOT)
+
+from common import (  # noqa: E402
+    REPO_ROOT,
+    build_rust_engine,
+    env_float as _env_float,
+    env_int as _env_int,
+    env_resume as _env_resume,
+    infer_autocast as _infer_autocast,
+    train_autocast as _train_autocast,
+)
 from export_onnx import export_to_onnx
 from model import (
     ACTION_DIM,
@@ -44,7 +54,6 @@ from model import (
 )
 
 TRAIN_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TRAIN_DIR.parent.parent
 REWARD_SCALE_BB = 10.0  # Normalize chip EV (in BB) for stable value/advantage gradients
 
 
@@ -117,41 +126,8 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
 }
 
 
-def _infer_autocast(device: torch.device):
-    if device.type == "cuda":
-        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-    if device.type == "mps":
-        return torch.autocast(device_type="mps", dtype=torch.float16)
-    return contextlib.nullcontext()
-
-
-def _train_autocast(device: torch.device):
-    if device.type == "cuda":
-        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-    return contextlib.nullcontext()
-
-
 def _build_rust_engine() -> None:
-    manifest = REPO_ROOT / "crates" / "engine-py" / "Cargo.toml"
-    env = os.environ.copy()
-    cargo_bin = str(Path.home() / ".cargo" / "bin")
-    if cargo_bin not in env.get("PATH", ""):
-        env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
-
-    maturin_exe = shutil.which("maturin", path=env.get("PATH"))
-    if not maturin_exe:
-        venv_bin = Path(sys.executable).resolve().parent
-        for cand in ("maturin", "maturin.exe"):
-            p = venv_bin / cand
-            if p.exists():
-                maturin_exe = str(p)
-                break
-    cmd = (
-        [maturin_exe, "develop", "--release", "--manifest-path", str(manifest)]
-        if maturin_exe
-        else [sys.executable, "-m", "maturin", "develop", "--release", "--manifest-path", str(manifest)]
-    )
-    subprocess.run(cmd, cwd=str(TRAIN_DIR), env=env, check=True)
+    build_rust_engine(TRAIN_DIR)
 
 
 def _compute_rnad_vtrace_targets(
@@ -272,7 +248,7 @@ def run_train(
         out_dir, run_id, is_resuming = resolve_run_dir(TRAIN_DIR / "checkpoints", num_players, resume)
 
     preview_params = HoldemNet.from_preset(prof.model_preset).count_parameters()
-    onnx_path = Path(onnx_output or (REPO_ROOT / "models" / default_onnx_filename(num_players, preview_params)))
+    onnx_path = Path(onnx_output or (REPO_ROOT / "models" / "holdem" / default_onnx_filename(num_players, preview_params)))
 
     budget_tag = f" (hours={hours})" if hours is not None else f" (hours={prof.default_hours})"
     if max_iters is not None:
@@ -355,7 +331,7 @@ def run_train(
         reg_model = copy.deepcopy(model).eval()
         optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-4)
 
-    onnx_path = Path(onnx_output or (REPO_ROOT / "models" / default_onnx_filename(num_players, model.count_parameters())))
+    onnx_path = Path(onnx_output or (REPO_ROOT / "models" / "holdem" / default_onnx_filename(num_players, model.count_parameters())))
 
     # CUDA-only torch.compile(reduce-overhead); MPS/CPU remain eager.
     infer_model: nn.Module = model
@@ -690,23 +666,6 @@ def run_train(
         run_benchmark(best_path, num_players=num_players, deals=bench_deals, device_str=device_str)
 
     return best_path
-
-
-def _env_int(name: str) -> int | None:
-    raw = os.environ.get(name, "").strip()
-    return int(raw) if raw else None
-
-
-def _env_float(name: str) -> float | None:
-    raw = os.environ.get(name, "").strip()
-    return float(raw) if raw else None
-
-
-def _env_resume() -> str | None:
-    raw = os.environ.get("RESUME", "").strip()
-    if not raw or raw == "0":
-        return None
-    return "latest" if raw.lower() in ("latest", "true") else raw
 
 
 def main() -> None:

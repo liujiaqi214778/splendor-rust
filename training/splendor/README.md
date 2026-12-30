@@ -14,7 +14,7 @@ Zero BC warm-start, zero teacher bots, zero hand-crafted reward shaping.
 | **Batched Gumbel MCTS** | `crates/engine/{gumbel_mcts,training}.rs` | Game-agnostic Rayon-parallel Determinized Gumbel AlphaZero (Sequential Halving + completed-Q `v_mix`), exposed via thin PyO3 glue (`crates/engine-py`). |
 | **Entity Transformer** | `training/splendor/model.py` | 39 entity tokens (global, 12 board + 3 reserved cards, 5 nobles, self, 3 opponents + 9 opp-reserved, 5 colors) -> Pre-Norm Transformer + SwiGLU -> action-aligned heads + 4-seat value + game-end aux. Pure ONNX opset-17. |
 | **End-to-End Trainer** | `training/splendor/train.py` | Builds Rust PyO3 engine -> pure from-scratch self-play -> Replay Buffer -> supervised Transformer update -> milestone checkpoints, auto ONNX export & 4-layer benchmark. |
-| **Serving MCTS** | `crates/engine/mcts.rs` & `crates/server/bot.rs` | Pure-Rust `tract-onnx` + Rayon-parallel multi-world Determinized PUCT MCTS. |
+| **Serving MCTS** | `crates/engine/gumbel_mcts.rs` & `crates/server/bot.rs` | Pure-Rust `tract-onnx` + Batched Determinized 2022 Gumbel AlphaZero MCTS. |
 
 ---
 
@@ -22,9 +22,9 @@ Zero BC warm-start, zero teacher bots, zero hand-crafted reward shaping.
 
 | Profile | Architecture | Params / ONNX | Envs × Sims | Buffer | Default Budget | ONNX Output (2P example) |
 |---|---|---|---:|---:|---:|---|
-| **`1m`** | `d=128, L=4, H=4, ffn=352` | 964k (~3.7 MB) | `128 × 24` | 300K | **2h** | `models/splendor_az_p2_964k.onnx` |
-| **`3m`** | `d=192, L=6, H=6, ffn=512` | 3.0M (~11.6 MB) | `512 × 64` | 1.0M | **24h** | `models/splendor_az_p2_3m.onnx` |
-| **`8m`** | `d=256, L=9, H=8, ffn=768` | 8.1M (~31.4 MB) | `512 × 64` | 1.5M | **24h** | `models/splendor_az_p2_8m.onnx` |
+| **`1m`** | `d=128, L=4, H=4, ffn=352` | 964k (~3.7 MB) | `256 (2×128) × 24` | 300K | **2h** | `models/splendor_az_p2_964k.onnx` |
+| **`3m`** | `d=192, L=6, H=6, ffn=512` | 3.0M (~11.6 MB) | `1024 (2×512) × 64` | 1.0M | **24h** | `models/splendor_az_p2_3m.onnx` |
+| **`8m`** | `d=256, L=9, H=8, ffn=768` | 8.27M (~31.4 MB) | `1024 (2×512) × 64` | 1.5M | **24h** | `models/splendor_az_p2_8m.onnx` |
 
 - **Checkpoints**: auto-incremented per run as `checkpoints/az_p{N}_{id}/` (e.g., `checkpoints/az_p2_1/`, `checkpoints/az_p2_2/`).
 - **ONNX**: named `models/splendor_az_p{N}_{param_size}.onnx` (overwritten in place per player count & parameter size).

@@ -15,12 +15,12 @@ Follow these rules whenever adding a new board game or refactoring engine/client
 ## 1. Workspace Layout & Core Invariants
 
 - **Flat Crate Layout (No `src/` subdirs)**: All Rust crates place source files directly in the crate root (`lib.rs` / `main.rs` via `Cargo.toml`).
-  - `crates/engine/`: 100% game-agnostic traits & engines (`base.rs`, `registry.rs`, `compute.rs`, `gumbel_mcts.rs`, `mcts.rs`, `training.rs`, `rnad.rs`).
+  - `crates/engine/`: 100% pure synchronous game-agnostic traits & engines (`base.rs`, `registry.rs`, `gumbel_mcts.rs`, `mcts.rs`, `training.rs`, `rnad.rs`, zero `tokio`).
   - `crates/games/<game>/`: One crate per game (`splendor/`, `holdem/`), e.g., `models.rs`, `rules.rs`, `encoding.rs`, `bots.rs`, `training.rs`, `README.md`, `README.zh-CN.md`.
   - `docs/assets/<game>/`: Static game configs/assets (e.g., `docs/assets/splendor/cards.json`). All non-root docs live in `docs/`.
 - **Pure Engine Isolation**: `crates/engine/` and `crates/games/<game>/` MUST remain pure and transport-agnostic—never import Tokio networking, TCP, or room state.
 - **Single Source of Truth**: Validation, state transitions, tie-breakers, and hidden-info redaction live solely in `crates/games/<game>/`. Clients are thin renderers and command parsers.
-- **Zero-Blocking Heavy Compute**: Never block Tokio async workers with >2ms CPU work; offload via `compute.spawn_cpu(...)` / `compute.spawn_cpu_timeout(...)` (`crates/engine/compute.rs`).
+- **Zero-Blocking Heavy Compute**: Never block Tokio async workers with >2ms CPU work; offload via `compute.spawn_cpu(...)` / `compute.spawn_cpu_timeout(...)` (`crates/server/compute.rs`).
 
 ## 2. Implementing a New Game (`GameMatch` + `GameFactory`)
 

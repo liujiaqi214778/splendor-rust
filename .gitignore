@@ -22,8 +22,7 @@ dist/
 build/
 
 # Trained ONNX models (hosted externally; keep local models/ untracked)
-models/*.onnx
-models/*.meta.json
+*.onnx
 
 # OS / IDE metadata
 .DS_Store

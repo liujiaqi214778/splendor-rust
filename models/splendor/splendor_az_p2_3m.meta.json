@@ -12,7 +12,7 @@
   "profile": "3m",
   "total_games": 146813,
   "total_steps": 8466414,
-  "description": "Splendor 2P Gumbel AlphaZero · Entity Transformer (3.00M)",
+  "description": "Splendor 2P Gumbel AlphaZero \u00b7 Entity Transformer (3.00M)",
   "eval": {
     "num_players": 2,
     "vs_strong_win_rate": 0.81,
@@ -24,5 +24,7 @@
     "est_elo": 1251.9,
     "vs_prev_milestone_win_rate": 0.67
   },
-  "download_url": "https://huggingface.co/liujiaqi0724/splendor-models/resolve/main/splendor_az_p2_3m.onnx"
+  "download_url": "https://huggingface.co/liujiaqi0724/splendor-models/resolve/main/splendor_az_p2_3m.onnx",
+  "sha256": "573c0e9f365eb91c560e656c88a0a5169c06447fa4ab3817fc03fae6b2c81da4",
+  "size_bytes": 11954521
 }

@@ -50,6 +50,10 @@ impl GameFactory for HoldemFactory {
         MAX_PLAYERS
     }
 
+    fn heuristic_bot_description(&self) -> String {
+        "Built-in Hold'em heuristic bot (preflop + equity/pot-odds)".to_string()
+    }
+
     fn default_config(&self) -> BTreeMap<String, Value> {
         BTreeMap::from([
             ("starting_chips".to_string(), json!(DEFAULT_STARTING_CHIPS)),

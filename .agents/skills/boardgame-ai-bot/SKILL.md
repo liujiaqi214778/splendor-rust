@@ -28,8 +28,8 @@ Follow these principles when developing server bots (`crates/server/bot.rs`), se
 
 ## 3. `OnnxMctsBot` Serving Modes & Model Zoo
 
-- Pure-Rust `tract-onnx` loads `models/*.onnx` (gitignored locally; downloaded via `python3 models/download.py` from Hugging Face `liujiaqi0724/splendor-models`).
-- **Metadata Convention**: Track metadata in `models/meta/<stem>.meta.json` (includes `game`, `obs_dim`, `description`, optional `download_url`, `inference_mode`, `temperature`). `read_onnx_meta` prefers `models/meta/<stem>.meta.json` with sibling fallback.
+- Pure-Rust `tract-onnx` loads `models/<game>/*.onnx` (gitignored locally; downloaded & SHA-256 verified via `python3 models/download.py` from Hugging Face `liujiaqi0724/splendor-models`).
+- **Metadata Convention**: Track sibling metadata alongside weights in `models/<game>/<stem>.meta.json` (includes `game`, `obs_dim`, `description`, `sha256`, `size_bytes`, optional `download_url`, `inference_mode`, `temperature`). `BotCatalog` resolves a model's game from `meta.game` or its parent `<game>` directory via `GameRegistry`.
 - **Two Inference Modes** (controlled by `meta.json`):
   1. **Default — 2022 Gumbel AlphaZero MCTS** (`crates/engine/gumbel_mcts.rs::run_determinized_gumbel_mcts`):
      - Used for low-hidden-info / tactical planning games (e.g., Splendor).
@@ -49,7 +49,7 @@ Follow these principles when developing server bots (`crates/server/bot.rs`), se
   - Use **double-buffered self-play** (`2x` engine pools overlapping Rust CPU rollouts with GPU forward passes).
   - Enable `torch.compile(..., mode="reduce-overhead")` **only on CUDA**; keep Apple Silicon MPS eager.
   - Naming convention: `<game>_<algo>_p<N>_<params>.onnx` with integer `k`/`m`/`b` suffix (e.g., `splendor_az_p2_3m.onnx`), checkpoints in gitignored `training/<game>/checkpoints/<run_id>/`.
-  - `export_onnx.py` writes `.onnx` into `models/` and metadata into `models/meta/<stem>.meta.json`.
+  - `export_onnx.py` writes `.onnx` and sibling `.meta.json` (including `sha256` and `size_bytes`) into `models/<game>/`.
 
 ## 5. `OllamaBot` Design Rules
 

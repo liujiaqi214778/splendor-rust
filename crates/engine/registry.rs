@@ -51,6 +51,13 @@ impl GameRegistry {
             .collect()
     }
 
+    /// Fetch the game-specific built-in heuristic bot description, if registered.
+    pub fn heuristic_description(&self, game_name: &str) -> Option<String> {
+        self.get(game_name)
+            .ok()
+            .map(|f| f.heuristic_bot_description())
+    }
+
     pub fn list_specs(&self) -> Vec<Value> {
         self.order
             .iter()

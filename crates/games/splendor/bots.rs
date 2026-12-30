@@ -6,9 +6,8 @@
 use rand::RngCore;
 use serde_json::Value;
 
-use boardgame_engine::{
-    LeafValue, MctsConfig, NeuralState, RuleError, relative_seat_values, run_determinized_mcts,
-};
+use boardgame_engine::mcts::{MctsConfig, run_determinized_mcts};
+use boardgame_engine::{LeafValue, NeuralState, RuleError, relative_seat_values};
 use crate::encoding::{
     ACTION_BUY_RESERVED_START, ACTION_CHOOSE_NOBLE_START, ACTION_DIM, ACTION_DISCARD_COLOR_START,
     ACTION_DISCARD_GOLD, ACTION_PASS, ACTION_RESERVE_BLIND_START, ACTION_TAKE_1_START,

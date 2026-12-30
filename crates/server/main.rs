@@ -5,11 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use boardgame_engine::{ComputePool, default_thread_partition};
 use boardgame_protocol::DEFAULT_PORT;
-use boardgame_server::GameServer;
 use boardgame_server::bot::BotCatalog;
 use boardgame_server::lobby::LobbyManager;
+use boardgame_server::{ComputePool, GameServer, default_thread_partition};
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;

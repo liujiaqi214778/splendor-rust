@@ -1,7 +1,7 @@
 # MCP Server (`boardgame-mcp`)
 
-`client/mcp_server.py` wraps `NetworkClient` into a stdio MCP server exposing 7 tools:
-`connect_and_login`, `list_lobby`, `join_or_create_room`, `wait_for_turn`, `submit_move`, `send_chat`, and `leave_and_disconnect`.
+`client/mcp_server.py` wraps `NetworkClient` into a stdio MCP server exposing 11 tools:
+`connect_and_login`, `list_lobby`, `join_or_create_room`, `select_seat`, `list_bots`, `add_bot`, `remove_bot`, `wait_for_turn`, `submit_move`, `send_chat`, and `leave_and_disconnect`.
 
 ## 1. Configure Your Desktop AI Client
 

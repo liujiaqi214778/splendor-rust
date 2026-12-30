@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
-use boardgame_engine::{ComputePool, DomainEvent, GameFactory, GameMatch, RuleError};
+use boardgame_engine::{DomainEvent, GameFactory, GameMatch, RuleError};
 use boardgame_protocol::{ERR_FULL, ERR_INVALID_REQ, ERR_NOT_FOUND, ERR_ROOM_STATE, ERR_RULE};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::bot::{BotAgent, BotCatalogEntry, BotDecision, BotTurnContext, make_bot_seat_name};
+use crate::compute::ComputePool;
 use crate::session::ClientHandle;
 
 const MAX_RECENT_EVENTS: usize = 6;
@@ -524,7 +525,10 @@ impl RoomInner {
         }
         self.broadcast_updated(
             None,
-            "Match finished. Type 'ready' to play again, 'cd 1-4' to switch seats, or 'leave' to return to lobby.",
+            format!(
+                "Match finished. Type 'ready' to play again, 'cd 1-{}' to switch seats, or 'leave' to return to lobby.",
+                self.seats.len()
+            ),
         );
     }
 

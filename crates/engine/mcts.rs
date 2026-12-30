@@ -1,8 +1,9 @@
-//! Classic 2017 AlphaZero Determinized PUCT Monte Carlo Tree Search (IS-MCTS).
+//! Classic 2017 AlphaZero Determinized PUCT Monte Carlo Tree Search (IS-MCTS)
+//! plus shared multi-player MCTS math helpers (`MAX_SEATS`, `softmax_slice`, `LeafValue`).
 //!
-//! **Status: Legacy / currently unused.** Both batched self-play training and online ONNX
-//! serving now use the 2022 DeepMind Gumbel AlphaZero engine in [`crate::gumbel_mcts`].
-//! This classic PUCT implementation is retained for reference and compatibility.
+//! **Status:** Neural serving and self-play training both use the 2022 Gumbel AlphaZero engine
+//! in [`crate::gumbel_mcts`]. Legacy PUCT (`MctsConfig` / `run_determinized_mcts`) is kept
+//! non-re-exported under `boardgame_engine::mcts` solely for the `HeuristicMCTS` benchmark baseline.
 //!
 //! Features:
 //! - Root determinization: resamples hidden state across `K` independent worlds
@@ -78,6 +79,7 @@ pub fn relative_seat_values<const N: usize>(abs_values: &[f32], actor_idx: usize
     out
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct MctsConfig {
     pub num_simulations: usize,
@@ -218,6 +220,7 @@ fn masked_softmax(logits: &[f32], legal: &[usize], temp: f32) -> Vec<f32> {
 }
 
 /// Run Determinized PUCT MCTS (parallel across determinized worlds via Rayon) and return chosen action ID.
+#[doc(hidden)]
 pub fn run_determinized_mcts<F>(
     state: &dyn NeuralState,
     config: &MctsConfig,
