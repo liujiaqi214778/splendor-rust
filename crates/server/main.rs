@@ -2,9 +2,10 @@
 
 use std::io::IsTerminal;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use boardgame_engine::ComputePool;
+use boardgame_engine::{ComputePool, default_thread_partition};
 use boardgame_protocol::DEFAULT_PORT;
 use boardgame_server::GameServer;
 use boardgame_server::bot::BotCatalog;
@@ -12,6 +13,7 @@ use boardgame_server::lobby::LobbyManager;
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
+use tracing::info;
 
 #[derive(Debug, Parser)]
 #[command(name = "boardgame-server", about = "Async Rust Online Board Game Server")]
@@ -36,6 +38,10 @@ struct Args {
     #[arg(long)]
     turn_timeout: Option<u64>,
 
+    /// Number of Tokio async IO worker threads (default: partitioned with --cpu-threads to avoid oversubscription)
+    #[arg(long)]
+    io_threads: Option<usize>,
+
     /// Number of dedicated worker threads in the ComputePool for heavy game logic
     #[arg(long)]
     cpu_threads: Option<usize>,
@@ -57,8 +63,7 @@ struct Args {
     mcts_sims: usize,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -68,10 +73,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    let compute = match args.cpu_threads {
-        Some(n) => ComputePool::new(n)?,
-        None => ComputePool::default_sized(),
-    };
+    let total_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let (default_io, _default_cpu) = default_thread_partition(total_cpus);
+    let io_threads = args.io_threads.unwrap_or(default_io).max(1);
+    let cpu_threads = args
+        .cpu_threads
+        .unwrap_or_else(|| total_cpus.saturating_sub(io_threads).max(1))
+        .max(1);
+
+    let io_idx = AtomicUsize::new(0);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(io_threads)
+        .thread_name_fn(move || format!("game-io-{}", io_idx.fetch_add(1, Ordering::Relaxed)))
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async_main(args, total_cpus, io_threads, cpu_threads))
+}
+
+async fn async_main(
+    args: Args,
+    total_cpus: usize,
+    io_threads: usize,
+    cpu_threads: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    info!(
+        "Thread partition ({total_cpus} logical cores): {io_threads} Tokio IO worker(s) + {cpu_threads} Rayon CPU worker(s)"
+    );
+    let compute = ComputePool::new(cpu_threads)?;
     let bot_catalog = BotCatalog::new(args.ollama_url, Duration::from_secs(args.ollama_timeout))
         .with_models_dir(args.models_dir, args.mcts_sims);
     let splendor_rooms = args.rooms.div_ceil(2);

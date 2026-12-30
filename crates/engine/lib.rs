@@ -10,7 +10,7 @@ pub mod rnad;
 pub mod training;
 
 pub use base::{DomainEvent, GameFactory, GameMatch, LegalAction, NeuralState, RuleError};
-pub use compute::{ComputeError, ComputePool};
+pub use compute::{ComputeError, ComputePool, default_thread_partition};
 pub use gumbel_mcts::{
     GumbelConfig, GumbelTree, SearchOutcome, SearchState, run_determinized_gumbel_mcts,
 };

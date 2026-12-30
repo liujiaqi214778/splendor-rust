@@ -559,11 +559,9 @@ impl OnnxMctsBot {
         Ok((logits[..batch_size * action_dim].to_vec(), vals_out))
     }
 
-    /// Evaluate a batch of `batch_size` leaf observations across CPU cores via Rayon.
-    ///
-    /// Because our Entity Transformer has `seq_len = 39`, each single-sample `tract-onnx` pass
-    /// already saturates one core's SIMD GEMM; fanning `K` determinized worlds across cores via
-    /// Rayon cuts per-move wall-clock latency by ~Kx and works for both static and dynamic ONNX.
+    /// Evaluate a batch of `batch_size` leaf observations across CPU cores via Rayon
+    /// when `allow_parallel` is true, or sequentially on the current core when the pool is
+    /// already saturated by concurrent rooms (avoiding nested fork-join contention).
     pub fn eval_batch(
         plan_single: &RunnableOnnxModel,
         obs_flat: &[f32],
@@ -572,18 +570,54 @@ impl OnnxMctsBot {
         action_dim: usize,
         num_players: usize,
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        Self::eval_batch_mode(
+            plan_single,
+            obs_flat,
+            batch_size,
+            obs_dim,
+            action_dim,
+            num_players,
+            true,
+        )
+    }
+
+    fn eval_batch_mode(
+        plan_single: &RunnableOnnxModel,
+        obs_flat: &[f32],
+        batch_size: usize,
+        obs_dim: usize,
+        action_dim: usize,
+        num_players: usize,
+        allow_parallel: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
         if batch_size == 1 {
             return Self::run_plan_batch(plan_single, obs_flat, 1, obs_dim, action_dim, num_players);
         }
 
-        let results: Result<Vec<(Vec<f32>, Vec<f32>)>, String> = (0..batch_size)
-            .into_par_iter()
-            .map(|i| {
+        let pairs: Vec<(Vec<f32>, Vec<f32>)> = if allow_parallel {
+            let results: Result<Vec<(Vec<f32>, Vec<f32>)>, String> = (0..batch_size)
+                .into_par_iter()
+                .map(|i| {
+                    let row = &obs_flat[i * obs_dim..(i + 1) * obs_dim];
+                    Self::run_plan_batch(plan_single, row, 1, obs_dim, action_dim, num_players)
+                })
+                .collect();
+            results?
+        } else {
+            let mut out = Vec::with_capacity(batch_size);
+            for i in 0..batch_size {
                 let row = &obs_flat[i * obs_dim..(i + 1) * obs_dim];
-                Self::run_plan_batch(plan_single, row, 1, obs_dim, action_dim, num_players)
-            })
-            .collect();
-        let pairs = results?;
+                out.push(Self::run_plan_batch(
+                    plan_single,
+                    row,
+                    1,
+                    obs_dim,
+                    action_dim,
+                    num_players,
+                )?);
+            }
+            out
+        };
 
         let mut logits_all = Vec::with_capacity(batch_size * action_dim);
         let mut vals_all = Vec::with_capacity(batch_size * MAX_SEATS);
@@ -727,6 +761,7 @@ impl BotAgent for OnnxMctsBot {
             let policy_sample = self.policy_sample;
             let sample_temp = self.sample_temp;
 
+            let pool_probe = compute.clone();
             let res = compute
                 .spawn_cpu(move || {
                     let mut rng = StdRng::from_os_rng();
@@ -748,13 +783,15 @@ impl BotAgent for OnnxMctsBot {
                         num_det,
                         &mut rng,
                         |obs_flat, bsz| {
-                            match Self::eval_batch(
+                            let allow_par = pool_probe.has_spare_capacity();
+                            match Self::eval_batch_mode(
                                 &plan,
                                 obs_flat,
                                 bsz,
                                 obs_dim,
                                 action_dim,
                                 num_players,
+                                allow_par,
                             ) {
                                 Ok(pair) => pair,
                                 Err(e) => {

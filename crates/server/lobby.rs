@@ -848,12 +848,14 @@ impl LobbyManager {
         if mode == "all" {
             let up = self.started_at.elapsed().as_secs();
             sections.push(format!(
-                "Server: Uptime {}h {}m {}s | Locked: {locked} | CPU pool threads: {}\n\
+                "Server: Uptime {}h {}m {}s | Locked: {locked} | CPU pool: {}/{} active ({} queued)\n\
                  Connections: {online}/{} online ({logins} logged in / {attempts} attempted)",
                 up / 3600,
                 (up % 3600) / 60,
                 up % 60,
+                self.compute.active_jobs(),
                 self.compute.num_threads(),
+                self.compute.queued_jobs(),
                 self.max_players
             ));
         }
