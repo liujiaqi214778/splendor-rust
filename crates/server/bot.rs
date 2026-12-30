@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use boardgame_engine::mcts::softmax_slice;
 use boardgame_engine::{
@@ -20,7 +20,7 @@ use rand::rngs::StdRng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tract_onnx::prelude::*;
 
 // ======================================================================
@@ -804,8 +804,11 @@ fn read_onnx_meta(onnx_path: &Path) -> OnnxModelMeta {
         .unwrap_or_default()
 }
 
-fn format_onnx_description(onnx_path: &Path, mcts_sims: usize) -> String {
-    let meta = read_onnx_meta(onnx_path);
+fn format_onnx_description_with_meta(
+    onnx_path: &Path,
+    meta: &OnnxModelMeta,
+    mcts_sims: usize,
+) -> String {
     let sim_tag = if meta
         .inference_mode
         .as_deref()
@@ -819,7 +822,8 @@ fn format_onnx_description(onnx_path: &Path, mcts_sims: usize) -> String {
     };
     if let Some(desc) = meta
         .description
-        .map(|s| s.trim().to_string())
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         return format!("{desc} {sim_tag}");
@@ -879,6 +883,131 @@ fn format_ollama_description(item: &OllamaTagItem) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OnnxFileFingerprint {
+    onnx: FileStamp,
+    meta: Option<FileStamp>,
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: md.len(),
+        modified: md.modified().ok(),
+    })
+}
+
+fn read_onnx_fingerprint(onnx_path: &Path) -> OnnxFileFingerprint {
+    let onnx = read_file_stamp(onnx_path).unwrap_or(FileStamp {
+        len: 0,
+        modified: None,
+    });
+    let meta = onnx_path
+        .parent()
+        .zip(onnx_path.file_stem().and_then(|s| s.to_str()))
+        .and_then(|(parent, stem)| read_file_stamp(&parent.join("meta").join(format!("{stem}.meta.json"))))
+        .or_else(|| read_file_stamp(&onnx_path.with_extension("meta.json")));
+    OnnxFileFingerprint { onnx, meta }
+}
+
+#[derive(Clone)]
+struct DiscoveredOnnx {
+    stem: String,
+    path: PathBuf,
+    description: String,
+    game: Option<String>,
+    fingerprint: OnnxFileFingerprint,
+}
+
+#[derive(Clone)]
+struct CachedOllamaTags {
+    online: bool,
+    models: Vec<(String, String)>,
+    admin_notice: Option<String>,
+}
+
+fn infer_onnx_game_with_meta(stem: &str, meta: &OnnxModelMeta) -> Option<String> {
+    if let Some(g) = meta
+        .game
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(g.to_string());
+    }
+    let low = stem.to_lowercase();
+    if low.starts_with("splendor") {
+        Some("Splendor".to_string())
+    } else if low.starts_with("holdem") || low.starts_with("poker") || low.starts_with("texasholdem") {
+        Some("TexasHoldem".to_string())
+    } else {
+        None
+    }
+}
+
+fn scan_onnx_dir_blocking(models_dir: &Path, mcts_sims: usize) -> Vec<DiscoveredOnnx> {
+    let Ok(entries) = std::fs::read_dir(models_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+        })
+        .collect();
+    paths.sort();
+
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            let stem = p.file_stem()?.to_str()?.trim().to_string();
+            (!stem.is_empty()).then(|| {
+                let meta = read_onnx_meta(&p);
+                let description = format_onnx_description_with_meta(&p, &meta, mcts_sims);
+                let game = infer_onnx_game_with_meta(&stem, &meta);
+                let fingerprint = read_onnx_fingerprint(&p);
+                DiscoveredOnnx {
+                    stem,
+                    path: p,
+                    description,
+                    game,
+                    fingerprint,
+                }
+            })
+        })
+        .collect()
+}
+
+fn heuristic_entry(game_filter: Option<&str>) -> BotCatalogEntry {
+    let heur_desc = match game_filter {
+        Some(g) if g.eq_ignore_ascii_case("TexasHoldem") => {
+            "Built-in Hold'em heuristic bot (preflop + equity/pot-odds)".to_string()
+        }
+        Some(g) => format!("Built-in fast rule-based bot ({g})"),
+        None => "Built-in fast rule-based bot".to_string(),
+    };
+    BotCatalogEntry {
+        id: 0,
+        name: "heuristic".to_string(),
+        kind: "builtin".to_string(),
+        description: heur_desc,
+        game: None,
+        model_path: None,
+    }
+}
+
+type OnnxCacheEntry = (OnnxFileFingerprint, Arc<OnceCell<Arc<OnnxMctsBot>>>);
+
 #[derive(Clone)]
 pub struct BotCatalog {
     http: reqwest::Client,
@@ -886,7 +1015,10 @@ pub struct BotCatalog {
     ollama_timeout: Duration,
     models_dir: PathBuf,
     mcts_sims: usize,
-    onnx_cache: Arc<std::sync::Mutex<HashMap<PathBuf, Arc<OnnxMctsBot>>>>,
+    compute: Option<ComputePool>,
+    onnx_cache: Arc<std::sync::Mutex<HashMap<PathBuf, OnnxCacheEntry>>>,
+    onnx_scan_cache: Arc<Mutex<Option<Vec<DiscoveredOnnx>>>>,
+    ollama_tags_cache: Arc<Mutex<Option<CachedOllamaTags>>>,
 }
 
 impl BotCatalog {
@@ -901,7 +1033,10 @@ impl BotCatalog {
             ollama_timeout,
             models_dir: PathBuf::from("models"),
             mcts_sims: 64,
+            compute: None,
             onnx_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            onnx_scan_cache: Arc::new(Mutex::new(None)),
+            ollama_tags_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -911,101 +1046,56 @@ impl BotCatalog {
         self
     }
 
+    /// Attach a dedicated `ComputePool` for offloading ONNX graph loading & optimization.
+    pub fn with_compute_pool(mut self, compute: ComputePool) -> Self {
+        self.compute = Some(compute);
+        self
+    }
+
     pub fn ollama_url(&self) -> &str {
         &self.ollama_url
     }
 
-    fn infer_onnx_game(stem: &str, path: &Path) -> Option<String> {
-        if let Some(g) = read_onnx_meta(path)
-            .game
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+    /// Scan `models/*.onnx` once on init (offloaded to Tokio's blocking pool) and reuse
+    /// until explicitly refreshed by an admin. On refresh, evicts deleted or modified models
+    /// from `onnx_cache` while keeping unchanged models warm in RAM.
+    async fn discover_onnx_models(&self, force_refresh: bool) -> Vec<DiscoveredOnnx> {
+        let mut guard = self.onnx_scan_cache.lock().await;
+        if !force_refresh
+            && let Some(cached) = guard.as_ref()
         {
-            return Some(g);
+            return cached.clone();
         }
-        let low = stem.to_lowercase();
-        if low.starts_with("splendor") {
-            Some("Splendor".to_string())
-        } else if low.starts_with("holdem") || low.starts_with("poker") || low.starts_with("texasholdem") {
-            Some("TexasHoldem".to_string())
-        } else {
-            None
-        }
-    }
+        let dir = self.models_dir.clone();
+        let sims = self.mcts_sims;
+        let models = tokio::task::spawn_blocking(move || scan_onnx_dir_blocking(&dir, sims))
+            .await
+            .unwrap_or_default();
 
-    fn discover_onnx_models(&self) -> Vec<(String, PathBuf, String, Option<String>)> {
-        let Ok(entries) = std::fs::read_dir(&self.models_dir) else {
-            return Vec::new();
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
-            })
+        // Invalidate any cached ONNX plans whose file was removed or modified on disk.
+        // Active matches holding an existing `Arc<OnnxMctsBot>` finish safely and drop v1 when done.
+        let current_fps: HashMap<&Path, OnnxFileFingerprint> = models
+            .iter()
+            .map(|m| (m.path.as_path(), m.fingerprint))
             .collect();
-        paths.sort();
-
-        paths
-            .into_iter()
-            .filter_map(|p| {
-                let stem = p.file_stem()?.to_str()?.trim().to_string();
-                (!stem.is_empty()).then(|| {
-                    let desc = format_onnx_description(&p, self.mcts_sims);
-                    let game = Self::infer_onnx_game(&stem, &p);
-                    (stem, p, desc, game)
-                })
-            })
-            .collect()
-    }
-
-    pub async fn list_available(&self) -> BotCatalogSnapshot {
-        self.list_available_for_game(None).await
-    }
-
-    /// Discover bots compatible with `game_filter` (`None` returns all games for lobby/admin views).
-    pub async fn list_available_for_game(&self, game_filter: Option<&str>) -> BotCatalogSnapshot {
-        let heur_desc = match game_filter {
-            Some(g) if g.eq_ignore_ascii_case("TexasHoldem") => {
-                "Built-in Hold'em heuristic bot (preflop + equity/pot-odds)".to_string()
-            }
-            Some(g) => format!("Built-in fast rule-based bot ({g})"),
-            None => "Built-in fast rule-based bot".to_string(),
-        };
-        let mut bots = vec![BotCatalogEntry {
-            id: 0,
-            name: "heuristic".to_string(),
-            kind: "builtin".to_string(),
-            description: heur_desc,
-            game: None,
-            model_path: None,
-        }];
-
-        let onnx_models = self.discover_onnx_models();
-        let mut onnx_model_count = 0usize;
-        for (stem, path, desc, game) in onnx_models {
-            if let Some(filter) = game_filter {
-                match game.as_deref() {
-                    Some(g) if g.eq_ignore_ascii_case(filter) => {}
-                    Some(_) => continue,
-                    None => continue, // Unlabeled ONNX models are hidden from mismatched rooms
-                }
-            }
-            onnx_model_count += 1;
-            bots.push(BotCatalogEntry {
-                id: bots.len(),
-                name: stem,
-                kind: "onnx".to_string(),
-                description: desc,
-                game,
-                model_path: Some(path),
-            });
+        if let Ok(mut cache) = self.onnx_cache.lock() {
+            cache.retain(|path, (fp, _)| current_fps.get(path.as_path()) == Some(fp));
         }
 
-        let (ollama_online, ollama_model_count, admin_notice) = match self
+        *guard = Some(models.clone());
+        models
+    }
+
+    /// Probe Ollama `/api/tags` once on init and reuse until explicitly refreshed by an admin.
+    async fn fetch_ollama_tags(&self, force_refresh: bool) -> CachedOllamaTags {
+        let mut guard = self.ollama_tags_cache.lock().await;
+        if !force_refresh
+            && let Some(cached) = guard.as_ref()
+        {
+            return cached.clone();
+        }
+
+        let (online, models, admin_notice) = match self
             .http
             .get(format!("{}/api/tags", self.ollama_url))
             .timeout(Duration::from_secs(2))
@@ -1015,36 +1105,171 @@ impl BotCatalog {
             Ok(r) if r.status().is_success() => match r.json::<OllamaTagsResponse>().await {
                 Ok(mut parsed) => {
                     parsed.models.sort_by(|a, b| a.name.cmp(&b.name));
-                    let count = parsed.models.len();
-                    for m in parsed.models {
-                        let desc = format_ollama_description(&m);
-                        bots.push(BotCatalogEntry {
-                            id: bots.len(),
-                            name: m.name,
-                            kind: "ollama".to_string(),
-                            description: desc,
-                            game: None,
-                            model_path: None,
-                        });
-                    }
-                    (true, count, (count == 0).then(|| "no models pulled yet".to_string()))
+                    let items: Vec<(String, String)> = parsed
+                        .models
+                        .into_iter()
+                        .map(|m| {
+                            let desc = format_ollama_description(&m);
+                            (m.name, desc)
+                        })
+                        .collect();
+                    let notice = items.is_empty().then(|| "no models pulled yet".to_string());
+                    (true, items, notice)
                 }
-                Err(e) => (false, 0, Some(format!("failed to parse /api/tags: {e}"))),
+                Err(e) => (false, Vec::new(), Some(format!("failed to parse /api/tags: {e}"))),
             },
-            Ok(r) => (false, 0, Some(format!("HTTP {}", r.status()))),
-            Err(_) => (false, 0, Some("unreachable (start `ollama serve`)".to_string())),
+            Ok(r) => (false, Vec::new(), Some(format!("HTTP {}", r.status()))),
+            Err(_) => (
+                false,
+                Vec::new(),
+                Some("unreachable (start `ollama serve`)".to_string()),
+            ),
         };
+
+        let fresh = CachedOllamaTags {
+            online,
+            models,
+            admin_notice,
+        };
+        *guard = Some(fresh.clone());
+        fresh
+    }
+
+    pub async fn list_available(&self) -> BotCatalogSnapshot {
+        self.list_available_inner(None, false).await
+    }
+
+    /// Explicitly re-scan ONNX directory (evicting changed/deleted models) and re-probe Ollama.
+    /// Pass `force_reload_onnx = true` to evict all cached ONNX plans unconditionally.
+    pub async fn refresh(&self, force_reload_onnx: bool) -> BotCatalogSnapshot {
+        if force_reload_onnx
+            && let Ok(mut cache) = self.onnx_cache.lock()
+        {
+            cache.clear();
+        }
+        self.list_available_inner(None, true).await
+    }
+
+    /// Refresh discovery caches and return live disk + Ollama status (used by admin `report b`).
+    pub async fn list_available_fresh(&self) -> BotCatalogSnapshot {
+        self.refresh(false).await
+    }
+
+    /// Discover bots compatible with `game_filter` (`None` returns all games for lobby/admin views).
+    pub async fn list_available_for_game(&self, game_filter: Option<&str>) -> BotCatalogSnapshot {
+        self.list_available_inner(game_filter, false).await
+    }
+
+    async fn list_available_inner(
+        &self,
+        game_filter: Option<&str>,
+        force_refresh: bool,
+    ) -> BotCatalogSnapshot {
+        let mut bots = vec![heuristic_entry(game_filter)];
+
+        let (onnx_models, ollama_tags) = tokio::join!(
+            self.discover_onnx_models(force_refresh),
+            self.fetch_ollama_tags(force_refresh),
+        );
+
+        let mut onnx_model_count = 0usize;
+        for m in onnx_models {
+            if let Some(filter) = game_filter {
+                match m.game.as_deref() {
+                    Some(g) if g.eq_ignore_ascii_case(filter) => {}
+                    Some(_) => continue,
+                    None => continue, // Unlabeled ONNX models are hidden from mismatched rooms
+                }
+            }
+            onnx_model_count += 1;
+            bots.push(BotCatalogEntry {
+                id: bots.len(),
+                name: m.stem,
+                kind: "onnx".to_string(),
+                description: m.description,
+                game: m.game,
+                model_path: Some(m.path),
+            });
+        }
+
+        let ollama_model_count = ollama_tags.models.len();
+        for (name, desc) in ollama_tags.models {
+            bots.push(BotCatalogEntry {
+                id: bots.len(),
+                name,
+                kind: "ollama".to_string(),
+                description: desc,
+                game: None,
+                model_path: None,
+            });
+        }
 
         BotCatalogSnapshot {
             bots,
             onnx_model_count,
             models_dir: self.models_dir.display().to_string(),
             mcts_sims: self.mcts_sims,
-            ollama_online,
+            ollama_online: ollama_tags.online,
             ollama_url: self.ollama_url.clone(),
             ollama_model_count,
-            admin_notice,
+            admin_notice: ollama_tags.admin_notice,
         }
+    }
+
+    /// Single-flight offloaded ONNX model loader: prevents blocking Tokio IO threads and
+    /// deduplicates concurrent loads of the same `.onnx` file.
+    async fn load_or_get_onnx(&self, name: &str, path: &Path) -> Result<Arc<OnnxMctsBot>, String> {
+        let expected_fp = {
+            let guard = self.onnx_scan_cache.lock().await;
+            guard
+                .as_ref()
+                .and_then(|list| list.iter().find(|m| m.path == path).map(|m| m.fingerprint))
+        };
+
+        let cell = {
+            let mut g = self
+                .onnx_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((fp, existing)) = g.get(path)
+                && expected_fp.is_none_or(|efp| *fp == efp)
+            {
+                existing.clone()
+            } else {
+                let fp = expected_fp.unwrap_or(OnnxFileFingerprint {
+                    onnx: FileStamp {
+                        len: 0,
+                        modified: None,
+                    },
+                    meta: None,
+                });
+                let fresh = Arc::new(OnceCell::new());
+                g.insert(path.to_path_buf(), (fp, fresh.clone()));
+                fresh
+            }
+        };
+
+        let bot = cell
+            .get_or_try_init(|| async {
+                let model_name = name.to_string();
+                let model_path = path.to_path_buf();
+                let sims = self.mcts_sims;
+                let loaded = if let Some(pool) = &self.compute {
+                    pool.spawn_cpu(move || OnnxMctsBot::load(&model_name, &model_path, sims))
+                        .await
+                        .map_err(|e| format!("ONNX load compute error: {e}"))??
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        OnnxMctsBot::load(&model_name, &model_path, sims)
+                    })
+                    .await
+                    .map_err(|e| format!("ONNX load task failed: {e}"))??
+                };
+                Ok::<Arc<OnnxMctsBot>, String>(Arc::new(loaded))
+            })
+            .await?;
+
+        Ok(bot.clone())
     }
 
     pub async fn create_bot(&self, target: &str) -> Result<(BotCatalogEntry, Arc<dyn BotAgent>), String> {
@@ -1060,6 +1285,12 @@ impl BotCatalog {
         if query.is_empty() {
             return Err("Specify a bot id or name (run `bot list` to see available bots)".to_string());
         }
+
+        // Zero-IO fast path for the built-in heuristic bot (id=0)
+        if query == "0" || query.eq_ignore_ascii_case("heuristic") {
+            return Ok((heuristic_entry(game_filter), Arc::new(HeuristicBot)));
+        }
+
         let snap = self.list_available_for_game(game_filter).await;
 
         let matched = if let Ok(id_num) = query.parse::<usize>() {
@@ -1092,15 +1323,7 @@ impl BotCatalog {
                     .model_path
                     .as_ref()
                     .ok_or_else(|| format!("ONNX model path missing for '{}'", entry.name))?;
-                if let Some(cached) = self.onnx_cache.lock().ok().and_then(|g| g.get(path).cloned()) {
-                    cached
-                } else {
-                    let loaded = Arc::new(OnnxMctsBot::load(&entry.name, path, self.mcts_sims)?);
-                    if let Ok(mut g) = self.onnx_cache.lock() {
-                        g.insert(path.clone(), loaded.clone());
-                    }
-                    loaded
-                }
+                self.load_or_get_onnx(&entry.name, path).await?
             }
             "ollama" => Arc::new(OllamaBot::new(
                 self.http.clone(),

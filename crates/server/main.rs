@@ -87,6 +87,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let server = Arc::new(GameServer::new(lobby));
 
+    // Warm bot discovery cache once on startup (off-thread, non-blocking to TCP bind)
+    let warm_catalog = server.lobby.bot_catalog().clone();
+    tokio::spawn(async move {
+        let _ = warm_catalog.list_available().await;
+    });
+
     let addr = format!("{}:{}", args.host, args.port);
     let listener = TcpListener::bind(&addr).await?;
 

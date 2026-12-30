@@ -108,6 +108,8 @@ impl LobbyManager {
             }
         }
 
+        let bot_catalog = bot_catalog.with_compute_pool(compute.clone());
+
         Arc::new(Self {
             max_players,
             max_rooms,
@@ -884,7 +886,7 @@ impl LobbyManager {
         }
 
         if mode == "bot" || mode == "all" {
-            let bot_snap = self.bot_catalog.list_available().await;
+            let bot_snap = self.bot_catalog.list_available_fresh().await;
             let mut lines = vec![
                 format!("ONNX Models: {}", bot_snap.format_onnx_admin_status()),
                 format!("Ollama: {}", bot_snap.format_admin_status()),

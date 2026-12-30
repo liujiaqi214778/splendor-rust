@@ -83,10 +83,22 @@ impl GameServer {
 
         match cmd.as_str() {
             "help" => {
-                "Admin commands: report [-h|p|b|r|a] | ollama <args...> | lock | unlock | kick <user...> | kickall | quit"
+                "Admin commands: report [-h|p|b|r|a] | refresh [force] | ollama <args...> | lock | unlock | kick <user...> | kickall | quit"
                     .to_string()
             }
             "report" => self.lobby.format_report(args.first().copied()).await,
+            "refresh" | "reload" => {
+                let force = args
+                    .first()
+                    .is_some_and(|a| matches!(a.to_lowercase().as_str(), "force" | "--force" | "-f"));
+                let snap = self.lobby.bot_catalog().refresh(force).await;
+                format!(
+                    "Refreshed bot catalog{} | ONNX Models: {} | Ollama: {}",
+                    if force { " (forced ONNX reload)" } else { "" },
+                    snap.format_onnx_admin_status(),
+                    snap.format_admin_status()
+                )
+            }
             "ollama" => self.run_admin_ollama(args).await,
             "lock" => {
                 self.lobby.set_locked(true).await;
@@ -142,6 +154,12 @@ impl GameServer {
             .env("OLLAMA_HOST", &ollama_host)
             .output()
             .await;
+
+        if matches!(sub.as_str(), "pull" | "rm" | "cp" | "create")
+            && output.as_ref().is_ok_and(|o| o.status.success())
+        {
+            let _ = self.lobby.bot_catalog().refresh(false).await;
+        }
 
         match output {
             Ok(out) => {
@@ -1419,5 +1437,108 @@ mod tests {
 
         server.shutdown_handle().notify_waiters();
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_bot_catalog_init_once_refresh_and_onnx_reload() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let tag_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = tag_hits.clone();
+
+        let mock_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                let hits = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8 * 1024];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let body = r#"{"models":[{"name":"qwen3:8b","size":5368709120}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = ComputePool::new(2).unwrap();
+        let models_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let catalog = crate::bot::BotCatalog::new(format!("http://{mock_addr}"), Duration::from_secs(2))
+            .with_models_dir(&models_dir, 16)
+            .with_compute_pool(pool);
+
+        // 1. Heuristic fast-path avoids hitting Ollama /api/tags completely
+        let (h_entry, _) = catalog.create_bot_for_game("0", Some("Splendor")).await.unwrap();
+        assert_eq!(h_entry.name, "heuristic");
+        assert_eq!(tag_hits.load(Ordering::SeqCst), 0);
+
+        // 2. 8 concurrent list_available calls coalesce into 1 single init probe, and subsequent calls reuse cache
+        let futs: Vec<_> = (0..8)
+            .map(|_| {
+                let c = catalog.clone();
+                tokio::spawn(async move { c.list_available_for_game(Some("Splendor")).await })
+            })
+            .collect();
+        for f in futs {
+            let snap = f.await.unwrap();
+            assert!(snap.ollama_online);
+            assert_eq!(snap.ollama_model_count, 1);
+        }
+        let _ = catalog.list_available_for_game(Some("Splendor")).await;
+        assert_eq!(tag_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Explicit admin refresh re-probes Ollama and re-scans ONNX dir
+        let fresh = catalog.refresh(false).await;
+        assert!(fresh.ollama_online);
+        assert_eq!(tag_hits.load(Ordering::SeqCst), 2);
+
+        // 4. Concurrent ONNX loads share one Arc; unchanged refresh keeps it warm; force reload replaces it
+        if models_dir.join("splendor_ppo_2.onnx").is_file() {
+            let load_futs: Vec<_> = (0..4)
+                .map(|_| {
+                    let c = catalog.clone();
+                    tokio::spawn(async move {
+                        c.create_bot_for_game("splendor_ppo_2", Some("Splendor"))
+                            .await
+                            .unwrap()
+                    })
+                })
+                .collect();
+            let mut agents = Vec::new();
+            for f in load_futs {
+                agents.push(f.await.unwrap().1);
+            }
+            for agent in &agents[1..] {
+                assert!(Arc::ptr_eq(&agents[0], agent), "concurrent ONNX loads must share one Arc");
+            }
+
+            // Unchanged file: normal refresh keeps the warm Arc in memory
+            let _ = catalog.refresh(false).await;
+            let (_, after_soft_refresh) = catalog
+                .create_bot_for_game("splendor_ppo_2", Some("Splendor"))
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&agents[0], &after_soft_refresh));
+
+            // Forced reload: evicts cache so new rooms get a freshly loaded Arc while old Arc stays valid
+            let _ = catalog.refresh(true).await;
+            let (_, after_force_refresh) = catalog
+                .create_bot_for_game("splendor_ppo_2", Some("Splendor"))
+                .await
+                .unwrap();
+            assert!(!Arc::ptr_eq(&agents[0], &after_force_refresh));
+        }
+
+        mock_task.abort();
     }
 }
