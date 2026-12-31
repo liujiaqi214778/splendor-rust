@@ -6,9 +6,10 @@
 
 The codebase enforces a strict crate separation:
 
+- **`crates/utils`**: Zero-dependency foundational data structures (e.g., stack-allocated `Copy` `InlineVec` in `vec.rs`).
 - **`crates/protocol`**: 4-byte length-prefixed UTF-8 JSON framing (`req` / `res` / `evt`).
 - **`crates/engine`**: Pure synchronous, zero-`tokio` game-agnostic traits (`GameMatch` / `GameFactory` / `NeuralState` / `SearchState` / `TrainingGame` / `RnadGame`), 2022 Gumbel AlphaZero MCTS (`gumbel_mcts.rs`, `training.rs`), DeepMind R-NaD (`rnad.rs`), and shared MCTS math utilities (`mcts.rs`).
-- **`crates/games/<game>`**: Standalone game rule & AI crates (e.g., `crates/games/splendor`, `crates/games/holdem`), with static assets under `docs/assets/<game>/`.
+- **`crates/games/<game>`**: Standalone game rule & AI crates (e.g., `crates/games/splendor` with compile-time static `cards.rs`, `crates/games/holdem`).
 - **`crates/server`**: Game-agnostic Tokio async server (`LobbyManager`, per-room `Room`, `ClientHandle`, `BotCatalog`, `BotAgent`, isolated Rayon `ComputePool` in `compute.rs`), registering built-in game factories in `lobby.rs`.
 
 ![System Architecture](assets/architecture.svg)
@@ -17,6 +18,7 @@ The codebase enforces a strict crate separation:
 
 ```mermaid
 flowchart TD
+    utils["crates/utils (InlineVec, etc.)"]
     proto["crates/protocol"]
     engine["crates/engine (pure sync, no tokio)"]
     splendor["crates/games/splendor"]
@@ -30,6 +32,7 @@ flowchart TD
     py_proto["client-py/protocol"]
     py_client["client-py/client (CLI / MCP)"]
 
+    splendor --> utils
     splendor --> engine
     holdem --> engine
 

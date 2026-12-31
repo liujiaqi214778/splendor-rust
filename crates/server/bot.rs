@@ -1553,8 +1553,7 @@ mod onnx_tests {
         let players = vec!["Neural".to_string(), "Heuristic".to_string()];
         let mut m = SplendorMatch::setup(&players, Some(2026), &BTreeMap::new()).unwrap();
 
-        let actor = m.state.current_player_id().unwrap().to_string();
-        let obs = encode_observation(&m.state, &actor);
+        let obs = encode_observation(&m.state, m.state.current_idx);
         let t0 = Instant::now();
         let (logits, leaf_val) = OnnxMctsBot::eval_single(&bot.plan, &obs, ACTION_DIM).unwrap();
         let single_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1568,8 +1567,8 @@ mod onnx_tests {
         let t_move = Instant::now();
         let mut neural_moves = 0usize;
         while !m.state.is_over && steps < 240 {
-            let cur = m.state.current_player_id().unwrap().to_string();
-            let mask = legal_action_mask(&m.state, &cur);
+            let cur = m.current_player_id().unwrap().to_string();
+            let mask = legal_action_mask(&m.state, m.state.current_idx);
             let act = if cur == "Neural" {
                 neural_moves += 1;
                 bot.pick_action_id(&m.state)
@@ -1639,7 +1638,7 @@ mod onnx_tests {
                         let mut rng = StdRng::seed_from_u64(90000 + g as u64);
                         let mut gsteps = 0usize;
                         while !gm.state.is_over && gsteps < 360 {
-                            let cur = gm.state.current_player_id().unwrap().to_string();
+                            let cur = gm.current_player_id().unwrap();
                             let act = if cur == "Neural" {
                                 bot.pick_action_id(&gm.state)
                             } else if let Some(opp_bot) = &opp_onnx_bot {
@@ -1655,7 +1654,7 @@ mod onnx_tests {
                             gsteps += 1;
                         }
                         let tv = terminal_values(&gm.state);
-                        let n_idx = gm.state.player_idx("Neural").unwrap();
+                        let n_idx = gm.player_idx("Neural").unwrap();
                         if tv[n_idx] > 0.99 {
                             wins.fetch_add(1, Ordering::Relaxed);
                             win_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);

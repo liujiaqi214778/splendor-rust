@@ -15,5 +15,6 @@ doctest = false
 boardgame-engine = { path = "../engine" }
 boardgame-holdem = { path = "../games/holdem" }
 boardgame-splendor = { path = "../games/splendor" }
+mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }
 numpy = "0.24"
 pyo3 = { version = "0.24", features = ["extension-module"] }

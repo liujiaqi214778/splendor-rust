@@ -82,6 +82,7 @@ struct SelfPlaySlot<G: TrainingGame> {
     history: Vec<RecordedMove>,
     steps: u32,
     pending_obs: Vec<f32>,
+    scratch_legal: Vec<usize>,
     rng: StdRng,
 }
 
@@ -90,15 +91,18 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
         let mut rng = StdRng::seed_from_u64(seed);
         let deal_seed: u64 = rng.random();
         let state = G::new_state(num_players, deal_seed);
+        let mut pending_obs = vec![0.0; G::OBS_DIM];
         let mut slot = Self {
             state,
             tree: GumbelTree::new(),
             history: Vec::with_capacity(96),
             steps: 0,
-            pending_obs: vec![0.0; G::OBS_DIM],
+            pending_obs: Vec::new(),
+            scratch_legal: Vec::with_capacity(32),
             rng,
         };
-        slot.park_at_next_root(num_players, &mut Vec::new());
+        slot.park_at_next_root_into(num_players, &mut Vec::new(), &mut pending_obs);
+        slot.pending_obs = pending_obs;
         slot
     }
 
@@ -110,10 +114,11 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
         self.steps = 0;
     }
 
-    fn park_at_next_root(
+    fn park_at_next_root_into(
         &mut self,
         num_players: usize,
         completed_out: &mut Vec<CompletedSample>,
+        obs_out: &mut [f32],
     ) -> (usize, u64) {
         let mut done_games = 0usize;
         let mut done_rounds = 0u64;
@@ -127,16 +132,17 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
                 continue;
             }
 
-            let legal = self.state.legal_actions();
-            if legal.is_empty() {
+            self.state.fill_legal_actions(&mut self.scratch_legal);
+            if self.scratch_legal.is_empty() {
                 done_games += 1;
                 done_rounds += self.state.round_num() as u64;
                 self.flush_completed(completed_out);
                 self.reset_game(num_players);
                 continue;
             }
-            if legal.len() == 1 {
-                if self.state.step_action(legal[0]).is_err() {
+            if self.scratch_legal.len() == 1 {
+                let only_act = self.scratch_legal[0];
+                if self.state.step_action(only_act).is_err() {
                     self.reset_game(num_players);
                 } else {
                     self.steps += 1;
@@ -144,7 +150,7 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
                 continue;
             }
 
-            self.pending_obs = self.tree.start_root(&self.state, &mut self.rng);
+            self.tree.start_root_into(&self.state, &mut self.rng, obs_out);
             return (done_games, done_rounds);
         }
     }
@@ -167,20 +173,19 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
         }
     }
 
-    fn step_eval(
+    /// Zero-allocation step writing the next pending observation directly into `obs_out`.
+    fn step_eval_into(
         &mut self,
         logits: &[f32],
         rel_vals: &[f32],
         num_players: usize,
         cfg: GumbelConfig,
         augment: bool,
+        obs_out: &mut [f32],
     ) -> (Vec<CompletedSample>, usize, u64) {
         let mut completed = Vec::new();
-        match self.tree.feed_eval(logits, rel_vals, num_players, cfg, &mut self.rng) {
-            Ok(next_obs) => {
-                self.pending_obs = next_obs;
-                (completed, 0, 0)
-            }
+        match self.tree.feed_eval_into(logits, rel_vals, num_players, cfg, &mut self.rng, obs_out) {
+            Ok(()) => (completed, 0, 0),
             Err(outcome) => {
                 let seat = self.state.current_player_idx();
                 let (obs, mask, pi) = G::encode_augmented_sample(
@@ -202,10 +207,25 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
                 } else {
                     self.steps += 1;
                 }
-                let (dg, dr) = self.park_at_next_root(num_players, &mut completed);
+                let (dg, dr) = self.park_at_next_root_into(num_players, &mut completed, obs_out);
                 (completed, dg, dr)
             }
         }
+    }
+
+    fn step_eval(
+        &mut self,
+        logits: &[f32],
+        rel_vals: &[f32],
+        num_players: usize,
+        cfg: GumbelConfig,
+        augment: bool,
+    ) -> (Vec<CompletedSample>, usize, u64) {
+        let mut obs_buf = std::mem::take(&mut self.pending_obs);
+        obs_buf.resize(G::OBS_DIM, 0.0);
+        let res = self.step_eval_into(logits, rel_vals, num_players, cfg, augment, &mut obs_buf);
+        self.pending_obs = obs_buf;
+        res
     }
 }
 
@@ -303,9 +323,7 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
                 let row = &eval_packed[i * eval_stride..(i + 1) * eval_stride];
                 let l = &row[..G::ACTION_DIM];
                 let v = &row[G::ACTION_DIM..eval_stride];
-                let res = slot.step_eval(l, v, num_players, cfg, augment);
-                obs_dst.copy_from_slice(&slot.pending_obs);
-                res
+                slot.step_eval_into(l, v, num_players, cfg, augment, obs_dst)
             })
             .collect();
 

@@ -11,8 +11,9 @@ use crate::ai::{
     ACTION_TAKE_2_SAME_START, ACTION_TAKE_3_DIFF_START, pair_to_offset, triple_to_offset,
 };
 use crate::models::{
-    COLOR_NAMES, Card, MAX_RESERVED, MAX_TOKENS, NUM_COLORS, Noble, ReservedCard, SplendorMove,
-    SplendorState, TurnPhase, compute_payment,
+    COLOR_NAMES, Card, InlineVec, MAX_BOARD_SLOTS, MAX_NOBLES_BOARD, MAX_RESERVED, MAX_TOKENS,
+    MIN_BANK_FOR_TAKE_TWO, NUM_COLORS, NUM_TIERS, Noble, ReservedCard, SplendorMove, SplendorState,
+    TurnPhase, can_afford, compute_payment,
 };
 
 /// Lightweight summary of a validated move, used by `SplendorMatch` to emit `DomainEvent`s
@@ -153,9 +154,9 @@ impl SplendorState {
 
         if max_single == 2 && distinct == 1 {
             let c = delta.iter().position(|&v| v == 2).unwrap();
-            if self.bank_gems[c] < 4 {
+            if self.bank_gems[c] < MIN_BANK_FOR_TAKE_TWO {
                 return Err(RuleError::new(format!(
-                    "Need at least 4 {} gems in bank to take 2 (currently {})",
+                    "Need at least {MIN_BANK_FOR_TAKE_TWO} {} gems in bank to take 2 (currently {})",
                     COLOR_NAMES[c], self.bank_gems[c]
                 )));
             }
@@ -171,7 +172,7 @@ impl SplendorState {
                 )));
             }
             for c in 0..NUM_COLORS {
-                if delta[c] > self.bank_gems[c] {
+                if delta[c] > self.bank_gems[c] as u32 {
                     return Err(RuleError::new(format!(
                         "No {} gems left in bank",
                         COLOR_NAMES[c]
@@ -185,8 +186,8 @@ impl SplendorState {
         }
 
         for c in 0..NUM_COLORS {
-            self.bank_gems[c] -= delta[c];
-            self.players[pidx].gems[c] += delta[c];
+            self.bank_gems[c] -= delta[c] as u8;
+            self.players[pidx].gems[c] += delta[c] as u8;
         }
         Ok(ActionSummary::TakeGems(delta))
     }
@@ -306,25 +307,25 @@ impl SplendorState {
             )));
         }
         for c in 0..NUM_COLORS {
-            if gems[c] > self.players[pidx].gems[c] {
+            if gems[c] > self.players[pidx].gems[c] as u32 {
                 return Err(RuleError::new(format!(
                     "You do not have {} {} gem(s) to discard",
                     gems[c], COLOR_NAMES[c]
                 )));
             }
         }
-        if gold > self.players[pidx].gold {
+        if gold > self.players[pidx].gold as u32 {
             return Err(RuleError::new(format!(
                 "You do not have {gold} gold gem(s) to discard"
             )));
         }
 
         for c in 0..NUM_COLORS {
-            self.players[pidx].gems[c] -= gems[c];
-            self.bank_gems[c] += gems[c];
+            self.players[pidx].gems[c] -= gems[c] as u8;
+            self.bank_gems[c] += gems[c] as u8;
         }
-        self.players[pidx].gold -= gold;
-        self.bank_gold += gold;
+        self.players[pidx].gold -= gold as u8;
+        self.bank_gold += gold as u8;
 
         let mut outcome = MoveOutcome {
             action: ActionSummary::Discard { gems, gold },
@@ -346,9 +347,9 @@ impl SplendorState {
         pidx: usize,
         noble_idx: usize,
     ) -> Result<MoveOutcome, RuleError> {
-        if !self.eligible_nobles.contains(&noble_idx) || noble_idx >= self.nobles.len() {
+        if noble_idx >= self.nobles.len() || !self.eligible_nobles.contains(&(noble_idx as u8)) {
             let valid: Vec<String> =
-                self.eligible_nobles.iter().map(|i| (i + 1).to_string()).collect();
+                self.eligible_nobles.iter().map(|&i| (i as usize + 1).to_string()).collect();
             return Err(RuleError::new(format!(
                 "Noble #{} is not eligible (choose from: {})",
                 noble_idx + 1,
@@ -357,7 +358,7 @@ impl SplendorState {
         }
         let noble = self.nobles.remove(noble_idx);
         self.players[pidx].score += noble.points;
-        self.players[pidx].nobles.push(noble.clone());
+        self.players[pidx].nobles_count += 1;
         self.phase = TurnPhase::Main;
         self.eligible_nobles.clear();
 
@@ -386,8 +387,8 @@ impl SplendorState {
         &mut self,
         pidx: usize,
         card: Card,
-        paid_gems: [u32; NUM_COLORS],
-        paid_gold: u32,
+        paid_gems: [u8; NUM_COLORS],
+        paid_gold: u8,
     ) {
         let p = &mut self.players[pidx];
         for c in 0..NUM_COLORS {
@@ -396,26 +397,24 @@ impl SplendorState {
         }
         p.gold -= paid_gold;
         self.bank_gold += paid_gold;
-        p.bonuses[card.bonus] += 1;
+        p.bonuses[card.bonus as usize] += 1;
         p.score += card.points;
-        p.purchased.push(card);
         p.purchased_count += 1;
     }
 
     fn finish_turn(&mut self, pidx: usize, outcome: &mut MoveOutcome) {
         let bonuses = self.players[pidx].bonuses;
-        let eligible: Vec<usize> = self
-            .nobles
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| (0..NUM_COLORS).all(|c| bonuses[c] >= n.cost[c]))
-            .map(|(idx, _)| idx)
-            .collect();
+        let mut eligible: InlineVec<u8, MAX_NOBLES_BOARD> = InlineVec::new();
+        for (idx, n) in self.nobles.iter().enumerate() {
+            if (0..NUM_COLORS).all(|c| bonuses[c] >= n.cost[c]) {
+                eligible.push(idx as u8);
+            }
+        }
 
         if eligible.len() == 1 {
-            let noble = self.nobles.remove(eligible[0]);
+            let noble = self.nobles.remove(eligible[0] as usize);
             self.players[pidx].score += noble.points;
-            self.players[pidx].nobles.push(noble.clone());
+            self.players[pidx].nobles_count += 1;
             outcome.claimed_noble = Some(noble);
         } else if eligible.len() > 1 {
             self.phase = TurnPhase::ChooseNoble;
@@ -431,7 +430,9 @@ impl SplendorState {
 
     fn advance_turn(&mut self) -> (bool, bool) {
         let was_final = self.final_round;
-        if !self.final_round && self.players.iter().any(|p| p.score >= self.winning_score) {
+        if !self.final_round
+            && self.players.iter().any(|p| p.score as u32 >= self.winning_score)
+        {
             self.final_round = true;
         }
         let triggered_final = self.final_round && !was_final;
@@ -475,8 +476,9 @@ impl SplendorState {
                 return mask;
             }
             TurnPhase::ChooseNoble => {
-                for &idx in &self.eligible_nobles {
-                    if idx < 5 && idx < self.nobles.len() {
+                for &idx_u8 in &self.eligible_nobles {
+                    let idx = idx_u8 as usize;
+                    if idx < MAX_NOBLES_BOARD && idx < self.nobles.len() {
                         mask[ACTION_CHOOSE_NOBLE_START + idx] = true;
                     }
                 }
@@ -488,10 +490,10 @@ impl SplendorState {
         let mut any = false;
 
         // 1. Buy board cards (0..12)
-        for tier in 0..3 {
-            for (slot, card) in self.board[tier].iter().enumerate().take(4) {
-                if compute_payment(player, card).is_ok() {
-                    mask[ACTION_BUY_BOARD_START + tier * 4 + slot] = true;
+        for tier in 0..NUM_TIERS {
+            for (slot, card) in self.board[tier].iter().enumerate().take(MAX_BOARD_SLOTS) {
+                if can_afford(player, card) {
+                    mask[ACTION_BUY_BOARD_START + tier * MAX_BOARD_SLOTS + slot] = true;
                     any = true;
                 }
             }
@@ -499,7 +501,7 @@ impl SplendorState {
 
         // 2. Buy reserved cards (12..15)
         for (idx, res) in player.reserved.iter().enumerate().take(MAX_RESERVED) {
-            if compute_payment(player, &res.card).is_ok() {
+            if can_afford(player, &res.card) {
                 mask[ACTION_BUY_RESERVED_START + idx] = true;
                 any = true;
             }
@@ -507,9 +509,9 @@ impl SplendorState {
 
         // 3. Reserve face-up / blind (15..30)
         if player.reserved.len() < MAX_RESERVED {
-            for tier in 0..3 {
-                for slot in 0..self.board[tier].len().min(4) {
-                    mask[ACTION_RESERVE_BOARD_START + tier * 4 + slot] = true;
+            for tier in 0..NUM_TIERS {
+                for slot in 0..self.board[tier].len().min(MAX_BOARD_SLOTS) {
+                    mask[ACTION_RESERVE_BOARD_START + tier * MAX_BOARD_SLOTS + slot] = true;
                     any = true;
                 }
                 if !self.decks[tier].is_empty() {
@@ -523,15 +525,23 @@ impl SplendorState {
         let cap_space = MAX_TOKENS.saturating_sub(player.total_tokens()) as usize;
         if cap_space >= 2 {
             for c in 0..NUM_COLORS {
-                if self.bank_gems[c] >= 4 {
+                if self.bank_gems[c] >= MIN_BANK_FOR_TAKE_TWO {
                     mask[ACTION_TAKE_2_SAME_START + perm[c]] = true;
                     any = true;
                 }
             }
         }
 
-        // 5. Take distinct gems (35..60)
-        let avail: Vec<usize> = (0..NUM_COLORS).filter(|&c| self.bank_gems[c] > 0).collect();
+        // 5. Take distinct gems (35..60) — stack-allocated, zero heap allocations
+        let mut avail = [0usize; NUM_COLORS];
+        let mut avail_len = 0usize;
+        for (c, &cnt) in self.bank_gems.iter().enumerate() {
+            if cnt > 0 {
+                avail[avail_len] = c;
+                avail_len += 1;
+            }
+        }
+        let avail = &avail[..avail_len];
         match avail.len().min(3).min(cap_space) {
             3 => {
                 for i in 0..avail.len() {
@@ -554,7 +564,7 @@ impl SplendorState {
                 }
             }
             1 => {
-                for &c in &avail {
+                for &c in avail {
                     mask[ACTION_TAKE_1_START + perm[c]] = true;
                     any = true;
                 }

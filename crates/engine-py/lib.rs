@@ -6,6 +6,9 @@
 
 mod holdem;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use boardgame_splendor::training::SplendorTrainingGame;
 use boardgame_engine::{
     BatchedEvalEngine, GumbelConfig, GumbelSelfPlayEngine, MAX_SEATS, TrainingGame,

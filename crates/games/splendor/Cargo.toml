@@ -9,6 +9,7 @@ path = "lib.rs"
 
 [dependencies]
 boardgame-engine = { path = "../../engine" }
+boardgame-utils = { path = "../../utils" }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

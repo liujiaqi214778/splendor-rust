@@ -1,19 +1,16 @@
 //! Splendor-specific bindings for the generic `SearchState` and `TrainingGame` traits.
 
-use std::collections::BTreeMap;
-
 use rand::prelude::IndexedRandom;
 use rand::rngs::StdRng;
 
 use boardgame_engine::{RuleError, SearchState, TrainingGame};
-use crate::SplendorMatch;
 use crate::bots::{heuristic_action_id, heuristic_mcts_action_id, strong_heuristic_action_id};
 use crate::encoding::{
     ACTION_DIM, ACTION_PASS, AUX_DIM, IDENTITY_PERM, MAX_PLAYERS, OBS_DIM, apply_action_id,
-    determinize_by_idx, encode_observation_by_idx, permute_action_id, random_color_perm,
-    terminal_values,
+    determinize_by_idx, encode_observation_by_idx, encode_observation_by_idx_into,
+    permute_action_id, random_color_perm, terminal_values,
 };
-use crate::models::SplendorState;
+use crate::models::{DEFAULT_WINNING_SCORE, SplendorState};
 
 const HEURISTIC_MCTS_SIMS: usize = 128;
 
@@ -29,9 +26,24 @@ impl SearchState for SplendorState {
         encode_observation_by_idx(self, self.current_idx, &IDENTITY_PERM).to_vec()
     }
 
+    fn encode_obs_into(&self, out: &mut [f32]) {
+        encode_observation_by_idx_into(self, self.current_idx, &IDENTITY_PERM, out);
+    }
+
     fn legal_actions(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(32);
+        self.fill_legal_actions(&mut out);
+        out
+    }
+
+    fn fill_legal_actions(&self, out: &mut Vec<usize>) {
+        out.clear();
         let mask = self.legal_mask_with_perm(self.current_idx, &IDENTITY_PERM);
-        (0..ACTION_DIM).filter(|&a| mask[a]).collect()
+        for (a, &ok) in mask.iter().enumerate() {
+            if ok {
+                out.push(a);
+            }
+        }
     }
 
     fn step_action(&mut self, action_id: usize) -> Result<(), RuleError> {
@@ -57,7 +69,7 @@ fn score_margin(state: &SplendorState, seat: usize) -> f32 {
         .map(|(_, p)| p.score)
         .max()
         .unwrap_or(0) as f32;
-    ((my_score - best_opp) / 15.0).clamp(-1.0, 1.0)
+    ((my_score - best_opp) / DEFAULT_WINNING_SCORE as f32).clamp(-1.0, 1.0)
 }
 
 /// Plugs Splendor into the generic `GumbelSelfPlayEngine` & `BatchedEvalEngine`.
@@ -73,10 +85,7 @@ impl TrainingGame for SplendorTrainingGame {
     const MAX_STEPS_PER_GAME: u32 = 340;
 
     fn new_state(num_players: usize, deal_seed: u64) -> Self::State {
-        let players: Vec<String> = (0..num_players).map(|i| format!("p{i}")).collect();
-        SplendorMatch::setup(&players, Some(deal_seed), &BTreeMap::new())
-            .expect("valid Splendor setup")
-            .state
+        SplendorState::new_for_training(num_players, deal_seed)
     }
 
     fn encode_augmented_sample(

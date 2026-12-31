@@ -57,7 +57,7 @@ Pre-game room settings: `set timeout <sec|off>` · `set target_score <5-30>`.
 
 | File | Responsibility |
 | :--- | :--- |
-| [`cards.json`](../../../docs/assets/splendor/cards.json) | Embedded 90 official cards (40/30/20) & 10 Nobles |
+| [`cards.rs`](cards.rs) | Compile-time static 90 official cards (40/30/20), 10 Nobles & derived bounds |
 | [`models.rs`](models.rs) | `Card`, `Noble`, `PlayerState`, `SplendorState`, `SplendorMove`, `compute_payment` |
 | [`rules.rs`](rules.rs) | Single-source-of-truth pure rules (`apply_move`) & 72-action `legal_mask_with_perm` |
 | [`lib.rs`](lib.rs) | `SplendorFactory` & `SplendorMatch` (`GameMatch` JSON adapter, events, view redaction) |

@@ -63,7 +63,7 @@ pub fn heuristic_action_id(state: &SplendorState) -> usize {
                 if dist > 0 {
                     let metric = dist as f64
                         - card.points as f64 * pt_w
-                        - noble_w[card.bonus] as f64 * 0.3
+                        - noble_w[card.bonus as usize] as f64 * 0.3
                         - bias;
                     if metric < best_metric {
                         best_metric = metric;
@@ -93,11 +93,11 @@ pub fn heuristic_action_id(state: &SplendorState) -> usize {
                 .max_by_key(|&a| match a {
                     0..=11 => {
                         let c = &state.board[a / 4][a % 4];
-                        1000 + c.points as i64 * 120 + noble_w[c.bonus] * 35 + ((a / 4) as i64 + 1) * 12
+                        1000 + c.points as i64 * 120 + noble_w[c.bonus as usize] * 35 + ((a / 4) as i64 + 1) * 12
                     }
                     12..=14 => {
                         let c = &me.reserved[a - ACTION_BUY_RESERVED_START].card;
-                        1000 + c.points as i64 * 120 + noble_w[c.bonus] * 35 + 15
+                        1000 + c.points as i64 * 120 + noble_w[c.bonus as usize] * 35 + 15
                     }
                     15..=26 => 110 + gold_bonus,
                     27..=29 => 60 + gold_bonus,
@@ -134,7 +134,7 @@ pub fn strong_heuristic_action_id(state: &SplendorState) -> usize {
     let mut best_score = f32::NEG_INFINITY;
 
     for &a in &legal {
-        let mut next = state.clone();
+        let mut next = *state;
         if apply_action_id(&mut next, a).is_err() {
             continue;
         }
@@ -229,7 +229,7 @@ pub fn heuristic_mcts_action_id(
                 if !mask[a] {
                     continue;
                 }
-                let mut next = self.0.clone();
+                let mut next = self.0;
                 if apply_action_id(&mut next, a).is_ok() {
                     let score = if next.is_over {
                         terminal_values(&next)[actor] * 10.0
@@ -260,10 +260,10 @@ pub fn heuristic_mcts_action_id(
         fn determinize(&self, viewer_idx: usize, rng: &mut dyn RngCore) -> Box<dyn NeuralState> {
             Box::new(Self(determinize_by_idx(&self.0, viewer_idx, rng)))
         }
-        fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(Self(self.0.clone())) }
+        fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(Self(self.0)) }
     }
 
-    let hs = HeurState(state.clone());
+    let hs = HeurState(*state);
     run_determinized_mcts(&hs, &cfg, rng, |packed, _mask| {
         let vals = packed[..MAX_PLAYERS].to_vec();
         let logits = packed[MAX_PLAYERS..MAX_PLAYERS + ACTION_DIM].to_vec();
@@ -274,9 +274,9 @@ pub fn heuristic_mcts_action_id(
 pub fn eval_player_potential(state: &SplendorState, p: &PlayerState) -> f32 {
     let card_threat = |c: &Card, pt_w: f32, base: f32| -> f32 {
         let dist: u32 = (0..NUM_COLORS)
-            .map(|col| c.cost[col].saturating_sub(p.bonuses[col]).saturating_sub(p.gems[col]))
+            .map(|col| c.cost[col].saturating_sub(p.bonuses[col]).saturating_sub(p.gems[col]) as u32)
             .sum();
-        let eff = dist.saturating_sub(p.gold);
+        let eff = dist.saturating_sub(p.gold as u32);
         (c.points as f32 * pt_w + base) / (1.0 + eff as f32 * 0.75)
     };
 
@@ -301,15 +301,15 @@ pub fn eval_player_potential(state: &SplendorState, p: &PlayerState) -> f32 {
         .iter()
         .map(|n| {
             let short: u32 = (0..NUM_COLORS)
-                .map(|c| n.cost[c].saturating_sub(p.bonuses[c]))
+                .map(|c| n.cost[c].saturating_sub(p.bonuses[c]) as u32)
                 .sum();
             if short <= 5 { ((6 - short) as f32).powi(2) * 0.08 } else { 0.0 }
         })
         .sum();
 
     let win_f = state.winning_score as f32;
-    let score_w = if p.score + 4 >= state.winning_score { 2.6 } else { 1.8 };
-    let win_bonus = if p.score >= state.winning_score {
+    let score_w = if p.score as u32 + 4 >= state.winning_score { 2.6 } else { 1.8 };
+    let win_bonus = if p.score as u32 >= state.winning_score {
         6.0 + (p.score as f32 - win_f) * 2.0
     } else {
         0.0
@@ -317,8 +317,8 @@ pub fn eval_player_potential(state: &SplendorState, p: &PlayerState) -> f32 {
 
     p.score as f32 * score_w
         + win_bonus
-        + p.bonuses.iter().sum::<u32>() as f32 * 1.15
-        + p.gems.iter().sum::<u32>() as f32 * 0.22
+        + p.bonuses.iter().map(|&x| x as u32).sum::<u32>() as f32 * 1.15
+        + p.gems.iter().map(|&x| x as u32).sum::<u32>() as f32 * 0.22
         + p.gold as f32 * 0.42
         + top1 * 0.55
         + top2 * 0.20

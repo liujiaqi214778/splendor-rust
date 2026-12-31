@@ -12,9 +12,12 @@ use rand::Rng;
 use rand::rngs::StdRng;
 
 use crate::base::{NeuralState, RuleError};
-use crate::mcts::{MAX_SEATS, rel_to_abs_zero_mean, softmax_slice};
+use crate::mcts::{MAX_SEATS, rel_to_abs_zero_mean, softmax_in_place, softmax_into};
 
 const NONE_NODE: u32 = u32::MAX;
+/// Stack-allocated scratch capacity for zero-allocation interior MCTS selection
+/// (covers all games with <= 128 legal moves per node; transparently falls back to heap above).
+const STACK_ACTION_CAP: usize = 128;
 
 /// Game-agnostic search state contract for zero-vtable batched tree search.
 pub trait SearchState: Clone + Send {
@@ -25,7 +28,17 @@ pub trait SearchState: Clone + Send {
     fn action_dim(&self) -> usize;
     fn fallback_action_id(&self) -> usize;
     fn encode_obs(&self) -> Vec<f32>;
+    /// Optional zero-allocation observation writer (writes directly into caller slice, e.g. pinned RAM).
+    fn encode_obs_into(&self, out: &mut [f32]) {
+        let v = self.encode_obs();
+        out[..v.len()].copy_from_slice(&v);
+    }
     fn legal_actions(&self) -> Vec<usize>;
+    /// Optional zero-allocation legal action filler reusing `out`'s existing capacity.
+    fn fill_legal_actions(&self, out: &mut Vec<usize>) {
+        out.clear();
+        out.extend(self.legal_actions());
+    }
     fn step_action(&mut self, action_id: usize) -> Result<(), RuleError>;
     fn terminal_values(&self) -> Vec<f32>;
     fn determinize(&self, viewer_idx: usize, rng: &mut StdRng) -> Self;
@@ -88,44 +101,66 @@ struct GNode<S: SearchState> {
 
 impl<S: SearchState> GNode<S> {
     fn from_eval(state: S, raw_logits: &[f32], abs_vals: &[f32; MAX_SEATS]) -> Self {
-        let actor_idx = state.current_player_idx();
-        let legal = state.legal_actions();
-        let k = legal.len();
+        let mut node = Self {
+            actor_idx: 0,
+            state,
+            legal: Vec::with_capacity(32),
+            logits: Vec::with_capacity(32),
+            priors: Vec::with_capacity(32),
+            visits: Vec::with_capacity(32),
+            value_sum: Vec::with_capacity(32),
+            children: Vec::with_capacity(32),
+            total_visits: 0,
+            raw_value: 0.0,
+        };
+        node.populate_from_eval(raw_logits, abs_vals);
+        node
+    }
 
-        let mut logits = Vec::with_capacity(k);
+    fn reset_from_eval(&mut self, state: S, raw_logits: &[f32], abs_vals: &[f32; MAX_SEATS]) {
+        self.state = state;
+        self.populate_from_eval(raw_logits, abs_vals);
+    }
+
+    fn populate_from_eval(&mut self, raw_logits: &[f32], abs_vals: &[f32; MAX_SEATS]) {
+        self.actor_idx = self.state.current_player_idx();
+        self.state.fill_legal_actions(&mut self.legal);
+        let k = self.legal.len();
+
+        self.logits.clear();
         let mut max_l = f32::NEG_INFINITY;
-        for &a in &legal {
+        for &a in &self.legal {
             let v = raw_logits.get(a).copied().unwrap_or(0.0);
             let v = if v.is_finite() { v } else { 0.0 };
             if v > max_l {
                 max_l = v;
             }
-            logits.push(v);
+            self.logits.push(v);
         }
         if max_l.is_finite() {
-            for l in &mut logits {
+            for l in &mut self.logits {
                 *l -= max_l;
             }
         }
-        let priors = softmax_slice(&logits, 1.0);
-        let raw_value = abs_vals[actor_idx];
-        Self {
-            state,
-            actor_idx,
-            legal,
-            logits,
-            priors,
-            visits: vec![0; k],
-            value_sum: vec![0.0; k],
-            children: vec![NONE_NODE; k],
-            total_visits: 0,
-            raw_value,
-        }
+
+        self.priors.resize(k, 0.0);
+        softmax_into(&self.logits, 1.0, &mut self.priors);
+        self.visits.clear();
+        self.visits.resize(k, 0);
+        self.value_sum.clear();
+        self.value_sum.resize(k, 0.0);
+        self.children.clear();
+        self.children.resize(k, NONE_NODE);
+        self.total_visits = 0;
+        self.raw_value = abs_vals[self.actor_idx];
     }
 
-    /// Completed Q-values via `v_mix` (Danihelka et al. Eq. 33) + `mctx` min-max rescaling.
-    fn completed_q_and_scale(&self, c_visit: f32, c_scale: f32) -> (Vec<f32>, f32) {
+    /// Zero-allocation Completed Q-values via `v_mix` (Danihelka et al. Eq. 33) + `mctx` min-max
+    /// rescaling written directly into `out[..k]`. Returns `scale`.
+    #[inline]
+    fn completed_q_into(&self, c_visit: f32, c_scale: f32, out: &mut [f32]) -> f32 {
         let k = self.legal.len();
+        debug_assert!(out.len() >= k);
         let v_raw = 0.5 * (self.raw_value.clamp(-1.0, 1.0) + 1.0);
         let mut sum_pi = 0.0f32;
         let mut sum_pi_q = 0.0f32;
@@ -150,20 +185,16 @@ impl<S: SearchState> GNode<S> {
             v_raw
         };
 
-        let mut comp_q = Vec::with_capacity(k);
-        for i in 0..k {
-            let n = self.visits[i];
-            if n > 0 {
-                comp_q.push(0.5 * ((self.value_sum[i] / (n as f32)).clamp(-1.0, 1.0) + 1.0));
-            } else {
-                comp_q.push(v_mix);
-            }
-        }
-
-        // DeepMind mctx `rescale_values=True` with safe floor to prevent amplifying tiny noise
         let mut min_q = v_mix;
         let mut max_q = v_mix;
-        for &q in &comp_q {
+        for i in 0..k {
+            let n = self.visits[i];
+            let q = if n > 0 {
+                0.5 * ((self.value_sum[i] / (n as f32)).clamp(-1.0, 1.0) + 1.0)
+            } else {
+                v_mix
+            };
+            out[i] = q;
             if q < min_q {
                 min_q = q;
             }
@@ -171,29 +202,40 @@ impl<S: SearchState> GNode<S> {
                 max_q = q;
             }
         }
-        let span = (max_q - min_q).max(0.10);
-        for q in &mut comp_q {
-            *q = (*q - min_q) / span;
+
+        // DeepMind mctx `rescale_values=True` with safe floor to prevent amplifying tiny noise
+        let inv_span = 1.0 / (max_q - min_q).max(0.10);
+        for q in &mut out[..k] {
+            *q = (*q - min_q) * inv_span;
         }
-        let scale = (c_visit + max_v as f32) * c_scale;
-        (comp_q, scale)
+        (c_visit + max_v as f32) * c_scale
     }
 
-    /// Improved policy `softmax(logits + sigma(completed_q))` over legal actions.
-    fn improved_policy(&self, c_visit: f32, c_scale: f32) -> Vec<f32> {
-        let (comp_q, scale) = self.completed_q_and_scale(c_visit, c_scale);
-        let shifted: Vec<f32> = self
-            .logits
-            .iter()
-            .zip(comp_q.iter())
-            .map(|(&l, &q)| l + scale * q)
-            .collect();
-        softmax_slice(&shifted, 1.0)
+    /// Zero-allocation improved policy `softmax(logits + sigma(completed_q))` written into `out[..k]`.
+    #[inline]
+    fn improved_policy_into(&self, c_visit: f32, c_scale: f32, out: &mut [f32]) {
+        let k = self.legal.len();
+        let scale = self.completed_q_into(c_visit, c_scale, &mut out[..k]);
+        for i in 0..k {
+            out[i] = self.logits[i] + scale * out[i];
+        }
+        softmax_in_place(&mut out[..k]);
     }
 
     /// Deterministic interior selection (`mctx` Eq. 12): `argmax_a (pi'(a) - N(a)/(1+sum N))`.
+    /// Uses a stack-allocated `[f32; STACK_ACTION_CAP]` buffer (zero heap allocations for `k <= 128`).
+    #[inline]
     fn select_interior_edge(&self, c_visit: f32, c_scale: f32) -> usize {
-        let pi = self.improved_policy(c_visit, c_scale);
+        let k = self.legal.len();
+        let mut stack_buf = [0.0f32; STACK_ACTION_CAP];
+        let mut heap_buf = Vec::new();
+        let pi: &mut [f32] = if k <= STACK_ACTION_CAP {
+            &mut stack_buf[..k]
+        } else {
+            heap_buf.resize(k, 0.0);
+            &mut heap_buf
+        };
+        self.improved_policy_into(c_visit, c_scale, pi);
         let denom = 1.0 + self.total_visits as f32;
         let mut best_i = 0usize;
         let mut best_s = f32::NEG_INFINITY;
@@ -212,7 +254,6 @@ struct PendingLeaf<S: SearchState> {
     parent_idx: usize,
     edge_i: usize,
     next_state: S,
-    path: Vec<(usize, usize)>,
 }
 
 enum SearchStateMachine<S: SearchState> {
@@ -222,10 +263,15 @@ enum SearchStateMachine<S: SearchState> {
 }
 
 /// Reusable arena-backed Gumbel AlphaZero search tree for a single active game slot.
+///
+/// Reuses both node storage (`Vec<GNode<S>>` slab + inner `Vec` capacities) and traversal
+/// scratch path across moves to keep per-ply heap allocations at zero in steady state.
 pub struct GumbelTree<S: SearchState> {
     nodes: Vec<GNode<S>>,
+    node_count: usize,
     gumbel: Vec<f32>,
     active: Vec<usize>,
+    scratch_path: Vec<(usize, usize)>,
     num_phases: usize,
     sims_done: usize,
     phase_cursor: usize,
@@ -243,9 +289,11 @@ impl<S: SearchState> Default for GumbelTree<S> {
 impl<S: SearchState> GumbelTree<S> {
     pub fn new() -> Self {
         Self {
-            nodes: Vec::with_capacity(64),
-            gumbel: Vec::new(),
-            active: Vec::new(),
+            nodes: Vec::with_capacity(65),
+            node_count: 0,
+            gumbel: Vec::with_capacity(32),
+            active: Vec::with_capacity(16),
+            scratch_path: Vec::with_capacity(16),
             num_phases: 1,
             sims_done: 0,
             phase_cursor: 0,
@@ -256,14 +304,35 @@ impl<S: SearchState> GumbelTree<S> {
     }
 
     pub fn reset(&mut self) {
-        self.nodes.clear();
+        self.node_count = 0;
         self.gumbel.clear();
         self.active.clear();
+        self.scratch_path.clear();
         self.sims_done = 0;
         self.phase_cursor = 0;
         self.phase_visits_done = 0;
         self.phase_visits_target = 0;
         self.state = SearchStateMachine::Idle;
+    }
+
+    #[inline]
+    fn alloc_node(&mut self, state: S, raw_logits: &[f32], abs_vals: &[f32; MAX_SEATS]) -> u32 {
+        let idx = self.node_count;
+        if idx < self.nodes.len() {
+            self.nodes[idx].reset_from_eval(state, raw_logits, abs_vals);
+        } else {
+            self.nodes.push(GNode::from_eval(state, raw_logits, abs_vals));
+        }
+        self.node_count += 1;
+        idx as u32
+    }
+
+    /// Determinize hidden info for the current actor and write the root observation into `obs_out`.
+    pub fn start_root_into(&mut self, real_state: &S, rng: &mut StdRng, obs_out: &mut [f32]) {
+        self.reset();
+        let det = real_state.determinize(real_state.current_player_idx(), rng);
+        det.encode_obs_into(obs_out);
+        self.state = SearchStateMachine::AwaitRoot { det_state: det };
     }
 
     /// Determinize hidden info for the current actor and return the root observation to evaluate.
@@ -297,8 +366,28 @@ impl<S: SearchState> GumbelTree<S> {
 
     /// Return root `(legal_actions, centered_logits, visits, value_sum)` for multi-world aggregation.
     pub fn root_stats(&self) -> Option<(&[usize], &[f32], &[u32], &[f32])> {
-        let root = self.nodes.first()?;
+        if self.node_count == 0 {
+            return None;
+        }
+        let root = &self.nodes[0];
         Some((&root.legal, &root.logits, &root.visits, &root.value_sum))
+    }
+
+    /// Feed neural eval `(logits, rel_vals)` and advance until either another leaf observation
+    /// is written into `obs_out` (`Ok(())`) or the move search completes (`Err(SearchOutcome)`).
+    pub fn feed_eval_into(
+        &mut self,
+        raw_logits: &[f32],
+        rel_vals: &[f32],
+        num_players: usize,
+        cfg: GumbelConfig,
+        rng: &mut StdRng,
+        obs_out: &mut [f32],
+    ) -> Result<(), SearchOutcome> {
+        self.ingest_eval(raw_logits, rel_vals, num_players, cfg, rng)?;
+        let leaf = self.advance_to_pending_leaf(cfg)?;
+        leaf.encode_obs_into(obs_out);
+        Ok(())
     }
 
     /// Feed neural eval `(logits, rel_vals)` and advance until either another leaf observation
@@ -311,6 +400,19 @@ impl<S: SearchState> GumbelTree<S> {
         cfg: GumbelConfig,
         rng: &mut StdRng,
     ) -> Result<Vec<f32>, SearchOutcome> {
+        self.ingest_eval(raw_logits, rel_vals, num_players, cfg, rng)?;
+        let leaf = self.advance_to_pending_leaf(cfg)?;
+        Ok(leaf.encode_obs())
+    }
+
+    fn ingest_eval(
+        &mut self,
+        raw_logits: &[f32],
+        rel_vals: &[f32],
+        num_players: usize,
+        cfg: GumbelConfig,
+        rng: &mut StdRng,
+    ) -> Result<(), SearchOutcome> {
         let prev = std::mem::replace(&mut self.state, SearchStateMachine::Idle);
         match prev {
             SearchStateMachine::AwaitRoot { det_state } => {
@@ -318,7 +420,8 @@ impl<S: SearchState> GumbelTree<S> {
                 let action_dim = det_state.action_dim();
                 let fallback = det_state.fallback_action_id();
                 let abs_vals = rel_to_abs_zero_mean(rel_vals, actor_idx, num_players);
-                let root = GNode::from_eval(det_state, raw_logits, &abs_vals);
+                self.alloc_node(det_state, raw_logits, &abs_vals);
+                let root = &self.nodes[0];
                 let k = root.legal.len();
                 let root_v = root.raw_value;
 
@@ -348,49 +451,50 @@ impl<S: SearchState> GumbelTree<S> {
                     });
                 }
 
-                self.gumbel = if cfg.add_gumbel {
-                    let g_scale = if root.state.round_num() <= 12 { 1.0f32 } else { 0.25f32 };
-                    (0..k).map(|_| g_scale * sample_gumbel(rng)).collect()
+                let round_num = root.state.round_num();
+                self.gumbel.clear();
+                if cfg.add_gumbel {
+                    let g_scale = if round_num <= 12 { 1.0f32 } else { 0.25f32 };
+                    self.gumbel.extend((0..k).map(|_| g_scale * sample_gumbel(rng)));
                 } else {
-                    vec![0.0; k]
-                };
+                    self.gumbel.resize(k, 0.0);
+                }
 
-                let mut order: Vec<usize> = (0..k).collect();
-                order.sort_by(|&a, &b| {
-                    let sa = self.gumbel[a] + root.logits[a];
-                    let sb = self.gumbel[b] + root.logits[b];
+                self.active.clear();
+                self.active.extend(0..k);
+                let root_logits = &self.nodes[0].logits;
+                let gumbel = &self.gumbel;
+                self.active.sort_by(|&a, &b| {
+                    let sa = gumbel[a] + root_logits[a];
+                    let sb = gumbel[b] + root_logits[b];
                     sb.total_cmp(&sa)
                 });
                 let m = cfg.max_considered.max(2).min(k);
-                order.truncate(m);
+                self.active.truncate(m);
 
                 self.num_phases = ((m as f32).log2().ceil() as usize).max(1);
-                self.active = order;
                 self.sims_done = 0;
                 self.phase_cursor = 0;
                 self.phase_visits_done = 0;
                 self.phase_visits_target =
                     Self::compute_phase_target(m, cfg.num_sims, cfg.num_sims, self.num_phases);
-                self.nodes.push(root);
             }
             SearchStateMachine::AwaitLeaf { pending } => {
                 let actor_idx = pending.next_state.current_player_idx();
                 let abs_vals = rel_to_abs_zero_mean(rel_vals, actor_idx, num_players);
-                let new_idx = self.nodes.len() as u32;
-                let node = GNode::from_eval(pending.next_state, raw_logits, &abs_vals);
-                self.nodes.push(node);
+                let new_idx = self.alloc_node(pending.next_state, raw_logits, &abs_vals);
                 self.nodes[pending.parent_idx].children[pending.edge_i] = new_idx;
-                self.backup(&pending.path, &abs_vals);
+                self.backup_scratch_path(&abs_vals);
                 self.sims_done += 1;
             }
             SearchStateMachine::Idle => unreachable!("feed_eval called while Idle"),
         }
-
-        self.advance_search(cfg)
+        Ok(())
     }
 
-    fn backup(&mut self, path: &[(usize, usize)], abs_vals: &[f32; MAX_SEATS]) {
-        for &(node_idx, edge_i) in path {
+    #[inline]
+    fn backup_scratch_path(&mut self, abs_vals: &[f32; MAX_SEATS]) {
+        for &(node_idx, edge_i) in &self.scratch_path {
             let node = &mut self.nodes[node_idx];
             node.total_visits += 1;
             node.visits[edge_i] += 1;
@@ -398,17 +502,28 @@ impl<S: SearchState> GumbelTree<S> {
         }
     }
 
-    fn advance_search(&mut self, cfg: GumbelConfig) -> Result<Vec<f32>, SearchOutcome> {
+    fn advance_to_pending_leaf(&mut self, cfg: GumbelConfig) -> Result<&S, SearchOutcome> {
         loop {
             if self.sims_done >= cfg.num_sims || self.active.len() <= 1 {
                 return Err(self.finalize_root(cfg));
             }
 
             if self.phase_visits_done >= self.phase_visits_target {
-                let (comp_q, scale) = self.nodes[0].completed_q_and_scale(cfg.c_visit, cfg.c_scale);
+                let k = self.nodes[0].legal.len();
+                let mut stack_q = [0.0f32; STACK_ACTION_CAP];
+                let mut heap_q = Vec::new();
+                let comp_q: &mut [f32] = if k <= STACK_ACTION_CAP {
+                    &mut stack_q[..k]
+                } else {
+                    heap_q.resize(k, 0.0);
+                    &mut heap_q
+                };
+                let scale = self.nodes[0].completed_q_into(cfg.c_visit, cfg.c_scale, comp_q);
+                let root_logits = &self.nodes[0].logits;
+                let gumbel = &self.gumbel;
                 self.active.sort_by(|&a, &b| {
-                    let sa = self.gumbel[a] + self.nodes[0].logits[a] + scale * comp_q[a];
-                    let sb = self.gumbel[b] + self.nodes[0].logits[b] + scale * comp_q[b];
+                    let sa = gumbel[a] + root_logits[a] + scale * comp_q[a];
+                    let sb = gumbel[b] + root_logits[b] + scale * comp_q[b];
                     sb.total_cmp(&sa)
                 });
                 let next_k = (self.active.len() / 2).max(1);
@@ -430,43 +545,44 @@ impl<S: SearchState> GumbelTree<S> {
                 self.phase_visits_done += 1;
             }
 
-            let mut path: Vec<(usize, usize)> = Vec::with_capacity(16);
+            self.scratch_path.clear();
             let mut cur_node = 0usize;
             let mut cur_edge = root_edge;
 
             loop {
-                path.push((cur_node, cur_edge));
+                self.scratch_path.push((cur_node, cur_edge));
                 let child_u32 = self.nodes[cur_node].children[cur_edge];
                 if child_u32 == NONE_NODE {
                     let act = self.nodes[cur_node].legal[cur_edge];
                     let mut next = self.nodes[cur_node].state.clone();
                     if next.step_action(act).is_err() {
-                        self.backup(&path, &[-1.0; MAX_SEATS]);
+                        self.backup_scratch_path(&[-1.0; MAX_SEATS]);
                         self.sims_done += 1;
                         break;
                     }
                     if next.is_over() {
                         let tv = term_to_fixed(&next.terminal_values());
-                        self.backup(&path, &tv);
+                        self.backup_scratch_path(&tv);
                         self.sims_done += 1;
                         break;
                     }
-                    let obs = next.encode_obs();
                     self.state = SearchStateMachine::AwaitLeaf {
                         pending: PendingLeaf {
                             parent_idx: cur_node,
                             edge_i: cur_edge,
                             next_state: next,
-                            path,
                         },
                     };
-                    return Ok(obs);
+                    if let SearchStateMachine::AwaitLeaf { pending } = &self.state {
+                        return Ok(&pending.next_state);
+                    }
+                    unreachable!();
                 } else {
                     cur_node = child_u32 as usize;
                     if self.nodes[cur_node].state.is_over() || self.nodes[cur_node].legal.is_empty()
                     {
                         let tv = term_to_fixed(&self.nodes[cur_node].state.terminal_values());
-                        self.backup(&path, &tv);
+                        self.backup_scratch_path(&tv);
                         self.sims_done += 1;
                         break;
                     }
@@ -478,23 +594,37 @@ impl<S: SearchState> GumbelTree<S> {
 
     fn finalize_root(&self, cfg: GumbelConfig) -> SearchOutcome {
         let root = &self.nodes[0];
+        let k = root.legal.len();
         let action_dim = root.state.action_dim();
-        let (comp_q, scale) = root.completed_q_and_scale(cfg.c_visit, cfg.c_scale);
+
+        let mut stack_buf = [0.0f32; STACK_ACTION_CAP];
+        let mut heap_buf = Vec::new();
+        let buf: &mut [f32] = if k <= STACK_ACTION_CAP {
+            &mut stack_buf[..k]
+        } else {
+            heap_buf.resize(k, 0.0);
+            &mut heap_buf
+        };
+        let scale = root.completed_q_into(cfg.c_visit, cfg.c_scale, buf);
 
         let best_edge = self
             .active
             .iter()
             .copied()
             .max_by(|&a, &b| {
-                let sa = self.gumbel[a] + root.logits[a] + scale * comp_q[a];
-                let sb = self.gumbel[b] + root.logits[b] + scale * comp_q[b];
+                let sa = self.gumbel[a] + root.logits[a] + scale * buf[a];
+                let sb = self.gumbel[b] + root.logits[b] + scale * buf[b];
                 sa.total_cmp(&sb)
             })
             .unwrap_or(0);
 
-        let pi_vec = root.improved_policy(cfg.c_visit, cfg.c_scale);
+        for i in 0..k {
+            buf[i] = root.logits[i] + scale * buf[i];
+        }
+        softmax_in_place(buf);
+
         let mut improved_pi = vec![0.0f32; action_dim];
-        for (&act, &p) in root.legal.iter().zip(pi_vec.iter()) {
+        for (&act, &p) in root.legal.iter().zip(buf.iter()) {
             improved_pi[act] = p;
         }
 

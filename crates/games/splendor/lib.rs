@@ -1,7 +1,8 @@
 //! Splendor `GameFactory` & `GameMatch` adapter (JSON action parsing, events, view cropping).
 //!
 //! Module layout:
-//! - `models.rs`: domain structs & embedded card deck
+//! - `cards.rs`: compile-time static card/noble catalog & derived bounds (zero JSON parsing)
+//! - `models.rs`: domain structs & gem payment helpers
 //! - `rules.rs`: pure state transitions & legal action mask
 //! - `encoding.rs`: 72-action table, 5! color symmetry, 541-dim obs & `NeuralState`
 //! - `bots.rs`: built-in 0-ply, 1-ply, and Heuristic-MCTS baselines
@@ -10,6 +11,7 @@
 
 pub mod ai;
 pub mod bots;
+pub mod cards;
 pub mod encoding;
 pub mod models;
 mod rules;
@@ -30,10 +32,11 @@ use ai::{
     PAIRS, TRIPLES, action_id_to_json, heuristic_action_id, json_to_action_id,
 };
 pub use models::{
-    COLOR_CODES, COLOR_NAMES, Card, DEFAULT_WINNING_SCORE, MAX_RESERVED, MAX_TOKENS, NUM_COLORS,
-    Noble, PlayerState, ReservedCard, SplendorMove, SplendorState, TurnPhase, parse_gem_color,
+    COLOR_CODES, COLOR_NAMES, Card, DEFAULT_WINNING_SCORE, InlineVec, MAX_RESERVED, MAX_TOKENS,
+    NUM_COLORS, Noble, PlayerState, ReservedCard, SplendorMove, SplendorState, TurnPhase,
+    parse_gem_color,
 };
-use models::{compute_payment, load_embedded_cards};
+use models::compute_payment;
 use rules::{ActionSummary, MoveOutcome};
 
 // ======================================================================
@@ -94,6 +97,9 @@ impl GameFactory for SplendorFactory {
 #[derive(Clone)]
 pub struct SplendorMatch {
     pub state: SplendorState,
+    pub player_names: Vec<String>,
+    pub purchased: Vec<Vec<Card>>,
+    pub result: Option<Value>,
 }
 
 impl SplendorMatch {
@@ -121,47 +127,40 @@ impl SplendorMatch {
 
         let mut order = player_ids.to_vec();
         order.shuffle(&mut rng);
-        let players = order.into_iter().map(PlayerState::new).collect();
 
-        let (mut decks, mut all_nobles) = load_embedded_cards();
-        for deck in &mut decks {
-            deck.shuffle(&mut rng);
-        }
-        all_nobles.shuffle(&mut rng);
-
-        let mut board: [Vec<Card>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for tier in 0..3 {
-            for _ in 0..4 {
-                if let Some(card) = decks[tier].pop() {
-                    board[tier].push(card);
-                }
-            }
-        }
-
-        let gem_per_color = match num {
-            2 => 4,
-            3 => 5,
-            _ => 7,
-        };
+        let state = SplendorState::new_shuffled(num, winning_score, &mut rng);
 
         Ok(Self {
-            state: SplendorState {
-                players,
-                bank_gems: [gem_per_color; NUM_COLORS],
-                bank_gold: 5,
-                decks,
-                board,
-                nobles: all_nobles.into_iter().take(num + 1).collect(),
-                current_idx: 0,
-                round_num: 1,
-                winning_score,
-                phase: TurnPhase::Main,
-                eligible_nobles: Vec::new(),
-                final_round: false,
-                is_over: false,
-                result: None,
-            },
+            state,
+            player_names: order,
+            purchased: vec![Vec::new(); num],
+            result: None,
         })
+    }
+
+    #[inline]
+    pub fn current_player_id(&self) -> Option<&str> {
+        if self.state.is_over {
+            None
+        } else {
+            self.player_names.get(self.state.current_idx).map(String::as_str)
+        }
+    }
+
+    #[inline]
+    pub fn player_idx(&self, name: &str) -> Option<usize> {
+        self.player_names.iter().position(|n| n == name)
+    }
+
+    #[inline]
+    pub fn player(&self, name: &str) -> Option<&PlayerState> {
+        self.player_idx(name).and_then(|i| self.state.players.get(i))
+    }
+
+    #[inline]
+    pub fn player_mut(&mut self, name: &str) -> Option<&mut PlayerState> {
+        let idx = self.player_idx(name)?;
+        self.state.players.get_mut(idx)
     }
 
     pub fn apply_action_sync(
@@ -173,7 +172,6 @@ impl SplendorMatch {
             return Err(RuleError::new("Game is already over"));
         }
         let current = self
-            .state
             .current_player_id()
             .ok_or_else(|| RuleError::new("No active player"))?;
         if player_id != current {
@@ -182,12 +180,18 @@ impl SplendorMatch {
             )));
         }
 
+        let actor_idx = self.state.current_idx;
         let mv = parse_json_move(action, self.state.phase)?;
         let outcome = self.state.apply_move(&mv)?;
-        Ok(self.format_outcome(player_id, outcome))
+        Ok(self.format_outcome(actor_idx, player_id, outcome))
     }
 
-    fn format_outcome(&mut self, player_id: &str, outcome: MoveOutcome) -> Vec<DomainEvent> {
+    fn format_outcome(
+        &mut self,
+        actor_idx: usize,
+        player_id: &str,
+        outcome: MoveOutcome,
+    ) -> Vec<DomainEvent> {
         let mut events = Vec::new();
         match outcome.action {
             ActionSummary::TakeGems(delta) => {
@@ -207,7 +211,7 @@ impl SplendorMatch {
                         "Tier-{} slot #{} ({}, {}pt)",
                         card.tier,
                         s + 1,
-                        COLOR_CODES[card.bonus],
+                        COLOR_CODES[card.bonus as usize],
                         card.points
                     ),
                     None => format!("a blind Tier-{} card from deck", card.tier),
@@ -225,20 +229,26 @@ impl SplendorMatch {
                 ));
             }
             ActionSummary::BuyBoard(card) => {
+                if let Some(hist) = self.purchased.get_mut(actor_idx) {
+                    hist.push(card);
+                }
                 events.push(DomainEvent::new(
                     "buy_card",
                     format!(
                         "{player_id} bought Tier-{} card (+{} bonus, +{} pt).",
-                        card.tier, COLOR_CODES[card.bonus], card.points
+                        card.tier, COLOR_CODES[card.bonus as usize], card.points
                     ),
                 ));
             }
             ActionSummary::BuyReserved(card) => {
+                if let Some(hist) = self.purchased.get_mut(actor_idx) {
+                    hist.push(card);
+                }
                 events.push(DomainEvent::new(
                     "redeem_card",
                     format!(
                         "{player_id} redeemed reserved Tier-{} card (+{} bonus, +{} pt).",
-                        card.tier, COLOR_CODES[card.bonus], card.points
+                        card.tier, COLOR_CODES[card.bonus as usize], card.points
                     ),
                 ));
             }
@@ -260,7 +270,7 @@ impl SplendorMatch {
         }
 
         if outcome.entered_discard {
-            let total = self.state.player(player_id).map(|p| p.total_tokens()).unwrap_or(0);
+            let total = self.player(player_id).map(|p| p.total_tokens()).unwrap_or(0);
             events.push(DomainEvent::new(
                 "discard_required",
                 format!(
@@ -280,7 +290,7 @@ impl SplendorMatch {
                 .state
                 .eligible_nobles
                 .iter()
-                .map(|i| (i + 1).to_string())
+                .map(|&i| (i as usize + 1).to_string())
                 .collect();
             events.push(DomainEvent::new(
                 "choose_noble_required",
@@ -328,26 +338,31 @@ impl SplendorMatch {
             "rankings": rankings,
             "summary": summary,
         });
-        self.state.result = Some(result.clone());
+        self.result = Some(result.clone());
         vec![DomainEvent::with_payload("game_over", summary, result)]
     }
 
     fn build_rankings(&self) -> Vec<Value> {
-        let mut entries: Vec<&PlayerState> = self.state.players.iter().collect();
-        entries.sort_by(|a, b| {
+        let mut entries: Vec<(&str, &PlayerState)> = self
+            .player_names
+            .iter()
+            .map(String::as_str)
+            .zip(self.state.players.iter())
+            .collect();
+        entries.sort_by(|(na, a), (nb, b)| {
             b.score
                 .cmp(&a.score)
                 .then_with(|| a.purchased_count.cmp(&b.purchased_count))
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| na.cmp(nb))
         });
         entries
             .into_iter()
-            .map(|p| {
+            .map(|(name, p)| {
                 json!({
-                    "name": p.name,
+                    "name": name,
                     "score": p.score,
                     "purchased_count": p.purchased_count,
-                    "nobles_count": p.nobles.len(),
+                    "nobles_count": p.nobles_count,
                 })
             })
             .collect()
@@ -360,18 +375,17 @@ impl GameMatch for SplendorMatch {
     }
 
     fn player_order(&self) -> Vec<String> {
-        self.state.player_names()
+        self.player_names.clone()
     }
 
     fn current_actors(&self) -> Vec<String> {
-        self.state
-            .current_player_id()
+        self.current_player_id()
             .map(|s| vec![s.to_string()])
             .unwrap_or_default()
     }
 
     fn legal_actions(&self, player_id: &str) -> Vec<LegalAction> {
-        let Some(pidx) = self.state.player_idx(player_id) else {
+        let Some(pidx) = self.player_idx(player_id) else {
             return Vec::new();
         };
         let mask = self.state.legal_mask_with_perm(pidx, &IDENTITY_PERM);
@@ -429,7 +443,7 @@ impl GameMatch for SplendorMatch {
                     format!(
                         "#{}({} {}pt cost:{})",
                         i + 1,
-                        COLOR_CODES[c.bonus],
+                        COLOR_CODES[c.bonus as usize],
                         c.points,
                         format_vec_brief(&c.cost)
                     )
@@ -439,11 +453,11 @@ impl GameMatch for SplendorMatch {
         }
 
         out.push("Players:".to_string());
-        for p in &s.players {
-            let you = if p.name == player_id { " (YOU)" } else { "" };
+        for (name, p) in self.player_names.iter().zip(s.players.iter()) {
+            let you = if name == player_id { " (YOU)" } else { "" };
             out.push(format!(
                 "  - {}{you}: {}pt ({}c) tokens={}/10 gems=[{} Y:{}] bonuses=[{}]",
-                p.name,
+                name,
                 p.score,
                 p.purchased_count,
                 p.total_tokens(),
@@ -467,7 +481,7 @@ impl GameMatch for SplendorMatch {
     }
 
     fn handle_timeout(&mut self, player_id: &str) -> Vec<DomainEvent> {
-        if self.state.is_over || self.state.current_player_id() != Some(player_id) {
+        if self.state.is_over || self.current_player_id() != Some(player_id) {
             return Vec::new();
         }
         let pidx = self.state.current_idx;
@@ -477,15 +491,15 @@ impl GameMatch for SplendorMatch {
                 let mut need = p.total_tokens().saturating_sub(MAX_TOKENS);
                 let mut gems = [0u32; NUM_COLORS];
                 for c in 0..NUM_COLORS {
-                    let take = p.gems[c].min(need);
+                    let take = (p.gems[c] as u32).min(need);
                     gems[c] = take;
                     need -= take;
                 }
-                let gold = p.gold.min(need);
+                let gold = (p.gold as u32).min(need);
                 SplendorMove::Discard { gems, gold }
             }
             TurnPhase::ChooseNoble => SplendorMove::ChooseNoble {
-                index: self.state.eligible_nobles[0],
+                index: self.state.eligible_nobles[0] as usize,
             },
             TurnPhase::Main => SplendorMove::Pass,
         };
@@ -493,7 +507,7 @@ impl GameMatch for SplendorMatch {
         let Ok(outcome) = self.state.apply_move(&mv) else {
             return Vec::new();
         };
-        let mut events = self.format_outcome(player_id, outcome);
+        let mut events = self.format_outcome(pidx, player_id, outcome);
         if let Some(first) = events.first_mut() {
             match mv {
                 SplendorMove::Discard { gems, gold } => {
@@ -520,11 +534,13 @@ impl GameMatch for SplendorMatch {
         if self.state.is_over {
             return Vec::new();
         }
-        let Some(idx) = self.state.player_idx(player_id) else {
+        let Some(idx) = self.player_idx(player_id) else {
             return Vec::new();
         };
 
         let removed = self.state.players.remove(idx);
+        self.player_names.remove(idx);
+        self.purchased.remove(idx);
         for c in 0..NUM_COLORS {
             self.state.bank_gems[c] += removed.gems[c];
         }
@@ -539,7 +555,7 @@ impl GameMatch for SplendorMatch {
             self.state.is_over = true;
             self.state.phase = TurnPhase::Main;
             self.state.eligible_nobles.clear();
-            let winners = self.state.player_names();
+            let winners = self.player_names.clone();
             let summary = match winners.first() {
                 Some(w) => format!("Game ended early (not enough players). Winner: {w}."),
                 None => "Game ended with no remaining players.".to_string(),
@@ -550,7 +566,7 @@ impl GameMatch for SplendorMatch {
                 "rankings": self.build_rankings(),
                 "summary": summary,
             });
-            self.state.result = Some(result.clone());
+            self.result = Some(result.clone());
             events.push(DomainEvent::with_payload("game_over", summary, result));
             return events;
         }
@@ -577,12 +593,14 @@ impl GameMatch for SplendorMatch {
             .state
             .players
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(idx, p)| {
+                let name = self.player_names[idx].as_str();
                 let reserved: Vec<Value> = p
                     .reserved
                     .iter()
                     .map(|r| {
-                        let visible = !r.blind || viewer_id == Some(p.name.as_str()) || self.state.is_over;
+                        let visible = !r.blind || viewer_id == Some(name) || self.state.is_over;
                         if visible {
                             json!({
                                 "tier": r.card.tier,
@@ -597,16 +615,21 @@ impl GameMatch for SplendorMatch {
                         }
                     })
                     .collect();
+                let purchased_json: Vec<Value> = self
+                    .purchased
+                    .get(idx)
+                    .map(|cards| cards.iter().map(Card::to_json).collect())
+                    .unwrap_or_default();
                 json!({
-                    "name": p.name,
+                    "name": name,
                     "score": p.score,
                     "gems": p.gems,
                     "gold": p.gold,
                     "total_tokens": p.total_tokens(),
                     "bonuses": p.bonuses,
                     "purchased_count": p.purchased_count,
-                    "purchased": p.purchased.iter().map(Card::to_json).collect::<Vec<_>>(),
-                    "nobles_count": p.nobles.len(),
+                    "purchased": purchased_json,
+                    "nobles_count": p.nobles_count,
                     "reserved": reserved,
                 })
             })
@@ -628,9 +651,9 @@ impl GameMatch for SplendorMatch {
             "winning_score": self.state.winning_score,
             "final_round": self.state.final_round,
             "phase": self.state.phase.as_str(),
-            "current_player": self.state.current_player_id(),
+            "current_player": self.current_player_id(),
             "excess_gems": excess,
-            "eligible_nobles": self.state.eligible_nobles.iter().map(|i| i + 1).collect::<Vec<_>>(),
+            "eligible_nobles": self.state.eligible_nobles.iter().map(|&i| i as usize + 1).collect::<Vec<_>>(),
             "bank": { "gems": self.state.bank_gems, "gold": self.state.bank_gold },
             "nobles": self.state.nobles.iter().map(Noble::to_json).collect::<Vec<_>>(),
             "board": {
@@ -645,7 +668,7 @@ impl GameMatch for SplendorMatch {
             },
             "players": players_view,
             "is_over": self.state.is_over,
-            "result": self.state.result,
+            "result": self.result,
         })
     }
 
@@ -654,11 +677,11 @@ impl GameMatch for SplendorMatch {
     }
 
     fn get_result(&self) -> Option<Value> {
-        self.state.result.clone()
+        self.result.clone()
     }
 
     fn neural_state(&self) -> Option<Box<dyn NeuralState>> {
-        Some(Box::new(self.state.clone()))
+        Some(Box::new(self.state))
     }
 }
 
@@ -756,7 +779,7 @@ fn describe_action(state: &SplendorState, player: &PlayerState, a: usize) -> Str
                 "buy Tier-{} #{} ({} +{}pt, pay {pay})",
                 tier + 1,
                 slot + 1,
-                COLOR_CODES[card.bonus],
+                COLOR_CODES[card.bonus as usize],
                 card.points
             )
         }
@@ -770,7 +793,7 @@ fn describe_action(state: &SplendorState, player: &PlayerState, a: usize) -> Str
                 "redeem R{} (Tier-{} {} +{}pt, pay {pay})",
                 idx + 1,
                 card.tier,
-                COLOR_CODES[card.bonus],
+                COLOR_CODES[card.bonus as usize],
                 card.points
             )
         }
@@ -782,7 +805,7 @@ fn describe_action(state: &SplendorState, player: &PlayerState, a: usize) -> Str
                 "reserve Tier-{} #{} ({} +{}pt{gold_suffix})",
                 tier + 1,
                 slot + 1,
-                COLOR_CODES[card.bonus],
+                COLOR_CODES[card.bonus as usize],
                 card.points
             )
         }
@@ -827,7 +850,7 @@ fn format_tokens_list(gems: &[u32; NUM_COLORS], gold: u32) -> String {
     labels.join(" ")
 }
 
-fn format_payment_brief(paid_gems: &[u32; NUM_COLORS], paid_gold: u32) -> String {
+fn format_payment_brief(paid_gems: &[u8; NUM_COLORS], paid_gold: u8) -> String {
     let mut parts: Vec<String> = (0..NUM_COLORS)
         .filter(|&c| paid_gems[c] > 0)
         .map(|c| format!("{}{}", paid_gems[c], COLOR_CODES[c]))
@@ -838,7 +861,7 @@ fn format_payment_brief(paid_gems: &[u32; NUM_COLORS], paid_gold: u32) -> String
     if parts.is_empty() { "FREE".to_string() } else { parts.join(" ") }
 }
 
-fn format_vec_brief(vec: &[u32; NUM_COLORS]) -> String {
+fn format_vec_brief(vec: &[u8; NUM_COLORS]) -> String {
     let parts: Vec<String> = (0..NUM_COLORS)
         .filter(|&c| vec[c] > 0)
         .map(|c| format!("{}{}", vec[c], COLOR_CODES[c]))
@@ -911,16 +934,16 @@ mod tests {
     fn test_take_gems_enforces_hard_10_token_cap_without_discard() {
         let mut m =
             SplendorMatch::setup(&players(&["alice", "bob"]), Some(42), &BTreeMap::new()).unwrap();
-        let actor = m.state.current_player_id().unwrap().to_string();
-        m.state.player_mut(&actor).unwrap().gems = [3, 3, 2, 1, 0]; // 9/10 tokens
+        let actor = m.current_player_id().unwrap().to_string();
+        m.player_mut(&actor).unwrap().gems = [3, 3, 2, 1, 0]; // 9/10 tokens
 
         let err3 = m
             .apply_action_sync(&actor, &json!({"type": "take_gems", "colors": ["w", "u", "g"]}))
             .unwrap_err();
         assert!(err3.0.contains("Cannot exceed 10 tokens"));
         assert_eq!(m.state.phase, TurnPhase::Main);
-        assert_eq!(m.state.player(&actor).unwrap().total_tokens(), 9);
-        assert_eq!(m.state.current_player_id(), Some(actor.as_str()));
+        assert_eq!(m.player(&actor).unwrap().total_tokens(), 9);
+        assert_eq!(m.current_player_id(), Some(actor.as_str()));
 
         assert!(
             m.apply_action_sync(&actor, &json!({"type": "take_gems", "colors": ["w", "w"]}))
@@ -930,11 +953,11 @@ mod tests {
         m.apply_action_sync(&actor, &json!({"type": "take_gems", "colors": ["w"]}))
             .unwrap();
         assert_eq!(m.state.phase, TurnPhase::Main);
-        assert_eq!(m.state.player(&actor).unwrap().total_tokens(), 10);
-        assert_ne!(m.state.current_player_id(), Some(actor.as_str()));
+        assert_eq!(m.player(&actor).unwrap().total_tokens(), 10);
+        assert_ne!(m.current_player_id(), Some(actor.as_str()));
 
-        let next = m.state.current_player_id().unwrap().to_string();
-        m.state.player_mut(&next).unwrap().gems = [2, 2, 2, 2, 2]; // 10/10
+        let next = m.current_player_id().unwrap().to_string();
+        m.player_mut(&next).unwrap().gems = [2, 2, 2, 2, 2]; // 10/10
         assert!(
             m.apply_action_sync(&next, &json!({"type": "take_gems", "colors": ["w"]}))
                 .is_err()
@@ -943,7 +966,7 @@ mod tests {
         m.apply_action_sync(&next, &json!({"type": "reserve", "tier": 1, "slot": 1}))
             .unwrap();
         assert_eq!(m.state.phase, TurnPhase::Main);
-        assert_eq!(m.state.player(&next).unwrap().total_tokens(), 10);
+        assert_eq!(m.player(&next).unwrap().total_tokens(), 10);
         assert_eq!(m.state.bank_gold, gold_before);
     }
 
@@ -951,7 +974,7 @@ mod tests {
     fn test_buy_card_applies_permanent_bonuses_and_gold() {
         let mut m =
             SplendorMatch::setup(&players(&["alice", "bob"]), Some(10), &BTreeMap::new()).unwrap();
-        let actor = m.state.current_player_id().unwrap().to_string();
+        let actor = m.current_player_id().unwrap().to_string();
         m.state.board[0][0] = Card {
             tier: 1,
             cost: [3, 2, 0, 0, 0],
@@ -959,7 +982,7 @@ mod tests {
             points: 1,
         };
         {
-            let p = m.state.player_mut(&actor).unwrap();
+            let p = m.player_mut(&actor).unwrap();
             p.bonuses = [2, 0, 0, 0, 0];
             p.gems = [1, 1, 0, 0, 0];
             p.gold = 1;
@@ -969,7 +992,7 @@ mod tests {
 
         m.apply_action_sync(&actor, &json!({"type": "buy_board", "tier": 1, "slot": 1}))
             .unwrap();
-        let p = m.state.player(&actor).unwrap();
+        let p = m.player(&actor).unwrap();
         assert_eq!(p.gems, [0, 0, 0, 0, 0]);
         assert_eq!(p.gold, 0);
         assert_eq!(p.bonuses[3], 1);
@@ -983,7 +1006,7 @@ mod tests {
     fn test_blind_reserve_masks_for_opponents() {
         let mut m =
             SplendorMatch::setup(&players(&["alice", "bob"]), Some(99), &BTreeMap::new()).unwrap();
-        let first = m.state.current_player_id().unwrap().to_string();
+        let first = m.current_player_id().unwrap().to_string();
         let other = if first == "alice" { "bob" } else { "alice" };
 
         m.apply_action_sync(&first, &json!({"type": "reserve", "tier": 2, "slot": null}))
@@ -1013,15 +1036,15 @@ mod tests {
     fn test_multiple_nobles_and_tiebreaker() {
         let cfg = BTreeMap::from([("target_score".to_string(), json!(15))]);
         let mut m = SplendorMatch::setup(&players(&["alice", "bob"]), Some(5), &cfg).unwrap();
-        let p1_id = m.state.players[0].name.clone();
-        let p2_id = m.state.players[1].name.clone();
+        let p1_id = m.player_names[0].clone();
+        let p2_id = m.player_names[1].clone();
 
-        m.state.nobles = vec![
-            Noble { id: "N_A".to_string(), cost: [3, 3, 0, 0, 0], points: 3 },
-            Noble { id: "N_B".to_string(), cost: [3, 0, 3, 0, 0], points: 3 },
-        ];
+        m.state.nobles = InlineVec::from_slice(&[
+            Noble { id: "N_A", cost: [3, 3, 0, 0, 0], points: 3 },
+            Noble { id: "N_B", cost: [3, 0, 3, 0, 0], points: 3 },
+        ]);
         {
-            let p1 = m.state.player_mut(&p1_id).unwrap();
+            let p1 = m.player_mut(&p1_id).unwrap();
             p1.bonuses = [2, 3, 3, 0, 0];
             p1.score = 11;
             p1.purchased_count = 5;
@@ -1034,10 +1057,10 @@ mod tests {
         m.apply_action_sync(&p1_id, &json!({"type": "choose_noble", "index": 2})).unwrap();
         assert!(m.state.final_round);
         assert!(!m.state.is_over);
-        assert_eq!(m.state.current_player_id(), Some(p2_id.as_str()));
+        assert_eq!(m.current_player_id(), Some(p2_id.as_str()));
 
         {
-            let p2 = m.state.player_mut(&p2_id).unwrap();
+            let p2 = m.player_mut(&p2_id).unwrap();
             p2.score = 15;
             p2.purchased_count = 4;
         }
@@ -1050,7 +1073,7 @@ mod tests {
     fn test_legal_actions_are_all_executable() {
         let m = SplendorMatch::setup(&players(&["alice", "bob"]), Some(123), &BTreeMap::new())
             .unwrap();
-        let actor = m.state.current_player_id().unwrap().to_string();
+        let actor = m.current_player_id().unwrap().to_string();
         let actions = m.legal_actions(&actor);
         assert!(actions.len() >= 15);
         for la in actions {

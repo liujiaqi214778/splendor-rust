@@ -57,7 +57,7 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| [`cards.json`](../../../docs/assets/splendor/cards.json) | 编译期内嵌的 90 张标准发展卡（40/30/20）与 10 张贵族卡 |
+| [`cards.rs`](cards.rs) | 编译期静态 90 张标准发展卡（40/30/20）、10 张贵族卡与推导边界常量 |
 | [`models.rs`](models.rs) | `Card`、`Noble`、`PlayerState`、`SplendorState`、`SplendorMove`、`compute_payment` |
 | [`rules.rs`](rules.rs) | 单一真源纯规则（`apply_move`）与 72 维合法动作掩码（`legal_mask_with_perm`） |
 | [`lib.rs`](lib.rs) | `SplendorFactory` 与 `SplendorMatch`（`GameMatch` JSON 适配、事件、暗牌脱敏） |

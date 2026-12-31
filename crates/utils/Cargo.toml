@@ -1,0 +1,8 @@
+[package]
+name = "boardgame-utils"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "lib.rs"

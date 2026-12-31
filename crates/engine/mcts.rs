@@ -19,29 +19,73 @@ use crate::base::NeuralState;
 /// Maximum seats supported by fixed-size multi-player value vectors.
 pub const MAX_SEATS: usize = 4;
 
-/// Numerically stable temperature-scaled softmax over a contiguous slice of logits.
-pub fn softmax_slice(logits: &[f32], temp: f32) -> Vec<f32> {
-    if logits.is_empty() {
-        return Vec::new();
+/// Numerically stable temperature-scaled softmax written into `out` (zero allocation).
+#[inline]
+pub fn softmax_into(logits: &[f32], temp: f32, out: &mut [f32]) {
+    let k = logits.len();
+    debug_assert!(out.len() >= k);
+    if k == 0 {
+        return;
     }
     let inv_t = 1.0 / temp.max(0.1);
-    let max_l = logits
-        .iter()
-        .map(|&v| v * inv_t)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut exps = Vec::with_capacity(logits.len());
+    let mut max_l = f32::NEG_INFINITY;
+    for &v in logits {
+        let s = v * inv_t;
+        if s > max_l {
+            max_l = s;
+        }
+    }
     let mut sum = 0.0f32;
-    for &l in logits {
+    for (dst, &l) in out[..k].iter_mut().zip(logits.iter()) {
         let e = (l * inv_t - max_l).exp();
-        exps.push(e);
+        *dst = e;
         sum += e;
     }
     if sum <= 0.0 || !sum.is_finite() {
-        return vec![1.0 / (logits.len() as f32); logits.len()];
+        let u = 1.0 / (k as f32);
+        out[..k].fill(u);
+    } else {
+        let inv_sum = 1.0 / sum;
+        for e in &mut out[..k] {
+            *e *= inv_sum;
+        }
     }
-    for e in &mut exps {
-        *e /= sum;
+}
+
+/// In-place numerically stable softmax (temp = 1.0, zero allocation).
+#[inline]
+pub fn softmax_in_place(buf: &mut [f32]) {
+    let k = buf.len();
+    if k == 0 {
+        return;
     }
+    let mut max_l = f32::NEG_INFINITY;
+    for &v in buf.iter() {
+        if v > max_l {
+            max_l = v;
+        }
+    }
+    let mut sum = 0.0f32;
+    for v in buf.iter_mut() {
+        let e = (*v - max_l).exp();
+        *v = e;
+        sum += e;
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        let u = 1.0 / (k as f32);
+        buf.fill(u);
+    } else {
+        let inv_sum = 1.0 / sum;
+        for v in buf.iter_mut() {
+            *v *= inv_sum;
+        }
+    }
+}
+
+/// Numerically stable temperature-scaled softmax over a contiguous slice of logits.
+pub fn softmax_slice(logits: &[f32], temp: f32) -> Vec<f32> {
+    let mut exps = vec![0.0f32; logits.len()];
+    softmax_into(logits, temp, &mut exps);
     exps
 }
 

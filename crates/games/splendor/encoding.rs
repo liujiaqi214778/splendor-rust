@@ -10,9 +10,27 @@ use serde_json::{Value, json};
 
 use boardgame_engine::{MAX_SEATS, NeuralState, RuleError};
 use crate::models::{
-    COLOR_CODES, Card, MAX_RESERVED, MAX_TOKENS, NUM_COLORS, PlayerState, SplendorMove,
-    SplendorState, TurnPhase, compute_payment, parse_gem_color,
+    COLOR_CODES, Card, DEFAULT_WINNING_SCORE, INITIAL_BANK_GOLD, InlineVec, MAX_BANK_GEMS,
+    MAX_BOARD_SLOTS, MAX_CARD_COST, MAX_CARD_POINTS, MAX_NOBLE_COST, MAX_NOBLE_POINTS,
+    MAX_NOBLES_BOARD, MAX_PLAYERS_CAP, MAX_RESERVED, MAX_TOKENS, MIN_BANK_FOR_TAKE_TWO, NUM_COLORS,
+    NUM_TIERS, PlayerState, SplendorMove, SplendorState, TIER_DECK_COUNTS, TurnPhase, can_afford,
+    parse_gem_color,
 };
+
+// Observation feature normalization scales (derived from catalog/rule constants above)
+const CARD_POINTS_NORM: f32 = MAX_CARD_POINTS as f32;
+const CARD_COST_NORM: f32 = MAX_CARD_COST as f32;
+const BANK_GEMS_NORM: f32 = MAX_BANK_GEMS as f32;
+const BANK_GOLD_NORM: f32 = INITIAL_BANK_GOLD as f32;
+const NOBLE_POINTS_NORM: f32 = MAX_NOBLE_POINTS as f32;
+const NOBLE_COST_NORM: f32 = MAX_NOBLE_COST as f32;
+const NOBLE_SHORTFALL_NORM: f32 = (3 * MAX_NOBLE_COST as u32) as f32;
+const SCORE_SCALE_NORM: f32 = DEFAULT_WINNING_SCORE as f32;
+const TIER_NORM: f32 = NUM_TIERS as f32;
+const ROUND_NORM: f32 = 40.0;
+const PURCHASED_COUNT_NORM: f32 = 20.0;
+const PLAYER_NOBLES_NORM: f32 = 3.0;
+const EXCESS_TOKENS_NORM: f32 = 3.0;
 
 /// Canonical observation dimension (2-4 players, viewer-isolated):
 /// Global/Bank (22) + Board 3x4x18 (216) + Nobles 5x8 (40) + Self (74) + Opponents 3x63 (189) = 541.
@@ -163,20 +181,17 @@ pub fn apply_action_id(state: &mut SplendorState, action_id: usize) -> Result<()
 }
 
 #[inline]
-pub fn legal_action_mask(state: &SplendorState, player_id: &str) -> [bool; ACTION_DIM] {
-    legal_action_mask_with_perm(state, player_id, &IDENTITY_PERM)
+pub fn legal_action_mask(state: &SplendorState, seat_idx: usize) -> [bool; ACTION_DIM] {
+    state.legal_mask_with_perm(seat_idx, &IDENTITY_PERM)
 }
 
 #[inline]
 pub fn legal_action_mask_with_perm(
     state: &SplendorState,
-    player_id: &str,
+    seat_idx: usize,
     perm: &[usize; NUM_COLORS],
 ) -> [bool; ACTION_DIM] {
-    match state.player_idx(player_id) {
-        Some(idx) => state.legal_mask_with_perm(idx, perm),
-        None => [false; ACTION_DIM],
-    }
+    state.legal_mask_with_perm(seat_idx, perm)
 }
 
 /// Convert fixed action ID `0..72` into the JSON payload accepted by `SplendorMatch::apply_action`.
@@ -268,14 +283,16 @@ pub fn json_to_action_id(action: &Value) -> Option<usize> {
 // Canonical 541-Dim Observation Encoder (Viewer-Isolated)
 // ======================================================================
 
-struct ObsWriter {
-    buf: [f32; OBS_DIM],
+struct ObsWriter<'a> {
+    buf: &'a mut [f32],
     idx: usize,
 }
 
-impl ObsWriter {
-    fn new() -> Self {
-        Self { buf: [0.0; OBS_DIM], idx: 0 }
+impl<'a> ObsWriter<'a> {
+    fn new(buf: &'a mut [f32]) -> Self {
+        debug_assert!(buf.len() >= OBS_DIM);
+        buf[..OBS_DIM].fill(0.0);
+        Self { buf, idx: 0 }
     }
     #[inline]
     fn push(&mut self, v: f32) {
@@ -304,62 +321,67 @@ impl ObsWriter {
         inv: &[usize; NUM_COLORS],
     ) -> bool {
         self.push(1.0);
-        self.push(card.points as f32 / 5.0);
-        self.push_one_hot(perm[card.bonus], NUM_COLORS);
+        self.push(card.points as f32 / CARD_POINTS_NORM);
+        self.push_one_hot(perm[card.bonus as usize], NUM_COLORS);
         for &old_c in inv {
-            self.push(card.cost[old_c] as f32 / 7.0);
+            self.push(card.cost[old_c] as f32 / CARD_COST_NORM);
         }
         let mut total_sf = 0u32;
         for &old_c in inv {
             let sf = card.cost[old_c]
                 .saturating_sub(viewer.bonuses[old_c])
-                .saturating_sub(viewer.gems[old_c]);
-            self.push(sf as f32 / 7.0);
+                .saturating_sub(viewer.gems[old_c]) as u32;
+            self.push(sf as f32 / CARD_COST_NORM);
             total_sf += sf;
         }
-        let affordable = total_sf <= viewer.gold;
+        let affordable = total_sf <= viewer.gold as u32;
         self.push_bool(affordable);
         affordable
     }
 }
 
 #[inline]
-pub fn encode_observation(state: &SplendorState, player_id: &str) -> [f32; OBS_DIM] {
-    encode_observation_with_perm(state, player_id, &IDENTITY_PERM)
+pub fn encode_observation(state: &SplendorState, seat_idx: usize) -> [f32; OBS_DIM] {
+    encode_observation_by_idx(state, seat_idx, &IDENTITY_PERM)
 }
 
-/// Encode state from `player_id`'s perspective under color bijection `perm` (`old -> new`).
+/// Encode state from `seat_idx`'s perspective under color bijection `perm` (`old -> new`).
 /// Opponents' blind reserved cards expose only `tier`, never cost, bonus, or points.
-pub fn encode_observation_with_perm(
-    state: &SplendorState,
-    player_id: &str,
-    perm: &[usize; NUM_COLORS],
-) -> [f32; OBS_DIM] {
-    let Some(my_idx) = state.player_idx(player_id) else {
-        return [0.0; OBS_DIM];
-    };
-    encode_observation_by_idx(state, my_idx, perm)
-}
-
+#[inline]
 pub fn encode_observation_by_idx(
     state: &SplendorState,
     my_idx: usize,
     perm: &[usize; NUM_COLORS],
 ) -> [f32; OBS_DIM] {
+    let mut buf = [0.0f32; OBS_DIM];
+    encode_observation_by_idx_into(state, my_idx, perm, &mut buf);
+    buf
+}
+
+/// Zero-allocation encoder writing directly into a caller-supplied `OBS_DIM`-float buffer.
+pub fn encode_observation_by_idx_into(
+    state: &SplendorState,
+    my_idx: usize,
+    perm: &[usize; NUM_COLORS],
+    out: &mut [f32],
+) {
     let inv = invert_perm(perm);
-    let mut w = ObsWriter::new();
+    let mut w = ObsWriter::new(out);
+    if my_idx >= state.players.len() {
+        return;
+    }
     let me = &state.players[my_idx];
     let n_players = state.players.len().max(2);
     let win_f = state.winning_score.max(1) as f32;
 
     // 1. Global & Bank (22 floats)
-    for &c in &inv { w.push(state.bank_gems[c] as f32 / 7.0); }
-    for &c in &inv { w.push_bool(state.bank_gems[c] >= 4); }
-    w.push(state.bank_gold as f32 / 5.0);
-    for (t, denom) in [40.0f32, 30.0, 20.0].into_iter().enumerate() {
-        w.push(state.decks[t].len() as f32 / denom);
+    for &c in &inv { w.push(state.bank_gems[c] as f32 / BANK_GEMS_NORM); }
+    for &c in &inv { w.push_bool(state.bank_gems[c] >= MIN_BANK_FOR_TAKE_TWO); }
+    w.push(state.bank_gold as f32 / BANK_GOLD_NORM);
+    for t in 0..NUM_TIERS {
+        w.push(state.decks[t].len() as f32 / TIER_DECK_COUNTS[t] as f32);
     }
-    w.push((state.round_num as f32 / 40.0).min(1.5));
+    w.push((state.round_num as f32 / ROUND_NORM).min(1.5));
     w.push_bool(state.final_round);
     let phase_hot = match state.phase {
         TurnPhase::Main => 0,
@@ -367,20 +389,20 @@ pub fn encode_observation_by_idx(
         TurnPhase::ChooseNoble => 2,
     };
     w.push_one_hot(phase_hot, 3);
-    w.push((n_players.saturating_sub(2) as f32) / 2.0);
-    w.push(state.winning_score as f32 / 15.0);
+    w.push((n_players.saturating_sub(2) as f32) / (MAX_PLAYERS_CAP - 2) as f32);
+    w.push(state.winning_score as f32 / SCORE_SCALE_NORM);
     let excess = if state.phase == TurnPhase::DiscardGems {
-        me.total_tokens().saturating_sub(MAX_TOKENS) as f32 / 3.0
+        me.total_tokens().saturating_sub(MAX_TOKENS) as f32 / EXCESS_TOKENS_NORM
     } else {
         0.0
     };
     w.push(excess);
     debug_assert_eq!(w.idx, 22);
 
-    // 2. Board Cards: 3 tiers x 4 slots x 18 = 216 floats
+    // 2. Board Cards: NUM_TIERS x MAX_BOARD_SLOTS x 18 = 216 floats
     let mut can_buy_board = false;
     for row in &state.board {
-        for slot in 0..4 {
+        for slot in 0..MAX_BOARD_SLOTS {
             if let Some(card) = row.get(slot) {
                 can_buy_board |= w.push_card(card, me, perm, &inv);
             } else {
@@ -390,20 +412,20 @@ pub fn encode_observation_by_idx(
     }
     debug_assert_eq!(w.idx, 238);
 
-    // 3. Nobles: 5 slots x 8 = 40 floats
-    for slot in 0..5 {
+    // 3. Nobles: MAX_NOBLES_BOARD x 8 = 40 floats
+    for slot in 0..MAX_NOBLES_BOARD {
         if let Some(noble) = state.nobles.get(slot) {
             w.push(1.0);
-            w.push(noble.points as f32 / 3.0);
+            w.push(noble.points as f32 / NOBLE_POINTS_NORM);
             let mut sf_sum = 0u32;
             for &c in &inv {
-                w.push(noble.cost[c] as f32 / 4.0);
-                sf_sum += noble.cost[c].saturating_sub(me.bonuses[c]);
+                w.push(noble.cost[c] as f32 / NOBLE_COST_NORM);
+                sf_sum += noble.cost[c].saturating_sub(me.bonuses[c]) as u32;
             }
             if state.phase == TurnPhase::ChooseNoble {
-                w.push_bool(state.eligible_nobles.contains(&slot));
+                w.push_bool(state.eligible_nobles.contains(&(slot as u8)));
             } else {
-                w.push(1.0 - (sf_sum as f32 / 12.0).min(1.0));
+                w.push(1.0 - (sf_sum as f32 / NOBLE_SHORTFALL_NORM).min(1.0));
             }
         } else {
             w.skip(8);
@@ -420,18 +442,18 @@ pub fn encode_observation_by_idx(
         .map(|(_, p)| p.score)
         .max()
         .unwrap_or(0);
-    let can_buy_res = me.reserved.iter().any(|r| compute_payment(me, &r.card).is_ok());
+    let can_buy_res = me.reserved.iter().any(|r| can_afford(me, &r.card));
 
     w.push(me.score as f32 / win_f);
-    w.push((me.purchased_count as f32 / 20.0).min(1.5));
-    for &c in &inv { w.push(me.gems[c] as f32 / 7.0); }
-    w.push(me.gold as f32 / 5.0);
+    w.push((me.purchased_count as f32 / PURCHASED_COUNT_NORM).min(1.5));
+    for &c in &inv { w.push(me.gems[c] as f32 / BANK_GEMS_NORM); }
+    w.push(me.gold as f32 / BANK_GOLD_NORM);
     w.push(me.total_tokens() as f32 / MAX_TOKENS as f32);
-    for &c in &inv { w.push((me.bonuses[c] as f32 / 7.0).min(1.5)); }
+    for &c in &inv { w.push((me.bonuses[c] as f32 / CARD_COST_NORM).min(1.5)); }
     w.push(me.reserved.len() as f32 / MAX_RESERVED as f32);
-    w.push(me.nobles.len() as f32 / 3.0);
-    w.push(((me.score as f32 - best_opp_score as f32) / 15.0).clamp(-1.0, 1.0));
-    w.push((state.winning_score.saturating_sub(me.score) as f32 / 15.0).min(1.0));
+    w.push(me.nobles_count as f32 / PLAYER_NOBLES_NORM);
+    w.push(((me.score as f32 - best_opp_score as f32) / SCORE_SCALE_NORM).clamp(-1.0, 1.0));
+    w.push((state.winning_score.saturating_sub(me.score as u32) as f32 / SCORE_SCALE_NORM).min(1.0));
     w.push_bool(can_buy_board);
     w.push_bool(can_buy_res);
 
@@ -444,32 +466,32 @@ pub fn encode_observation_by_idx(
     }
     debug_assert_eq!(w.idx, 352);
 
-    // 5. Opponents in clockwise order: 3 x (18 + 3x15) = 189 floats
-    for offset in 1..=3 {
+    // 5. Opponents in clockwise order: (MAX_PLAYERS_CAP - 1) x (18 + 3x15) = 189 floats
+    for offset in 1..MAX_PLAYERS_CAP {
         if offset < n_players {
             let opp = &state.players[(my_idx + offset) % n_players];
             w.push(1.0);
             w.push(opp.score as f32 / win_f);
-            w.push((opp.purchased_count as f32 / 20.0).min(1.5));
-            for &c in &inv { w.push(opp.gems[c] as f32 / 7.0); }
-            w.push(opp.gold as f32 / 5.0);
+            w.push((opp.purchased_count as f32 / PURCHASED_COUNT_NORM).min(1.5));
+            for &c in &inv { w.push(opp.gems[c] as f32 / BANK_GEMS_NORM); }
+            w.push(opp.gold as f32 / BANK_GOLD_NORM);
             w.push(opp.total_tokens() as f32 / MAX_TOKENS as f32);
-            for &c in &inv { w.push((opp.bonuses[c] as f32 / 7.0).min(1.5)); }
+            for &c in &inv { w.push((opp.bonuses[c] as f32 / CARD_COST_NORM).min(1.5)); }
             w.push(opp.reserved.len() as f32 / MAX_RESERVED as f32);
-            w.push(opp.nobles.len() as f32 / 3.0);
-            w.push_bool(opp.score + 3 >= state.winning_score);
+            w.push(opp.nobles_count as f32 / PLAYER_NOBLES_NORM);
+            w.push_bool(opp.score as u32 + MAX_NOBLE_POINTS as u32 >= state.winning_score);
 
             for slot in 0..MAX_RESERVED {
                 if let Some(res) = opp.reserved.get(slot) {
                     let visible = !res.blind || state.is_over;
                     w.push(1.0);
                     w.push_bool(visible);
-                    w.push(res.card.tier as f32 / 3.0);
+                    w.push(res.card.tier as f32 / TIER_NORM);
                     if visible {
-                        w.push(res.card.points as f32 / 5.0);
-                        w.push_one_hot(perm[res.card.bonus], NUM_COLORS);
-                        for &c in &inv { w.push(res.card.cost[c] as f32 / 7.0); }
-                        w.push_bool(compute_payment(opp, &res.card).is_ok());
+                        w.push(res.card.points as f32 / CARD_POINTS_NORM);
+                        w.push_one_hot(perm[res.card.bonus as usize], NUM_COLORS);
+                        for &c in &inv { w.push(res.card.cost[c] as f32 / CARD_COST_NORM); }
+                        w.push_bool(can_afford(opp, &res.card));
                     } else {
                         w.skip(12);
                     }
@@ -482,7 +504,6 @@ pub fn encode_observation_by_idx(
         }
     }
     debug_assert_eq!(w.idx, OBS_DIM);
-    w.buf
 }
 
 // ======================================================================
@@ -501,33 +522,35 @@ pub fn terminal_values(state: &SplendorState) -> Vec<f32> {
         .map(|p| (p.score, std::cmp::Reverse(p.purchased_count)))
         .max()
         .unwrap();
-    let is_winner: Vec<bool> = state
-        .players
-        .iter()
-        .map(|p| (p.score, std::cmp::Reverse(p.purchased_count)) == best)
-        .collect();
-    let k = is_winner.iter().filter(|&&w| w).count();
+    let mut is_winner = [false; MAX_PLAYERS];
+    let mut k = 0usize;
+    for (i, p) in state.players.iter().enumerate() {
+        if (p.score, std::cmp::Reverse(p.purchased_count)) == best {
+            is_winner[i] = true;
+            k += 1;
+        }
+    }
     if k == 0 || k == n {
         return vec![0.0; n];
     }
     let denom = (n - 1) as f32;
     let win_v = if k == 1 { 1.0 } else { ((n - k) as f32) / ((k as f32) * denom) };
     let loss_v = -1.0 / denom;
-    is_winner.into_iter().map(|w| if w { win_v } else { loss_v }).collect()
+    (0..n).map(|i| if is_winner[i] { win_v } else { loss_v }).collect()
 }
 
 /// Uniformly resample hidden decks + opponents' blind reserved cards while keeping
-/// every fact observable to `viewer_idx` intact.
+/// every fact observable to `viewer_idx` intact (zero heap allocations).
 pub fn determinize_by_idx<R: Rng + ?Sized>(
     state: &SplendorState,
     viewer_idx: usize,
     rng: &mut R,
 ) -> SplendorState {
-    let mut det = state.clone();
-    for tier_idx in 0..3 {
+    let mut det = *state;
+    for tier_idx in 0..NUM_TIERS {
         let tier_u8 = (tier_idx + 1) as u8;
-        let mut pool: Vec<Card> = std::mem::take(&mut det.decks[tier_idx]);
-        let mut blind_slots: Vec<(usize, usize)> = Vec::new();
+        let mut pool = det.decks[tier_idx];
+        let mut blind_slots: InlineVec<(u8, u8), 12> = InlineVec::new();
 
         for (pidx, p) in det.players.iter().enumerate() {
             if pidx == viewer_idx {
@@ -536,29 +559,20 @@ pub fn determinize_by_idx<R: Rng + ?Sized>(
             for (r_idx, r) in p.reserved.iter().enumerate() {
                 if r.blind && r.card.tier == tier_u8 {
                     pool.push(r.card);
-                    blind_slots.push((pidx, r_idx));
+                    blind_slots.push((pidx as u8, r_idx as u8));
                 }
             }
         }
 
-        pool.shuffle(rng);
-        for (pidx, r_idx) in blind_slots {
+        pool.as_mut_slice().shuffle(rng);
+        for &(pidx, r_idx) in &blind_slots {
             if let Some(card) = pool.pop() {
-                det.players[pidx].reserved[r_idx].card = card;
+                det.players[pidx as usize].reserved[r_idx as usize].card = card;
             }
         }
         det.decks[tier_idx] = pool;
     }
     det
-}
-
-pub fn determinize_for_player<R: Rng + ?Sized>(
-    state: &SplendorState,
-    viewer_id: &str,
-    rng: &mut R,
-) -> SplendorState {
-    let viewer_idx = state.player_idx(viewer_id).unwrap_or(usize::MAX);
-    determinize_by_idx(state, viewer_idx, rng)
 }
 
 impl NeuralState for SplendorState {
@@ -582,5 +596,5 @@ impl NeuralState for SplendorState {
     fn determinize(&self, viewer_idx: usize, rng: &mut dyn RngCore) -> Box<dyn NeuralState> {
         Box::new(determinize_by_idx(self, viewer_idx, rng))
     }
-    fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(self.clone()) }
+    fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(*self) }
 }

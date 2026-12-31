@@ -24,17 +24,17 @@ mod tests {
 
     fn physically_permute_state(state: &SplendorState, perm: &[usize; NUM_COLORS]) -> SplendorState {
         let inv = invert_perm(perm);
-        let perm_arr = |arr: &[u32; NUM_COLORS]| -> [u32; NUM_COLORS] {
+        let perm_arr = |arr: &[u8; NUM_COLORS]| -> [u8; NUM_COLORS] {
             std::array::from_fn(|nc| arr[inv[nc]])
         };
         let perm_card = |c: &Card| Card {
             tier: c.tier,
             cost: perm_arr(&c.cost),
-            bonus: perm[c.bonus],
+            bonus: perm[c.bonus as usize] as u8,
             points: c.points,
         };
 
-        let mut s = state.clone();
+        let mut s = *state;
         s.bank_gems = perm_arr(&state.bank_gems);
         for t in 0..3 {
             s.decks[t] = state.decks[t].iter().map(perm_card).collect();
@@ -48,9 +48,6 @@ mod tests {
             p.bonuses = perm_arr(&p.bonuses);
             for r in &mut p.reserved {
                 r.card = perm_card(&r.card);
-            }
-            for n in &mut p.nobles {
-                n.cost = perm_arr(&n.cost);
             }
         }
         s
@@ -67,19 +64,19 @@ mod tests {
             let a = heuristic_action_id(&m.state);
             apply_action_id(&mut m.state, a).unwrap();
         }
-        let actor = m.state.current_player_id().unwrap().to_string();
+        let actor_idx = m.state.current_idx;
 
         for _ in 0..10 {
             let perm = random_color_perm(&mut rng);
-            let enc_virtual = encode_observation_with_perm(&m.state, &actor, &perm);
+            let enc_virtual = encode_observation_by_idx(&m.state, actor_idx, &perm);
             let phys = physically_permute_state(&m.state, &perm);
-            assert_eq!(enc_virtual, encode_observation(&phys, &actor));
+            assert_eq!(enc_virtual, encode_observation(&phys, actor_idx));
 
-            let mask_virtual = legal_action_mask_with_perm(&m.state, &actor, &perm);
-            let mask_phys = legal_action_mask(&phys, &actor);
+            let mask_virtual = legal_action_mask_with_perm(&m.state, actor_idx, &perm);
+            let mask_phys = legal_action_mask(&phys, actor_idx);
             assert_eq!(mask_virtual, mask_phys);
 
-            let orig_mask = legal_action_mask(&m.state, &actor);
+            let orig_mask = legal_action_mask(&m.state, actor_idx);
             for a in 0..ACTION_DIM {
                 assert_eq!(orig_mask[a], mask_phys[permute_action_id(a, &perm)]);
             }
@@ -98,9 +95,10 @@ mod tests {
                     assert!(m_fast.state.is_over);
                     break;
                 }
-                let actor = m_json.state.current_player_id().unwrap().to_string();
+                let actor = m_json.current_player_id().unwrap().to_string();
+                let actor_idx = m_fast.state.current_idx;
                 let json_legals = m_json.legal_actions(&actor);
-                let fast_mask = legal_action_mask(&m_fast.state, &actor);
+                let fast_mask = legal_action_mask(&m_fast.state, actor_idx);
                 let mut from_json_mask = [false; ACTION_DIM];
                 for la in &json_legals {
                     from_json_mask[json_to_action_id(&la.action).unwrap()] = true;
@@ -135,32 +133,31 @@ mod tests {
     #[test]
     fn test_hidden_information_isolation_and_determinization() {
         let mut m = make_match(42, 2);
-        let p1 = m.state.players[1].name.clone();
 
         apply_action_id(&mut m.state, ACTION_RESERVE_BLIND_START + 1).unwrap();
         assert_eq!(m.state.players[0].reserved.len(), 1);
         assert!(m.state.players[0].reserved[0].blind);
 
-        let obs_before = encode_observation(&m.state, &p1);
-        let mut tampered = m.state.clone();
+        let obs_before = encode_observation(&m.state, 1);
+        let mut tampered = m.state;
         tampered.players[0].reserved[0].card.points = 5;
         tampered.players[0].reserved[0].card.cost = [7, 0, 0, 0, 0];
-        assert_eq!(obs_before, encode_observation(&tampered, &p1));
+        assert_eq!(obs_before, encode_observation(&tampered, 1));
 
         let mut rng = StdRng::seed_from_u64(7);
-        let det = determinize_for_player(&m.state, &p1, &mut rng);
-        assert_eq!(obs_before, encode_observation(&det, &p1));
+        let det = determinize_by_idx(&m.state, 1, &mut rng);
+        assert_eq!(obs_before, encode_observation(&det, 1));
     }
 
     #[test]
     fn test_determinized_mcts_respects_hard_token_cap() {
         let mut m = make_match(2026, 2);
-        let actor = m.state.current_player_id().unwrap().to_string();
-        m.state.player_mut(&actor).unwrap().gems = [2, 2, 2, 2, 1];
+        let actor_idx = m.state.current_idx;
+        m.state.players[actor_idx].gems = [2, 2, 2, 2, 1];
 
         let mut rng = StdRng::seed_from_u64(11);
         let cfg = GumbelConfig { num_sims: 24, max_considered: 6, add_gumbel: false, ..GumbelConfig::default() };
-        let mask = legal_action_mask(&m.state, &actor);
+        let mask = legal_action_mask(&m.state, actor_idx);
         assert!((ACTION_TAKE_2_SAME_START..ACTION_TAKE_1_START).all(|a| !mask[a]));
         assert!((ACTION_TAKE_1_START..ACTION_PASS).any(|a| mask[a]));
 
@@ -169,7 +166,7 @@ mod tests {
         });
         assert!(mask[chosen]);
         apply_action_id(&mut m.state, chosen).unwrap();
-        assert!(m.state.player(&actor).unwrap().total_tokens() <= MAX_TOKENS);
+        assert!(m.state.players[actor_idx].total_tokens() <= MAX_TOKENS);
         assert_eq!(m.state.phase, TurnPhase::Main);
     }
 
@@ -191,8 +188,7 @@ mod tests {
         assert!((rel1[0] + 1.0 / 3.0).abs() < 1e-5);
 
         let fresh = make_match(123, 4);
-        let actor = fresh.state.current_player_id().unwrap().to_string();
-        let mask = legal_action_mask(&fresh.state, &actor);
+        let mask = legal_action_mask(&fresh.state, fresh.state.current_idx);
         let mut rng = StdRng::seed_from_u64(5);
         let cfg = GumbelConfig { num_sims: 20, max_considered: 6, add_gumbel: false, ..GumbelConfig::default() };
         let chosen = run_determinized_gumbel_mcts(&fresh.state, cfg, 2, &mut rng, |_obs, bsz| {
