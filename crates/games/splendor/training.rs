@@ -132,3 +132,70 @@ impl TrainingGame for SplendorTrainingGame {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boardgame_engine::{GumbelConfig, GumbelSelfPlayEngine, MAX_SEATS};
+
+    #[test]
+    fn step_packed_into_matches_step_bit_for_bit() {
+        let num_envs = 4;
+        let num_players = 2;
+        let cfg = GumbelConfig {
+            num_sims: 4,
+            max_considered: 4,
+            c_visit: 50.0,
+            c_scale: 0.1,
+            add_gumbel: true,
+        };
+
+        let mut eng_ref =
+            GumbelSelfPlayEngine::<SplendorTrainingGame>::new(num_envs, num_players, cfg, true, 12345)
+                .expect("ref engine");
+        let mut eng_packed =
+            GumbelSelfPlayEngine::<SplendorTrainingGame>::new(num_envs, num_players, cfg, true, 12345)
+                .expect("packed engine");
+
+        let mut obs_buf = vec![0.0f32; num_envs * OBS_DIM];
+        eng_packed.write_current_obs_into(&mut obs_buf).unwrap();
+        assert_eq!(obs_buf, eng_ref.current_obs_flat());
+
+        let eval_stride = ACTION_DIM + MAX_SEATS;
+        for step_i in 0..40 {
+            let mut logits = vec![0.0f32; num_envs * ACTION_DIM];
+            let mut values = vec![0.0f32; num_envs * MAX_SEATS];
+            let mut packed = vec![0.0f32; num_envs * eval_stride];
+
+            for e in 0..num_envs {
+                for a in 0..ACTION_DIM {
+                    let v = (((step_i * 31 + e * 7 + a * 13) % 97) as f32 - 48.0) * 0.05;
+                    logits[e * ACTION_DIM + a] = v;
+                    packed[e * eval_stride + a] = v;
+                }
+                for s in 0..MAX_SEATS {
+                    let v = if s < num_players {
+                        ((((step_i + e + s) % 11) as f32) - 5.0) * 0.15
+                    } else {
+                        0.0
+                    };
+                    values[e * MAX_SEATS + s] = v;
+                    packed[e * eval_stride + ACTION_DIM + s] = v;
+                }
+            }
+
+            let b_ref = eng_ref.step(&logits, &values).unwrap();
+            let b_packed = eng_packed.step_packed_into(&packed, &mut obs_buf).unwrap();
+
+            assert_eq!(obs_buf, eng_ref.current_obs_flat());
+            assert_eq!(b_packed.num_samples, b_ref.num_samples);
+            assert_eq!(b_packed.completed_games, b_ref.completed_games);
+            assert_eq!(b_packed.completed_rounds_sum, b_ref.completed_rounds_sum);
+            assert_eq!(b_packed.obs, b_ref.obs);
+            assert_eq!(b_packed.mask, b_ref.mask);
+            assert_eq!(b_packed.pi, b_ref.pi);
+            assert_eq!(b_packed.val, b_ref.val);
+            assert_eq!(b_packed.aux, b_ref.aux);
+        }
+    }
+}

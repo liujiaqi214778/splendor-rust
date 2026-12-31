@@ -12,7 +12,9 @@ use boardgame_engine::{
     benchmark_builtins as engine_benchmark_builtins,
 };
 use numpy::ndarray::{Array1, Array2};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -64,6 +66,61 @@ impl GumbelSelfPlayPool {
         let n = self.inner.num_envs();
         let flat = py.allow_threads(|| self.inner.current_obs_flat());
         Array2::from_shape_vec((n, G::OBS_DIM), flat).unwrap().into_pyarray(py)
+    }
+
+    /// Write current observations directly into a caller-allocated `[N, OBS_DIM]` buffer.
+    fn write_current_obs_into(
+        &self,
+        py: Python<'_>,
+        mut out_obs: PyReadwriteArray2<'_, f32>,
+    ) -> PyResult<()> {
+        let n = self.inner.num_envs();
+        if out_obs.shape() != [n, G::OBS_DIM] {
+            return Err(PyValueError::new_err(format!(
+                "expected out_obs [{n}, {}], got {:?}",
+                G::OBS_DIM,
+                out_obs.shape()
+            )));
+        }
+        let dst = out_obs.as_slice_mut()?;
+        py.allow_threads(|| self.inner.write_current_obs_into(dst))
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Fused step using a single packed `[N, ACTION_DIM + MAX_SEATS]` eval array and writing
+    /// the next `[N, OBS_DIM]` observations directly into `next_obs_out` (zero intermediate copies).
+    fn step_packed_into<'py>(
+        &mut self,
+        py: Python<'py>,
+        eval_packed: PyReadonlyArray2<'py, f32>,
+        mut next_obs_out: PyReadwriteArray2<'py, f32>,
+    ) -> PyResult<SelfPlayStepTuple<'py>> {
+        let n = self.inner.num_envs();
+        let eval_cols = G::ACTION_DIM + MAX_SEATS;
+        if eval_packed.shape() != [n, eval_cols] || next_obs_out.shape() != [n, G::OBS_DIM] {
+            return Err(PyValueError::new_err(format!(
+                "expected eval_packed [{n}, {eval_cols}] and next_obs_out [{n}, {}], got {:?} and {:?}",
+                G::OBS_DIM,
+                eval_packed.shape(),
+                next_obs_out.shape()
+            )));
+        }
+        let eval_slice = eval_packed.as_slice()?;
+        let obs_dst = next_obs_out.as_slice_mut()?;
+        let batch = py
+            .allow_threads(|| self.inner.step_packed_into(eval_slice, obs_dst))
+            .map_err(PyValueError::new_err)?;
+
+        let m = batch.num_samples;
+        Ok((
+            Array2::from_shape_vec((m, G::OBS_DIM), batch.obs).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((m, G::ACTION_DIM), batch.mask).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((m, G::ACTION_DIM), batch.pi).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((m, MAX_SEATS), batch.val).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((m, G::AUX_DIM), batch.aux).unwrap().into_pyarray(py),
+            batch.completed_games,
+            batch.completed_rounds_sum,
+        ))
     }
 
     fn step<'py>(

@@ -242,11 +242,74 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
     }
 
     pub fn current_obs_flat(&self) -> Vec<f32> {
-        let mut flat = Vec::with_capacity(self.slots.len() * G::OBS_DIM);
-        for slot in &self.slots {
-            flat.extend_from_slice(&slot.pending_obs);
-        }
+        let mut flat = vec![0.0f32; self.slots.len() * G::OBS_DIM];
+        let _ = self.write_current_obs_into(&mut flat);
         flat
+    }
+
+    /// Write all slots' pending root/leaf observations directly into a caller-owned buffer
+    /// (e.g. a pre-allocated CUDA pinned-memory NumPy view), avoiding intermediate allocations.
+    pub fn write_current_obs_into(&self, out_flat: &mut [f32]) -> Result<(), String> {
+        let expected = self.slots.len() * G::OBS_DIM;
+        if out_flat.len() != expected {
+            return Err(format!(
+                "expected obs buffer len {expected}, got {}",
+                out_flat.len()
+            ));
+        }
+        for (dst, slot) in out_flat.chunks_exact_mut(G::OBS_DIM).zip(&self.slots) {
+            dst.copy_from_slice(&slot.pending_obs);
+        }
+        Ok(())
+    }
+
+    /// Fused step + next-obs write using a single packed `[N, ACTION_DIM + MAX_SEATS]` eval buffer.
+    ///
+    /// Eliminates:
+    /// - separate `logits` / `values` D2H transfers (fused into one `[N, ACTION_DIM + MAX_SEATS]` copy)
+    /// - the second `current_obs()` FFI call and its temporary `Vec<f32>` + host memcpy into pinned RAM.
+    pub fn step_packed_into(
+        &mut self,
+        eval_packed: &[f32],
+        next_obs_out: &mut [f32],
+    ) -> Result<SelfPlayBatch, String> {
+        let n = self.slots.len();
+        let eval_stride = G::ACTION_DIM + MAX_SEATS;
+        if eval_packed.len() != n * eval_stride {
+            return Err(format!(
+                "expected packed eval len {}, got {}",
+                n * eval_stride,
+                eval_packed.len()
+            ));
+        }
+        if next_obs_out.len() != n * G::OBS_DIM {
+            return Err(format!(
+                "expected next_obs buffer len {}, got {}",
+                n * G::OBS_DIM,
+                next_obs_out.len()
+            ));
+        }
+
+        let num_players = self.num_players;
+        let cfg = self.cfg;
+        let augment = self.augment;
+
+        let per_slot: Vec<(Vec<CompletedSample>, usize, u64)> = self
+            .slots
+            .par_iter_mut()
+            .zip(next_obs_out.par_chunks_exact_mut(G::OBS_DIM))
+            .enumerate()
+            .map(|(i, (slot, obs_dst))| {
+                let row = &eval_packed[i * eval_stride..(i + 1) * eval_stride];
+                let l = &row[..G::ACTION_DIM];
+                let v = &row[G::ACTION_DIM..eval_stride];
+                let res = slot.step_eval(l, v, num_players, cfg, augment);
+                obs_dst.copy_from_slice(&slot.pending_obs);
+                res
+            })
+            .collect();
+
+        Ok(Self::pack_completed_batch(per_slot))
     }
 
     pub fn step(&mut self, logits_flat: &[f32], values_flat: &[f32]) -> Result<SelfPlayBatch, String> {
@@ -276,6 +339,10 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
             })
             .collect();
 
+        Ok(Self::pack_completed_batch(per_slot))
+    }
+
+    fn pack_completed_batch(per_slot: Vec<(Vec<CompletedSample>, usize, u64)>) -> SelfPlayBatch {
         let num_samples: usize = per_slot.iter().map(|r| r.0.len()).sum();
         let mut obs = Vec::with_capacity(num_samples * G::OBS_DIM);
         let mut mask = Vec::with_capacity(num_samples * G::ACTION_DIM);
@@ -297,7 +364,7 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
             }
         }
 
-        Ok(SelfPlayBatch {
+        SelfPlayBatch {
             num_samples,
             obs,
             mask,
@@ -306,7 +373,7 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
             aux,
             completed_games,
             completed_rounds_sum,
-        })
+        }
     }
 }
 
