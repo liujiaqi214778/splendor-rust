@@ -1,8 +1,4 @@
 {
-  "rust-analyzer.linkedProjects": [
-    "./Cargo.toml",
-    "./crates/engine-py/Cargo.toml"
-  ],
   "rust-analyzer.cargo.features": "all",
   "rust-analyzer.cargo.allTargets": true,
   "rust-analyzer.check.features": "all",

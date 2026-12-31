@@ -1,6 +1,5 @@
 # Rust build artifacts
 /target/
-crates/engine-py/target/
 **/*.rs.bk
 *.pdb
 

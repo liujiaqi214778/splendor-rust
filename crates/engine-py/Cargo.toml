@@ -1,13 +1,15 @@
 [package]
 name = "boardgame-engine-py"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [lib]
 name = "boardgame_engine_py"
 path = "lib.rs"
 crate-type = ["cdylib"]
+test = false
+doctest = false
 
 [dependencies]
 boardgame-engine = { path = "../engine" }

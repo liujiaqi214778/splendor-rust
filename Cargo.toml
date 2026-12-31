@@ -7,9 +7,15 @@ members = [
     "crates/games/holdem",
     "crates/server",
     "crates/client-rs",
-]
-exclude = [
     "crates/engine-py",
+]
+default-members = [
+    "crates/protocol",
+    "crates/engine",
+    "crates/games/splendor",
+    "crates/games/holdem",
+    "crates/server",
+    "crates/client-rs",
 ]
 
 [workspace.package]
