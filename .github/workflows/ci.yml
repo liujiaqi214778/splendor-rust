@@ -21,16 +21,26 @@ jobs:
         with:
           components: clippy
 
+      - name: Set up Python 3.13 (for PyO3 extension check)
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Run cargo clippy
+        env:
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: cargo clippy --workspace --all-targets
 
       - name: Check optional iced GUI build
         run: cargo check -p boardgame-client --features gui
 
       - name: Run cargo test
+        env:
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: cargo test --workspace
 
   python-e2e:
