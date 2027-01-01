@@ -15,7 +15,6 @@ import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 import copy
 import json
-import math
 import os
 import time
 from dataclasses import dataclass
@@ -28,7 +27,9 @@ import torch.nn.functional as F
 
 from common.utils import (
     REPO_ROOT,
+    atomic_write_text,
     build_rust_engine,
+    compute_step_cosine_lr,
     env_float as _env_float,
     env_int as _env_int,
     env_resume as _env_resume,
@@ -62,6 +63,7 @@ class TrainProfile:
     epochs_per_iter: int
     lr: float
     min_lr: float
+    lr_decay_steps: int
     eta_reg: float          # R-NaD KL reward regularization weight
     ema_tau: float          # Target network EMA rate
     rnad_sync_iters: int    # Outer fixed-point sync interval (reg_model <- target_model)
@@ -80,6 +82,7 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
         epochs_per_iter=2,
         lr=4.0e-4,
         min_lr=5.0e-5,
+        lr_decay_steps=10_000,
         eta_reg=0.20,
         ema_tau=0.005,
         rnad_sync_iters=100,
@@ -96,6 +99,7 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
         epochs_per_iter=2,
         lr=3.0e-4,
         min_lr=3.0e-5,
+        lr_decay_steps=96_000,
         eta_reg=0.20,
         ema_tau=0.003,
         rnad_sync_iters=150,
@@ -112,6 +116,7 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
         epochs_per_iter=2,
         lr=2.5e-4,
         min_lr=2.5e-5,
+        lr_decay_steps=120_000,
         eta_reg=0.20,
         ema_tau=0.002,
         rnad_sync_iters=200,
@@ -294,6 +299,10 @@ def run_train(
     milestone_count = 0
     history: list[dict] = []
     prev_milestone_path: Path | None = None
+    did_resume = False
+    saved_lr_total_steps: int | None = None
+    saved_last_lr: float | None = None
+    resumed_train_iters = 0
 
     if is_resuming and latest_path.exists():
         print(f"[RNaD-{num_players}P] Resuming from {latest_path}")
@@ -307,6 +316,7 @@ def run_train(
         optimizer = torch.optim.AdamW(model.parameters(), lr=prof.lr, weight_decay=1e-4)
         if "optimizer_state" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state"])
+        did_resume = True
         iter_idx = int(ckpt.get("iter", 0))
         total_hands = int(ckpt.get("total_hands", 0))
         total_steps = int(ckpt.get("total_steps", 0))
@@ -314,6 +324,12 @@ def run_train(
         prior_elapsed = float(ckpt.get("elapsed_sec", 0.0))
         best_mbb = float(ckpt.get("best_mbb", -1e9))
         milestone_count = int(ckpt.get("milestone_count", 0))
+        if ckpt.get("lr_total_steps") is not None:
+            saved_lr_total_steps = int(ckpt["lr_total_steps"])
+        if ckpt.get("last_lr") is not None:
+            saved_last_lr = float(ckpt["last_lr"])
+        elif "optimizer_state" in ckpt and optimizer.param_groups:
+            saved_last_lr = float(optimizer.param_groups[0]["lr"])
         existing_ms = sorted(milestone_dir.glob("m*.pt"))
         if existing_ms:
             prev_milestone_path = existing_ms[-1]
@@ -381,18 +397,48 @@ def run_train(
         f"budget={'%d iters' % max_iters if max_iters else f'{target_hours:.2f}h'}"
     )
 
+    est_grad_per_iter = max(1, (n_steps_iter // prof.mini_batch_size) * prof.epochs_per_iter)
+    if max_iters is not None:
+        planned_grad_steps = max(max_iters * est_grad_per_iter, 1)
+    else:
+        planned_grad_steps = max(
+            round(prof.lr_decay_steps * (target_hours / max(prof.default_hours, 1e-6))),
+            est_grad_per_iter,
+        )
+    if saved_lr_total_steps is not None:
+        lr_total_steps = max(saved_lr_total_steps, planned_grad_steps)
+    else:
+        lr_total_steps = max(planned_grad_steps, total_grad_steps + est_grad_per_iter)
+
     t_wall_start = time.perf_counter()
     last_eval_t = t_wall_start
 
     def _elapsed_total() -> float:
         return prior_elapsed + (time.perf_counter() - t_wall_start)
 
-    def _update_lr(progress: float) -> float:
-        p = min(max(progress, 0.0), 1.0)
-        lr_now = prof.min_lr + 0.5 * (prof.lr - prof.min_lr) * (1.0 + math.cos(math.pi * p))
+    def _update_lr() -> tuple[float, float]:
+        schedule_lr = compute_step_cosine_lr(
+            total_grad_steps,
+            lr_total_steps,
+            prof.lr,
+            prof.min_lr,
+            warmup_frac=0.0,
+            resume_iter=None,
+            resume_lr_cap=(saved_last_lr if did_resume else None),
+        )
+        lr_now = compute_step_cosine_lr(
+            total_grad_steps,
+            lr_total_steps,
+            prof.lr,
+            prof.min_lr,
+            warmup_frac=0.0,
+            resume_iter=(resumed_train_iters if did_resume else None),
+            resume_warmup_iters=5,
+            resume_lr_cap=(saved_last_lr if did_resume else None),
+        )
         for pg in optimizer.param_groups:
             pg["lr"] = lr_now
-        return lr_now
+        return lr_now, schedule_lr
 
     def _run_checkpoint_eval(tag_iter: int, elapsed_s: float) -> None:
         nonlocal best_mbb, milestone_count, prev_milestone_path
@@ -438,7 +484,7 @@ def run_train(
         )
         prev_milestone_path = ms_path
         history.append({"iter": tag_iter, "elapsed_min": round(elapsed_s / 60.0, 2), "hands": total_hands, **eval_payload})
-        (out_dir / "training_metrics.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+        atomic_write_text(out_dir / "training_metrics.json", json.dumps(history, indent=2))
 
         prev_str = f" | vs Prev: {vs_prev_mbb:+7.1f} mBB/h" if vs_prev_mbb is not None else ""
         print(
@@ -562,9 +608,10 @@ def run_train(
             adv_all = torch.from_numpy(adv_np).to(device)
             rho_all = torch.from_numpy(rho_np).to(device)
 
-            # 3. NeuRD Policy + Huber Value Minibatch Updates
-            progress = (iter_idx / max_iters) if max_iters else (_elapsed_total() / target_secs)
-            lr_now = _update_lr(progress)
+            # 3. NeuRD Policy + Huber Value Minibatch Updates (step-based cosine LR)
+            if did_resume:
+                resumed_train_iters += 1
+            lr_now, schedule_lr = _update_lr()
             model.train()
             mbs = prof.mini_batch_size
             n_tot = len(b_obs_np)
@@ -628,6 +675,7 @@ def run_train(
                 iter=iter_idx, total_hands=total_hands, total_steps=total_steps,
                 total_grad_steps=total_grad_steps, elapsed_sec=round(_elapsed_total(), 1),
                 best_mbb=round(best_mbb, 1), milestone_count=milestone_count,
+                lr_total_steps=lr_total_steps, last_lr=schedule_lr,
                 target_state=target_model.state_dict(), reg_state=reg_model.state_dict(),
                 optimizer_state=optimizer.state_dict(),
             )

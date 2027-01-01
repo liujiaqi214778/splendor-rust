@@ -9,7 +9,7 @@ from pathlib import Path
 import onnx
 import torch
 
-from common.utils import REPO_ROOT, file_sha256
+from common.utils import REPO_ROOT, atomic_write_text, atomic_write_via_temp, file_sha256
 from model import OnnxExportWrapper, default_onnx_filename, load_checkpoint
 
 
@@ -28,20 +28,22 @@ def export_to_onnx(
     wrapper = OnnxExportWrapper(core).eval()
     dummy_obs = torch.randn(1, core.obs_dim, dtype=torch.float32)
 
-    # Dynamic batch axis lets `tract-onnx` specialize both [1, obs_dim] and [K, obs_dim] GEMM plans
-    torch.onnx.export(
-        wrapper,
-        (dummy_obs,),
-        str(out_path),
-        export_params=True,
-        opset_version=opset,
-        do_constant_folding=True,
-        input_names=["obs"],
-        output_names=["logits", "value"],
-        dynamic_axes={"obs": {0: "batch"}, "logits": {0: "batch"}, "value": {0: "batch"}},
-        dynamo=False,
-    )
-    onnx.checker.check_model(onnx.load(str(out_path)))
+    # Dynamic batch axis lets `tract-onnx` specialize both [1, obs_dim] and [K, obs_dim] GEMM plans.
+    # Export and validate via a same-directory temp file before atomic swap.
+    with atomic_write_via_temp(out_path) as tmp_onnx:
+        torch.onnx.export(
+            wrapper,
+            (dummy_obs,),
+            str(tmp_onnx),
+            export_params=True,
+            opset_version=opset,
+            do_constant_folding=True,
+            input_names=["obs"],
+            output_names=["logits", "value"],
+            dynamic_axes={"obs": {0: "batch"}, "logits": {0: "batch"}, "value": {0: "batch"}},
+            dynamo=False,
+        )
+        onnx.checker.check_model(onnx.load(str(tmp_onnx)))
 
     meta = {
         "game": "Splendor",
@@ -64,7 +66,7 @@ def export_to_onnx(
         "size_bytes": out_path.stat().st_size,
     }
     meta_path = out_path.with_suffix(".meta.json")
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(meta_path, json.dumps(meta, indent=2) + "\n")
 
     print(
         f"[ONNX] Exported {out_path} ({out_path.stat().st_size / 1024:.1f} KB, "

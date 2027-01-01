@@ -32,7 +32,10 @@ import torch.nn.functional as F
 
 from common.utils import (
     REPO_ROOT,
+    atomic_torch_save,
+    atomic_write_text,
     build_rust_engine,
+    compute_step_cosine_lr,
     env_float as _env_float,
     env_int as _env_int,
     env_resume as _env_resume,
@@ -67,6 +70,7 @@ class TrainProfile:
     batch_size: int
     lr: float
     min_lr: float
+    lr_decay_steps: int
     eval_every_sec: float
     eval_deals: int
 
@@ -85,6 +89,7 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
         batch_size=512,
         lr=1.0e-3,
         min_lr=1.0e-4,
+        lr_decay_steps=3_000,
         eval_every_sec=900.0,
         eval_deals=40,
     ),
@@ -101,6 +106,7 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
         batch_size=1024,
         lr=8.0e-4,
         min_lr=8.0e-5,
+        lr_decay_steps=32_000,
         eval_every_sec=1800.0,
         eval_deals=64,
     ),
@@ -117,6 +123,7 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
         batch_size=1024,
         lr=6.0e-4,
         min_lr=6.0e-5,
+        lr_decay_steps=48_000,
         eval_every_sec=1800.0,
         eval_deals=64,
     ),
@@ -342,6 +349,72 @@ class ReplayBuffer:
             self._stage_cursor ^= 1
         return b_obs, b_mask, b_pi, b_val, b_aux
 
+    def _extract_recent_cpu(self, src, count: int, is_torch: bool) -> torch.Tensor:
+        start = (self.ptr - count) % self.capacity
+        if start < self.ptr:
+            chunk = src[start : self.ptr]
+            return chunk.detach().cpu().clone() if is_torch else torch.from_numpy(chunk.copy())
+        if is_torch:
+            parts = [src[start:].detach().cpu()]
+            if self.ptr > 0:
+                parts.append(src[: self.ptr].detach().cpu())
+            return torch.cat(parts, dim=0) if len(parts) > 1 else parts[0].clone()
+        parts = [src[start:]]
+        if self.ptr > 0:
+            parts.append(src[: self.ptr])
+        return torch.from_numpy(np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0].copy())
+
+    def save_snapshot(self, path: str | Path, max_samples: int = 262_144) -> int:
+        """Atomically persist up to `max_samples` most recent transitions in chronological order."""
+        count = min(self.size, max_samples)
+        if count <= 0:
+            return 0
+        if self.on_device:
+            obs_c = self._extract_recent_cpu(self.obs_t, count, is_torch=True).half()
+            mask_c = self._extract_recent_cpu(self.mask_t, count, is_torch=True)
+            pi_c = self._extract_recent_cpu(self.pi_t, count, is_torch=True)
+            val_c = self._extract_recent_cpu(self.val_t, count, is_torch=True)
+            aux_c = self._extract_recent_cpu(self.aux_t, count, is_torch=True)
+        else:
+            obs_c = self._extract_recent_cpu(self.obs, count, is_torch=False).half()
+            mask_c = self._extract_recent_cpu(self.mask, count, is_torch=False)
+            pi_c = self._extract_recent_cpu(self.pi, count, is_torch=False)
+            val_c = self._extract_recent_cpu(self.val, count, is_torch=False)
+            aux_c = self._extract_recent_cpu(self.aux, count, is_torch=False)
+
+        payload = {
+            "dims": (self.obs_dim, self.action_dim, self.value_dim, self.aux_dim),
+            "obs": obs_c,
+            "mask": mask_c,
+            "pi": pi_c,
+            "val": val_c,
+            "aux": aux_c,
+        }
+        atomic_torch_save(payload, path)
+        return count
+
+    def load_snapshot(self, path: str | Path) -> int:
+        """Restore transitions from a saved replay snapshot; returns restored count (0 if incompatible)."""
+        snap_path = Path(path)
+        if not snap_path.is_file():
+            return 0
+        payload = torch.load(snap_path, map_location="cpu", weights_only=True)
+        expected_dims = (self.obs_dim, self.action_dim, self.value_dim, self.aux_dim)
+        if tuple(payload.get("dims", ())) != expected_dims:
+            return 0
+        obs_t = payload["obs"]
+        n = int(obs_t.shape[0])
+        if n <= 0:
+            return 0
+        self.push(
+            obs_t.numpy(),
+            payload["mask"].numpy(),
+            payload["pi"].numpy(),
+            payload["val"].numpy(),
+            payload["aux"].numpy(),
+        )
+        return min(n, self.capacity)
+
 
 def _elo_delta_from_score(score: float, num_players: int) -> float:
     baseline = 1.0 / max(num_players, 2)
@@ -369,6 +442,10 @@ class TrainState:
     milestone_count: int = 0
     history: list[dict] = field(default_factory=list)
     prev_milestone_path: Path | None = None
+    did_resume: bool = False
+    lr_total_steps: int | None = None
+    last_lr: float | None = None
+    resumed_train_iters: int = 0
 
 
 @dataclass(frozen=True)
@@ -399,16 +476,42 @@ def _mark_cudagraph_step(use_cuda_compile: bool) -> None:
         torch.compiler.cudagraph_mark_step_begin()
 
 
-def _update_lr(optimizer: torch.optim.Optimizer, prof: TrainProfile, progress: float) -> float:
-    p = min(max(progress, 0.0), 1.0)
-    if p < 0.02:
-        lr_now = prof.lr * max(0.1, p / 0.02)
-    else:
-        cos_p = (p - 0.02) / 0.98
-        lr_now = prof.min_lr + 0.5 * (prof.lr - prof.min_lr) * (1.0 + math.cos(math.pi * cos_p))
+def _update_lr(
+    optimizer: torch.optim.Optimizer,
+    prof: TrainProfile,
+    grad_steps: int,
+    total_grad_steps: int,
+    *,
+    resume_iter: int | None = None,
+    resume_lr_cap: float | None = None,
+) -> tuple[float, float]:
+    """Update optimizer LR from step-based cosine schedule.
+
+    Returns `(applied_lr, schedule_lr)` where `schedule_lr` is the un-ramped ceiling
+    persisted to checkpoints so consecutive resumes during warmup never depress LR.
+    """
+    schedule_lr = compute_step_cosine_lr(
+        grad_steps,
+        total_grad_steps,
+        prof.lr,
+        prof.min_lr,
+        warmup_frac=0.02,
+        resume_iter=None,
+        resume_lr_cap=resume_lr_cap,
+    )
+    lr_now = compute_step_cosine_lr(
+        grad_steps,
+        total_grad_steps,
+        prof.lr,
+        prof.min_lr,
+        warmup_frac=0.02,
+        resume_iter=resume_iter,
+        resume_warmup_iters=5,
+        resume_lr_cap=resume_lr_cap,
+    )
     for pg in optimizer.param_groups:
         pg["lr"] = lr_now
-    return lr_now
+    return lr_now, schedule_lr
 
 
 def _init_model_and_state(
@@ -432,6 +535,7 @@ def _init_model_and_state(
             optimizer.load_state_dict(ckpt["optimizer_state"])
             for pg in optimizer.param_groups:
                 pg["weight_decay"] = 1e-2
+        state.did_resume = True
         state.iter_idx = int(ckpt.get("iter", 0))
         state.total_games = int(ckpt.get("total_games", 0))
         state.total_samples = int(ckpt.get("total_steps", 0))
@@ -440,6 +544,12 @@ def _init_model_and_state(
         state.running_elo = float(ckpt.get("running_elo", 800.0))
         state.best_elo = float(ckpt.get("best_elo", -1e9))
         state.milestone_count = int(ckpt.get("milestone_count", 0))
+        if ckpt.get("lr_total_steps") is not None:
+            state.lr_total_steps = int(ckpt["lr_total_steps"])
+        if ckpt.get("last_lr") is not None:
+            state.last_lr = float(ckpt["last_lr"])
+        elif "optimizer_state" in ckpt and optimizer.param_groups:
+            state.last_lr = float(optimizer.param_groups[0]["lr"])
         existing_ms = sorted(milestone_dir.glob("m*.pt"))
         if existing_ms:
             state.prev_milestone_path = existing_ms[-1]
@@ -861,7 +971,7 @@ def _run_checkpoint_eval(
         "samples": state.total_samples,
         **eval_payload,
     })
-    (out_dir / "training_metrics.json").write_text(json.dumps(state.history, indent=2), encoding="utf-8")
+    atomic_write_text(out_dir / "training_metrics.json", json.dumps(state.history, indent=2))
 
     prev_str = f" | vs Prev: {vs_prev_wr*100:5.1f}%" if vs_prev_wr is not None else ""
     hm_str = f" | vs HMCTS(16): {vs_hmcts_wr*100:5.1f}%" if vs_hmcts_wr is not None else ""
@@ -941,6 +1051,7 @@ def run_train(
     (out_dir / "milestones").mkdir(parents=True, exist_ok=True)
     latest_path = out_dir / "latest.pt"
     best_path = out_dir / "best.pt"
+    replay_path = out_dir / "replay_buffer.pt"
 
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -959,11 +1070,39 @@ def run_train(
     infer_model, train_model, use_cuda_compile, compile_tag = _compile_models(model, device, num_players)
     buf = ReplayBuffer(prof.buffer_capacity, device=device, spec=spec)
 
+    # Step-based cosine LR horizon (independent of wall-clock pauses / eval overhead / resume --hours)
+    if max_iters is not None:
+        planned_grad_steps = max(max_iters * steps_per_iter, 1)
+    else:
+        planned_grad_steps = max(
+            round(prof.lr_decay_steps * (target_hours / max(prof.default_hours, 1e-6))),
+            steps_per_iter,
+        )
+    if state.lr_total_steps is not None:
+        lr_total_steps = max(state.lr_total_steps, planned_grad_steps)
+    else:
+        lr_total_steps = max(planned_grad_steps, state.total_grad_steps + steps_per_iter)
+    # Only cap LR on resume if the checkpoint was already past initial 2% warmup (cosine decay phase)
+    resume_lr_cap = (
+        state.last_lr
+        if (state.did_resume and state.total_grad_steps >= int(lr_total_steps * 0.02))
+        else None
+    )
+
+    if state.did_resume and replay_path.is_file():
+        try:
+            restored = buf.load_snapshot(replay_path)
+            if restored > 0:
+                print(f"[AZ-{num_players}P] Restored ReplayBuffer snapshot: {restored:,} samples from {replay_path}")
+        except Exception as exc:
+            print(f"[AZ-{num_players}P] Warning: failed to load replay snapshot ({exc}); will warm-refill.")
+
     t_wall_start = time.perf_counter()
     last_eval_t = t_wall_start
     def elapsed_total() -> float:
         return state.prior_elapsed + (time.perf_counter() - t_wall_start)
 
+    interrupted = False
     with SelfPlayRunner(
         engine,
         num_envs=n_envs,
@@ -979,60 +1118,99 @@ def run_train(
             f"[AZ-{num_players}P] profile={resolved_profile} device={device} compile={compile_tag} "
             f"params={model.count_parameters():,} (d={model.d_model}, L={model.num_layers}) | "
             f"envs={sp_runner.envs_tag} sims={n_sims} buf={prof.buffer_capacity:,} ({buf.storage_tag}) | "
+            f"lr_steps={lr_total_steps:,} | "
             f"budget={'%d iters' % max_iters if max_iters else f'{target_hours:.2f}h'}"
         )
 
-        while True:
-            if max_iters is not None and state.iter_idx >= max_iters:
-                break
-            if max_iters is None and elapsed_total() >= target_secs:
-                break
-
-            state.iter_idx += 1
-            t_iter = time.perf_counter()
-
-            # 1. Batched Determinized Gumbel MCTS Self-Play
-            sp = sp_runner.collect_iteration(model, infer_model, use_cuda_compile, buf, samp_per_iter)
-            state.total_games += sp.games
-            state.total_samples += sp.collected
-
-            # 2. Supervised Transformer Update on Replay Buffer
-            progress = (state.iter_idx / max_iters) if max_iters else (elapsed_total() / target_secs)
-            lr_now = _update_lr(optimizer, prof, progress)
-            tr = _run_supervised_epoch(
-                model, train_model, optimizer, buf, rng, device, prof, num_players, steps_per_iter, use_cuda_compile
+        # If resuming without a sufficient buffer snapshot (e.g., after SIGKILL or legacy ckpt),
+        # pre-fill the ReplayBuffer with pure self-play before taking any gradient steps.
+        if state.did_resume:
+            has_budget = (
+                (state.iter_idx < max_iters) if max_iters is not None else (elapsed_total() < target_secs)
             )
-            state.total_grad_steps += tr.actual_steps
-
-            t_tot = time.perf_counter() - t_iter
-            avg_rnd = (sp.rounds / sp.games) if sp.games > 0 else 0.0
-            eval_per_sec = sp.nn_evals / max(sp.elapsed_sec, 1e-3)
-            games_per_sec = sp.games / max(t_tot, 1e-3)
-            print(
-                f"Iter {state.iter_idx:04d} | {elapsed_total()/60:5.1f}m | "
-                f"games={state.total_games:7,d} ({games_per_sec:4.1f}/s) "
-                f"buf={buf.size:7,d} | sp_rnd={avg_rnd:4.1f} evals/s={eval_per_sec:6,.0f} | "
-                f"pi={tr.pi_loss:.3f} v={tr.val_loss:.3f}(oos={sp.oos_val_mse:.3f}) "
-                f"aux={tr.aux_loss:.3f} ent={tr.entropy:.2f} lr={lr_now:.1e}"
-            )
-
-            save_checkpoint(
-                latest_path, model, num_players, stage="gumbel_az", profile=resolved_profile,
-                iter=state.iter_idx, total_games=state.total_games, total_steps=state.total_samples,
-                total_grad_steps=state.total_grad_steps, elapsed_sec=round(elapsed_total(), 1),
-                running_elo=round(state.running_elo, 1), best_elo=round(state.best_elo, 1),
-                milestone_count=state.milestone_count, optimizer_state=optimizer.state_dict(),
-            )
-
-            now_t = time.perf_counter()
-            if eval_interval > 0 and (now_t - last_eval_t >= eval_interval):
-                _run_checkpoint_eval(
-                    model, state, num_players=num_players, resolved_profile=resolved_profile,
-                    device=device, out_dir=out_dir, onnx_path=onnx_path,
-                    n_eval_deals=n_eval_deals, elapsed_s=elapsed_total(),
-                    eval_vs_builtin=eval_vs_builtin, eval_vs_model=eval_vs_model,
+            resume_min_buf = min(buf.capacity, 4 * samp_per_iter)
+            if has_budget and buf.size < resume_min_buf:
+                need = resume_min_buf - buf.size
+                refill = sp_runner.collect_iteration(model, infer_model, use_cuda_compile, buf, need)
+                state.total_games += refill.games
+                state.total_samples += refill.collected
+                print(
+                    f"[AZ-{num_players}P] Resume warm-refill: +{refill.collected:,} samples "
+                    f"({refill.games:,} games, buf={buf.size:,}) before resuming gradient updates"
                 )
-                last_eval_t = time.perf_counter()
+
+        try:
+            while True:
+                if max_iters is not None and state.iter_idx >= max_iters:
+                    break
+                if max_iters is None and elapsed_total() >= target_secs:
+                    break
+
+                state.iter_idx += 1
+                t_iter = time.perf_counter()
+
+                # 1. Batched Determinized Gumbel MCTS Self-Play
+                sp = sp_runner.collect_iteration(model, infer_model, use_cuda_compile, buf, samp_per_iter)
+                state.total_games += sp.games
+                state.total_samples += sp.collected
+
+                # 2. Supervised Transformer Update on Replay Buffer (step-based cosine LR)
+                if state.did_resume:
+                    state.resumed_train_iters += 1
+                lr_now, schedule_lr = _update_lr(
+                    optimizer,
+                    prof,
+                    state.total_grad_steps,
+                    lr_total_steps,
+                    resume_iter=(state.resumed_train_iters if state.did_resume else None),
+                    resume_lr_cap=resume_lr_cap,
+                )
+                tr = _run_supervised_epoch(
+                    model, train_model, optimizer, buf, rng, device, prof, num_players, steps_per_iter, use_cuda_compile
+                )
+                state.total_grad_steps += tr.actual_steps
+
+                t_tot = time.perf_counter() - t_iter
+                avg_rnd = (sp.rounds / sp.games) if sp.games > 0 else 0.0
+                eval_per_sec = sp.nn_evals / max(sp.elapsed_sec, 1e-3)
+                games_per_sec = sp.games / max(t_tot, 1e-3)
+                print(
+                    f"Iter {state.iter_idx:04d} | {elapsed_total()/60:5.1f}m | "
+                    f"games={state.total_games:7,d} ({games_per_sec:4.1f}/s) "
+                    f"buf={buf.size:7,d} | sp_rnd={avg_rnd:4.1f} evals/s={eval_per_sec:6,.0f} | "
+                    f"pi={tr.pi_loss:.3f} v={tr.val_loss:.3f}(oos={sp.oos_val_mse:.3f}) "
+                    f"aux={tr.aux_loss:.3f} ent={tr.entropy:.2f} lr={lr_now:.1e}"
+                )
+
+                save_checkpoint(
+                    latest_path, model, num_players, stage="gumbel_az", profile=resolved_profile,
+                    iter=state.iter_idx, total_games=state.total_games, total_steps=state.total_samples,
+                    total_grad_steps=state.total_grad_steps, elapsed_sec=round(elapsed_total(), 1),
+                    running_elo=round(state.running_elo, 1), best_elo=round(state.best_elo, 1),
+                    milestone_count=state.milestone_count, lr_total_steps=lr_total_steps,
+                    last_lr=schedule_lr, optimizer_state=optimizer.state_dict(),
+                )
+
+                now_t = time.perf_counter()
+                if eval_interval > 0 and (now_t - last_eval_t >= eval_interval):
+                    _run_checkpoint_eval(
+                        model, state, num_players=num_players, resolved_profile=resolved_profile,
+                        device=device, out_dir=out_dir, onnx_path=onnx_path,
+                        n_eval_deals=n_eval_deals, elapsed_s=elapsed_total(),
+                        eval_vs_builtin=eval_vs_builtin, eval_vs_model=eval_vs_model,
+                    )
+                    buf.save_snapshot(replay_path)
+                    last_eval_t = time.perf_counter()
+        except KeyboardInterrupt:
+            interrupted = True
+            print(f"\n[AZ-{num_players}P] Interrupted at iter {state.iter_idx}; persisting replay snapshot...")
+        finally:
+            if buf.size > 0:
+                saved_n = buf.save_snapshot(replay_path)
+                print(f"[AZ-{num_players}P] Saved ReplayBuffer snapshot ({saved_n:,} samples) -> {replay_path}")
+
+    if interrupted:
+        return best_path if best_path.exists() else latest_path
 
     _run_checkpoint_eval(
         model, state, num_players=num_players, resolved_profile=resolved_profile,

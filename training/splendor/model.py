@@ -20,6 +20,7 @@ from common.model import (
     mlp_head,
 )
 from common.utils import (
+    atomic_torch_save,
     detect_hardware_profile as _detect_hardware_profile,
     format_param_size,
     resolve_run_dir as _resolve_run_dir,
@@ -325,8 +326,7 @@ def save_checkpoint(
         "stage": stage,
         **extra,
     }
-    torch.save(payload, out)
-    return out
+    return atomic_torch_save(payload, out)
 
 
 def load_checkpoint(

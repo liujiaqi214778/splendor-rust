@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Iterator
 
 import torch
 
@@ -33,6 +35,122 @@ def file_sha256(path: str | Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+@contextlib.contextmanager
+def atomic_write_via_temp(path: str | Path) -> Iterator[Path]:
+    """Yield a same-directory temp path and atomically replace `path` on clean exit.
+
+    Guarantees `path` is never left half-written or corrupted on crash, OOM, or Ctrl-C.
+    """
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(out.parent), prefix=f".{out.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        yield tmp_path
+        with tmp_path.open("rb") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: str | Path, text: str, encoding: str = "utf-8") -> Path:
+    """Atomically write UTF-8 text via same-directory temp file + fsync + os.replace."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=str(out.parent),
+            prefix=f".{out.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out)
+        return out
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def atomic_torch_save(payload: Any, path: str | Path) -> Path:
+    """Atomically persist a PyTorch payload via same-directory temp file + fsync + os.replace."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(out.parent),
+            prefix=f".{out.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out)
+        return out
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def compute_step_cosine_lr(
+    grad_steps: int,
+    total_grad_steps: int,
+    peak_lr: float,
+    min_lr: float,
+    *,
+    warmup_frac: float = 0.02,
+    resume_iter: int | None = None,
+    resume_warmup_iters: int = 5,
+    resume_lr_cap: float | None = None,
+) -> float:
+    """Deterministic step-based cosine LR schedule with optional post-resume ramp.
+
+    - Progress depends strictly on cumulative gradient steps, avoiding LR jumps caused
+      by wall-clock pauses, eval overhead, hardware speed changes, or changing `--hours`.
+    - When resuming, caps LR at `resume_lr_cap` (`last_lr`) so LR never jumps upward,
+      and ramps `0.25 -> 1.0` over the first `resume_warmup_iters` resumed iterations.
+    """
+    denom = max(int(total_grad_steps), 1)
+    p = min(max(grad_steps / denom, 0.0), 1.0)
+    if warmup_frac > 0.0 and p < warmup_frac:
+        lr = peak_lr * max(0.1, p / warmup_frac)
+    else:
+        cos_p = (p - warmup_frac) / max(1.0 - warmup_frac, 1e-6)
+        lr = min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + math.cos(math.pi * cos_p))
+        if resume_lr_cap is not None:
+            lr = min(lr, max(resume_lr_cap, min_lr))
+
+    if resume_iter is not None and resume_warmup_iters > 0 and 0 < resume_iter <= resume_warmup_iters:
+        scale = 0.25 + 0.75 * (resume_iter / resume_warmup_iters)
+        lr = max(min_lr * 0.5, lr * scale)
+
+    return lr
 
 
 def build_rust_engine(train_dir: Path) -> None:
