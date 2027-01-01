@@ -10,20 +10,20 @@ for pure-Rust `tract-onnx` mixed-strategy policy sampling (`inference_mode: "pol
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-_TRAINING_ROOT = str(Path(__file__).resolve().parent.parent)
-if _TRAINING_ROOT not in sys.path:
-    sys.path.insert(0, _TRAINING_ROOT)
-
-from common import (  # noqa: E402
+from common.model import (
+    BaseGameNet,
+    ResSwiGLUBlock,
+    init_linear,
+    mlp_head,
+)
+from common.utils import (
     detect_hardware_profile as _detect_hardware_profile,
     format_param_size,
     resolve_run_dir as _resolve_run_dir,
@@ -52,27 +52,7 @@ MODEL_PRESETS: dict[str, ModelPreset] = {
 }
 
 
-def _init_linear(layer: nn.Linear, std: float = 0.02) -> nn.Linear:
-    nn.init.normal_(layer.weight, mean=0.0, std=std)
-    if layer.bias is not None:
-        nn.init.zeros_(layer.bias)
-    return layer
-
-
-class ResSwiGLUBlock(nn.Module):
-    def __init__(self, d_model: int, ffn_dim: int) -> None:
-        super().__init__()
-        self.ln = nn.LayerNorm(d_model)
-        self.gate_up = _init_linear(nn.Linear(d_model, 2 * ffn_dim, bias=False))
-        self.down = _init_linear(nn.Linear(ffn_dim, d_model, bias=False))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.ln(x)
-        gate, up = self.gate_up(h).chunk(2, dim=-1)
-        return x + self.down(F.silu(gate) * up)
-
-
-class HoldemNet(nn.Module):
+class HoldemNet(BaseGameNet):
     """Residual SwiGLU network outputting `(logits [B, 8], value [B, 1])`."""
 
     def __init__(
@@ -90,21 +70,13 @@ class HoldemNet(nn.Module):
         self.num_blocks = num_blocks
         self.ffn_dim = ffn_dim
 
-        self.in_proj = _init_linear(nn.Linear(obs_dim, d_model))
+        self.in_proj = init_linear(nn.Linear(obs_dim, d_model))
         self.blocks = nn.ModuleList([ResSwiGLUBlock(d_model, ffn_dim) for _ in range(num_blocks)])
         self.final_ln = nn.LayerNorm(d_model)
 
         hid = max(128, d_model // 2)
-        self.policy_head = nn.Sequential(
-            _init_linear(nn.Linear(d_model, hid)),
-            nn.SiLU(),
-            _init_linear(nn.Linear(hid, action_dim), std=0.01),
-        )
-        self.value_head = nn.Sequential(
-            _init_linear(nn.Linear(d_model, hid)),
-            nn.SiLU(),
-            _init_linear(nn.Linear(hid, 1), std=0.01),
-        )
+        self.policy_head = mlp_head(d_model, hid, action_dim)
+        self.value_head = mlp_head(d_model, hid, 1)
 
     @classmethod
     def from_preset(cls, preset_name: str) -> "HoldemNet":
@@ -117,13 +89,6 @@ class HoldemNet(nn.Module):
             x = blk(x)
         x = self.final_ln(x)
         return self.policy_head(x), self.value_head(x)
-
-    @staticmethod
-    def mask_logits(logits: torch.Tensor, legal_mask: torch.Tensor) -> torch.Tensor:
-        return torch.where(legal_mask, logits, torch.tensor(-1e9, dtype=logits.dtype, device=logits.device))
-
-    def count_parameters(self) -> int:
-        return sum(p.numel() for p in self.parameters())
 
 
 class OnnxExportWrapper(nn.Module):

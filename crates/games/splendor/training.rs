@@ -157,6 +157,8 @@ mod tests {
             c_visit: 50.0,
             c_scale: 0.1,
             add_gumbel: true,
+            gumbel_decay_round: Some(12),
+            gumbel_late_scale: 0.25,
         };
 
         let mut eng_ref =

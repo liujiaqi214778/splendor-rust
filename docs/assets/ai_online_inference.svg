@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="4" y="4" width="952" height="412" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="480" y="33" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">4. Online Inference &amp; Serving — Pure-Rust ONNX &amp; Determinized MCTS</text>
+  <text x="480" y="51" text-anchor="middle" font-size="11.5" fill="#64748B">Zero Python / Zero C++ runtime dependencies · Reuses exact Rust rules &amp; encoder (zero train/serve drift)</text>
+
+  <!-- Top Lane: Model Export, Caching & Lock-Free Dispatch -->
+  <rect x="24" y="66" width="912" height="118" rx="12" fill="#F1F5F9" fill-opacity="0.7" stroke="#94A3B8" stroke-width="1.3"/>
+  <text x="42" y="86" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#475569">MODEL PACKAGING, SHARED WEIGHT CACHE &amp; LOCK-FREE TURN DISPATCH</text>
+
+  <g filter="url(#sh)">
+    <!-- Step A: ONNX Export -->
+    <rect x="42" y="98" width="256" height="72" rx="9" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.5"/>
+    <text x="170" y="119" text-anchor="middle" font-size="12" font-weight="700" fill="#5B21B6">A. ONNX Export &amp; Meta</text>
+    <text x="170" y="138" text-anchor="middle" font-size="11" fill="#475569">Explicit MatMul+Softmax (Opset-17)</text>
+    <text x="170" y="156" text-anchor="middle" font-size="11" fill="#6D28D9">.onnx + .meta.json (SHA-256 / Zoo)</text>
+
+    <!-- Step B: BotCatalog Cache -->
+    <rect x="348" y="98" width="264" height="72" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5"/>
+    <text x="480" y="119" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">B. Single-Flight Weight Cache</text>
+    <text x="480" y="138" text-anchor="middle" font-size="11" fill="#475569">OnceCell loads once per fingerprint</text>
+    <text x="480" y="156" text-anchor="middle" font-size="11" fill="#2563EB">Shared Arc&lt;OnnxMctsBot&gt; across rooms</text>
+
+    <!-- Step C: Lock-Free Dispatch -->
+    <rect x="662" y="98" width="256" height="72" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5"/>
+    <text x="790" y="119" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">C. Lock-Free Room Dispatch</text>
+    <text x="790" y="138" text-anchor="middle" font-size="11" fill="#475569">Clone NeuralState · drop Room Mutex</text>
+    <text x="790" y="156" text-anchor="middle" font-size="11" fill="#2563EB">Bounded ComputePool (Semaphore)</text>
+  </g>
+
+  <line x1="298" y1="134" x2="343" y2="134" stroke="#7C3AED" stroke-width="1.9" marker-end="url(#arr-p)"/>
+  <line x1="612" y1="134" x2="657" y2="134" stroke="#2563EB" stroke-width="1.9" marker-end="url(#arr-b)"/>
+
+  <!-- Connector Top -> Bottom -->
+  <path d="M 790 170 L 790 192 Q 790 197 784 197 L 145 197 Q 139 197 139 203 L 139 240"
+        fill="none" stroke="#2563EB" stroke-width="1.9" marker-end="url(#arr-b)"/>
+
+  <!-- Bottom Lane: Per-Turn Inference on ComputePool -->
+  <rect x="24" y="210" width="912" height="190" rx="12" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="530" y="230" text-anchor="middle" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#1E3A8A">PER-TURN EXECUTION ON RAYON COMPUTEPOOL (ISOLATED FROM TOKIO IO)</text>
+
+  <g filter="url(#sh)">
+    <!-- Step 1: Determinization -->
+    <rect x="42" y="244" width="194" height="114" rx="9" fill="#FFFFFF" stroke="#10B981" stroke-width="1.5"/>
+    <text x="139" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">① Determinization</text>
+    <text x="139" y="288" text-anchor="middle" font-size="11" fill="#475569">Sample K hidden decks</text>
+    <text x="139" y="307" text-anchor="middle" font-size="11" fill="#475569">Viewer-isolated info only</text>
+    <text x="139" y="326" text-anchor="middle" font-size="11" fill="#059669">Zero opponent card peeking</text>
+
+    <!-- Step 2: Batched MCTS Trees -->
+    <rect x="268" y="244" width="206" height="114" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5"/>
+    <text x="371" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">② K-World Gumbel MCTS</text>
+    <text x="371" y="288" text-anchor="middle" font-size="11" fill="#475569">Lockstep Sequential Halving</text>
+    <text x="371" y="307" text-anchor="middle" font-size="11" fill="#475569">Noise off (add_gumbel=false)</text>
+    <text x="371" y="326" text-anchor="middle" font-size="11" fill="#2563EB">Batches [K, 541] leaf obs</text>
+
+    <!-- Step 3: Pure-Rust tract-onnx -->
+    <rect x="506" y="244" width="196" height="114" rx="9" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.6"/>
+    <text x="604" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">③ Pure-Rust tract-onnx</text>
+    <text x="604" y="288" text-anchor="middle" font-size="11" fill="#475569">Single batched CPU forward</text>
+    <text x="604" y="307" text-anchor="middle" font-size="11" fill="#475569">Reads compiled Arc plan</text>
+    <text x="604" y="326" text-anchor="middle" font-size="11" fill="#2563EB">Returns logits[K,72] + v[K,4]</text>
+
+    <!-- Step 4: Root Aggregation & Commit -->
+    <rect x="734" y="244" width="184" height="114" rx="9" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.6"/>
+    <text x="826" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">④ Aggregate &amp; Commit</text>
+    <text x="826" y="288" text-anchor="middle" font-size="11" fill="#1E293B">Merge visits &amp; Q across K</text>
+    <text x="826" y="307" text-anchor="middle" font-size="11" fill="#1E293B">Select top legal action</text>
+    <text x="826" y="326" text-anchor="middle" font-size="11" font-weight="600" fill="#1D4ED8">Verify bot_gen → apply</text>
+  </g>
+
+  <!-- Flow Arrows Bottom -->
+  <line x1="236" y1="301" x2="263" y2="301" stroke="#059669" stroke-width="1.9" marker-end="url(#arr-g)"/>
+  <line x1="474" y1="288" x2="501" y2="288" stroke="#2563EB" stroke-width="1.9" marker-end="url(#arr-b)"/>
+  <line x1="506" y1="316" x2="479" y2="316" stroke="#2563EB" stroke-width="1.9" stroke-dasharray="4 3" marker-end="url(#arr-b)"/>
+  <line x1="702" y1="301" x2="729" y2="301" stroke="#2563EB" stroke-width="1.9" marker-end="url(#arr-b)"/>
+
+  <!-- Simulation loop caption -->
+  <rect x="274" y="368" width="420" height="22" rx="11" fill="#FFFFFF" stroke="#93C5FD"/>
+  <text x="484" y="383" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E40AF">Steps ② ↔ ③ repeat for N simulations (or 1 pass in policy_sample)</text>
+</svg>

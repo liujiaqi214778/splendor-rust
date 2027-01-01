@@ -17,7 +17,6 @@ import copy
 import json
 import math
 import os
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,11 +26,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-_TRAINING_ROOT = str(Path(__file__).resolve().parent.parent)
-if _TRAINING_ROOT not in sys.path:
-    sys.path.insert(0, _TRAINING_ROOT)
-
-from common import (  # noqa: E402
+from common.utils import (
     REPO_ROOT,
     build_rust_engine,
     env_float as _env_float,

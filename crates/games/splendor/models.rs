@@ -21,8 +21,10 @@ pub use crate::cards::{
 pub const NUM_COLORS: usize = 5;
 pub const DEFAULT_WINNING_SCORE: u32 = 15;
 pub const MAX_PLAYERS_CAP: usize = 4;
+pub const MAX_OPPONENTS: usize = MAX_PLAYERS_CAP - 1;
 pub const MAX_RESERVED: usize = 3;
 pub const MAX_BOARD_SLOTS: usize = 4;
+pub const NUM_BOARD_CARDS: usize = NUM_TIERS * MAX_BOARD_SLOTS;
 pub const MAX_NOBLES_BOARD: usize = MAX_PLAYERS_CAP + 1;
 pub const MAX_TOKENS: u32 = 10;
 pub const INITIAL_BANK_GOLD: u8 = 5;

@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arr-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="4" y="4" width="952" height="412" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="480" y="33" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">3. Entity Transformer &amp; Trainer — Architecture &amp; Multi-Head Update</text>
+  <text x="480" y="51" text-anchor="middle" font-size="11.5" fill="#64748B">Canonical 541-dim board state tokenized into 39 structured entities · color-symmetric · opset-17 exportable</text>
+
+  <!-- Stage 1: Entity Tokenizer -->
+  <rect x="24" y="68" width="214" height="270" rx="12" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.4"/>
+  <text x="131" y="90" text-anchor="middle" font-size="12" font-weight="700" fill="#5B21B6">① Entity Tokenizer</text>
+  <text x="131" y="106" text-anchor="middle" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#6D28D9">obs [B, 541] → [B, 39, d]</text>
+
+  <g filter="url(#sh)">
+    <rect x="38" y="118" width="186" height="170" rx="8" fill="#FFFFFF" stroke="#C4B5FD"/>
+    <text x="50" y="139" font-size="11" fill="#334155"><tspan font-weight="700" fill="#5B21B6"> 1</tspan>  Global / Bank token</text>
+    <text x="50" y="162" font-size="11" fill="#334155"><tspan font-weight="700" fill="#5B21B6">15</tspan>  Board (12) + Self-Res (3)</text>
+    <text x="50" y="185" font-size="11" fill="#334155"><tspan font-weight="700" fill="#5B21B6"> 5</tspan>  Noble tokens</text>
+    <text x="50" y="208" font-size="11" fill="#334155"><tspan font-weight="700" fill="#5B21B6"> 4</tspan>  Self (1) + Opponents (3)</text>
+    <text x="50" y="231" font-size="11" fill="#334155"><tspan font-weight="700" fill="#5B21B6"> 9</tspan>  Opponent-Reserved cards</text>
+    <text x="50" y="254" font-size="11" fill="#334155"><tspan font-weight="700" fill="#5B21B6"> 5</tspan>  Gem Color tokens</text>
+    <line x1="48" y1="265" x2="214" y2="265" stroke="#E2E8F0"/>
+    <text x="131" y="281" text-anchor="middle" font-size="10.5" font-weight="600" fill="#6D28D9">Total = 39 tokens + 8 type emb</text>
+  </g>
+  <text x="131" y="321" text-anchor="middle" font-size="10.5" fill="#475569">Shared projections · no color bias</text>
+
+  <line x1="238" y1="203" x2="263" y2="203" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-p)"/>
+
+  <!-- Stage 2: Pre-Norm Transformer Backbone -->
+  <rect x="268" y="68" width="212" height="270" rx="12" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.4"/>
+  <text x="374" y="90" text-anchor="middle" font-size="12" font-weight="700" fill="#5B21B6">② Pre-Norm Backbone</text>
+  <text x="374" y="106" text-anchor="middle" font-size="11" fill="#6D28D9">L × Transformer Blocks</text>
+
+  <g filter="url(#sh)">
+    <rect x="282" y="118" width="184" height="96" rx="8" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.3"/>
+    <text x="374" y="137" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">LN → Multi-Head Attn</text>
+    <rect x="292" y="146" width="164" height="26" rx="5" fill="#ECFDF5" stroke="#6EE7B7"/>
+    <text x="374" y="163" text-anchor="middle" font-size="10.5" font-weight="600" fill="#065F46">Train/GPU: Fused SDPA</text>
+    <rect x="292" y="178" width="164" height="26" rx="5" fill="#EFF6FF" stroke="#93C5FD"/>
+    <text x="374" y="195" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E40AF">ONNX: MatMul + Softmax</text>
+
+    <rect x="282" y="226" width="184" height="54" rx="8" fill="#FFFFFF" stroke="#C4B5FD"/>
+    <text x="374" y="247" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">LN → SwiGLU FFN</text>
+    <text x="374" y="266" text-anchor="middle" font-size="10.5" fill="#475569">Residual skip connections</text>
+
+    <rect x="282" y="292" width="184" height="34" rx="8" fill="#EDE9FE" stroke="#A78BFA"/>
+    <text x="374" y="313" text-anchor="middle" font-size="11" font-weight="600" fill="#5B21B6">Final LayerNorm → [B, 39, d]</text>
+  </g>
+
+  <line x1="480" y1="203" x2="505" y2="203" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-p)"/>
+
+  <!-- Stage 3: Action-Aligned Heads -->
+  <rect x="510" y="68" width="212" height="270" rx="12" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.4"/>
+  <text x="616" y="90" text-anchor="middle" font-size="12" font-weight="700" fill="#5B21B6">③ Entity-Aligned Heads</text>
+  <text x="616" y="106" text-anchor="middle" font-size="11" fill="#6D28D9">Direct token-to-action readout</text>
+
+  <g filter="url(#sh)">
+    <rect x="524" y="118" width="184" height="86" rx="8" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.3"/>
+    <text x="616" y="138" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5B21B6">Policy Head → logits [72]</text>
+    <text x="616" y="157" text-anchor="middle" font-size="10.5" fill="#475569">Cards → buy / reserve</text>
+    <text x="616" y="174" text-anchor="middle" font-size="10.5" fill="#475569">Colors → take / discard gems</text>
+    <text x="616" y="191" text-anchor="middle" font-size="10.5" fill="#475569">Nobles → visit · legal mask</text>
+
+    <rect x="524" y="216" width="184" height="52" rx="8" fill="#FFFFFF" stroke="#60A5FA"/>
+    <text x="616" y="236" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E40AF">Value Head → val [4]</text>
+    <text x="616" y="255" text-anchor="middle" font-size="10.5" fill="#475569">[Global ‖ Self] → tanh [-1, 1]</text>
+
+    <rect x="524" y="280" width="184" height="46" rx="8" fill="#FFFFFF" stroke="#F59E0B"/>
+    <text x="616" y="299" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400E">Aux Head → aux [2]</text>
+    <text x="616" y="317" text-anchor="middle" font-size="10.5" fill="#475569">Score margin &amp; turns left</text>
+  </g>
+
+  <line x1="722" y1="203" x2="747" y2="203" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-p)"/>
+
+  <!-- Stage 4: Joint Loss & Optimizer -->
+  <rect x="752" y="68" width="184" height="270" rx="12" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="844" y="90" text-anchor="middle" font-size="12" font-weight="700" fill="#4C1D95">④ Loss &amp; Optimizer</text>
+  <text x="844" y="106" text-anchor="middle" font-size="11" fill="#5B21B6">Supervised update</text>
+
+  <g filter="url(#sh)">
+    <rect x="766" y="118" width="156" height="92" rx="8" fill="#FFFFFF" stroke="#A78BFA"/>
+    <text x="844" y="138" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">Joint Loss</text>
+    <text x="844" y="159" text-anchor="middle" font-size="11" fill="#5B21B6">CE(logits, pi)</text>
+    <text x="844" y="178" text-anchor="middle" font-size="11" fill="#1E40AF">+ 0.5 · MSE(v, val)</text>
+    <text x="844" y="197" text-anchor="middle" font-size="11" fill="#92400E">+ 0.15 · MSE(aux)</text>
+
+    <rect x="766" y="222" width="156" height="52" rx="8" fill="#FFFFFF" stroke="#A78BFA"/>
+    <text x="844" y="242" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">AdamW Step</text>
+    <text x="844" y="261" text-anchor="middle" font-size="10.5" fill="#475569">Grad clip + cosine LR</text>
+
+    <rect x="766" y="286" width="156" height="40" rx="8" fill="#7C3AED"/>
+    <text x="844" y="310" text-anchor="middle" font-size="11.5" font-weight="700" fill="#FFFFFF">Emit Weights θₜ₊₁</text>
+  </g>
+
+  <!-- Bottom Optimization Summary Bar -->
+  <rect x="24" y="354" width="912" height="42" rx="9" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="480" y="379" text-anchor="middle" font-size="11.5" fill="#334155">
+    <tspan font-weight="700" fill="#5B21B6">GPU Acceleration:</tspan>  BF16 Autocast   ·   torch.compile (CUDA Graphs)   ·   Deferred GPU Metric Sync (1 D2H / epoch)   ·   Periodic 4-Layer Eval → ONNX Export
+  </text>
+</svg>

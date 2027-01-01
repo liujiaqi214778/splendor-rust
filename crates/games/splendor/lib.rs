@@ -4,7 +4,7 @@
 //! - `cards.rs`: compile-time static card/noble catalog & derived bounds (zero JSON parsing)
 //! - `models.rs`: domain structs & gem payment helpers
 //! - `rules.rs`: pure state transitions & legal action mask
-//! - `encoding.rs`: 72-action table, 5! color symmetry, 541-dim obs & `NeuralState`
+//! - `encoding.rs`: 72-action table, 5! color symmetry, 541-dim obs, `SplendorSpec` & `NeuralState`
 //! - `bots.rs`: built-in 0-ply, 1-ply, and Heuristic-MCTS baselines
 //! - `training.rs`: `SearchState` & `TrainingGame` hooks for generic Gumbel AlphaZero
 //! - `ai.rs`: convenience re-exports & unit tests
@@ -37,6 +37,7 @@ pub use models::{
     parse_gem_color,
 };
 use models::compute_payment;
+pub use encoding::{SPLENDOR_SPEC, SplendorSpec};
 use rules::{ActionSummary, MoveOutcome};
 
 // ======================================================================

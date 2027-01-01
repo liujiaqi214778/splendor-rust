@@ -26,7 +26,7 @@ flowchart TD
     server["crates/server (+ compute.rs)"]
     client_rs["crates/client-rs (CLI / iced GUI)"]
     engine_py["crates/engine-py (PyO3)"]
-    train_common["training/common.py"]
+    train_common["training/common/{utils,model}.py"]
     train_sp["training/splendor"]
     train_hd["training/holdem"]
     py_proto["client-py/protocol"]

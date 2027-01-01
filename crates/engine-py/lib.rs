@@ -10,6 +10,7 @@ mod holdem;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use boardgame_splendor::training::SplendorTrainingGame;
+use boardgame_splendor::{SPLENDOR_SPEC, SplendorSpec as RustSplendorSpec};
 use boardgame_engine::{
     BatchedEvalEngine, GumbelConfig, GumbelSelfPlayEngine, MAX_SEATS, TrainingGame,
     benchmark_builtins as engine_benchmark_builtins,
@@ -41,7 +42,7 @@ struct GumbelSelfPlayPool {
 #[pymethods]
 impl GumbelSelfPlayPool {
     #[new]
-    #[pyo3(signature = (num_envs=128, num_players=2, num_sims=16, max_considered=8, c_visit=50.0, c_scale=0.1, color_augment=true, seed=42))]
+    #[pyo3(signature = (num_envs=128, num_players=2, num_sims=16, max_considered=8, c_visit=50.0, c_scale=0.1, color_augment=true, seed=42, gumbel_decay_round=None, gumbel_late_scale=1.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
@@ -52,6 +53,8 @@ impl GumbelSelfPlayPool {
         c_scale: f32,
         color_augment: bool,
         seed: u64,
+        gumbel_decay_round: Option<u32>,
+        gumbel_late_scale: f32,
     ) -> PyResult<Self> {
         let cfg = GumbelConfig {
             num_sims,
@@ -59,6 +62,8 @@ impl GumbelSelfPlayPool {
             c_visit,
             c_scale,
             add_gumbel: true,
+            gumbel_decay_round,
+            gumbel_late_scale,
         };
         let inner = GumbelSelfPlayEngine::<G>::new(num_envs, num_players, cfg, color_augment, seed)
             .map_err(PyValueError::new_err)?;
@@ -245,8 +250,76 @@ fn benchmark_builtins(
         .map_err(PyValueError::new_err)
 }
 
+#[pyclass(name = "SplendorSpec", frozen, get_all)]
+#[derive(Debug, Clone)]
+struct PySplendorSpec {
+    obs_dim: usize,
+    action_dim: usize,
+    value_dim: usize,
+    aux_dim: usize,
+    num_colors: usize,
+    num_tiers: usize,
+    board_slots_per_tier: usize,
+    max_reserved: usize,
+    max_nobles_board: usize,
+    max_players: usize,
+    global_dim: usize,
+    card_dim: usize,
+    noble_dim: usize,
+    self_summary_dim: usize,
+    opp_summary_dim: usize,
+    opp_reserved_dim: usize,
+    color_feature_starts: Vec<usize>,
+    triples: Vec<(usize, usize, usize)>,
+    pairs: Vec<(usize, usize)>,
+}
+
+impl From<RustSplendorSpec> for PySplendorSpec {
+    fn from(s: RustSplendorSpec) -> Self {
+        Self {
+            obs_dim: s.obs_dim,
+            action_dim: s.action_dim,
+            value_dim: s.value_dim,
+            aux_dim: s.aux_dim,
+            num_colors: s.num_colors,
+            num_tiers: s.num_tiers,
+            board_slots_per_tier: s.board_slots_per_tier,
+            max_reserved: s.max_reserved,
+            max_nobles_board: s.max_nobles_board,
+            max_players: s.max_players,
+            global_dim: s.global_dim,
+            card_dim: s.card_dim,
+            noble_dim: s.noble_dim,
+            self_summary_dim: s.self_summary_dim,
+            opp_summary_dim: s.opp_summary_dim,
+            opp_reserved_dim: s.opp_reserved_dim,
+            color_feature_starts: s.color_feature_starts.to_vec(),
+            triples: s.triples.to_vec(),
+            pairs: s.pairs.to_vec(),
+        }
+    }
+}
+
+#[pymethods]
+impl PySplendorSpec {
+    fn __repr__(&self) -> String {
+        format!(
+            "SplendorSpec(obs_dim={}, action_dim={}, value_dim={}, aux_dim={}, colors={}, tiers={})",
+            self.obs_dim, self.action_dim, self.value_dim, self.aux_dim, self.num_colors, self.num_tiers,
+        )
+    }
+}
+
+#[pyfunction]
+fn splendor_spec() -> PySplendorSpec {
+    PySplendorSpec::from(SPLENDOR_SPEC)
+}
+
 #[pymodule]
 fn boardgame_engine_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PySplendorSpec>()?;
+    m.add("SPLENDOR_SPEC", PySplendorSpec::from(SPLENDOR_SPEC))?;
+    m.add_function(wrap_pyfunction!(splendor_spec, m)?)?;
     m.add("OBS_DIM", G::OBS_DIM)?;
     m.add("ACTION_DIM", G::ACTION_DIM)?;
     m.add("AUX_DIM", G::AUX_DIM)?;

@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "From-scratch Gumbel AlphaZero + Entity Transformer + ONNX export pipeline for splendor-rust"
 requires-python = ">=3.12,<3.14"
 dependencies = [
+    "boardgame-training-common",
     "maturin>=1.8.0",
     "numpy>=2.2.0",
     "onnx>=1.17.0",
@@ -13,3 +14,6 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[tool.uv.sources]
+boardgame-training-common = { path = "../common", editable = true }

@@ -12,9 +12,9 @@ use boardgame_engine::{MAX_SEATS, NeuralState, RuleError};
 use crate::models::{
     COLOR_CODES, Card, DEFAULT_WINNING_SCORE, INITIAL_BANK_GOLD, InlineVec, MAX_BANK_GEMS,
     MAX_BOARD_SLOTS, MAX_CARD_COST, MAX_CARD_POINTS, MAX_NOBLE_COST, MAX_NOBLE_POINTS,
-    MAX_NOBLES_BOARD, MAX_PLAYERS_CAP, MAX_RESERVED, MAX_TOKENS, MIN_BANK_FOR_TAKE_TWO, NUM_COLORS,
-    NUM_TIERS, PlayerState, SplendorMove, SplendorState, TIER_DECK_COUNTS, TurnPhase, can_afford,
-    parse_gem_color,
+    MAX_NOBLES_BOARD, MAX_OPPONENTS, MAX_PLAYERS_CAP, MAX_RESERVED, MAX_TOKENS,
+    MIN_BANK_FOR_TAKE_TWO, NUM_BOARD_CARDS, NUM_COLORS, NUM_TIERS, PlayerState, SplendorMove,
+    SplendorState, TIER_DECK_COUNTS, TurnPhase, can_afford, parse_gem_color,
 };
 
 // Observation feature normalization scales (derived from catalog/rule constants above)
@@ -32,42 +32,123 @@ const PURCHASED_COUNT_NORM: f32 = 20.0;
 const PLAYER_NOBLES_NORM: f32 = 3.0;
 const EXCESS_TOKENS_NORM: f32 = 3.0;
 
+// ======================================================================
+// Observation & Action Layout Constants (Single Source of Truth)
+// ======================================================================
+
+// Per-entity observation feature widths
+pub const OBS_GLOBAL_DIM: usize = 22;
+pub const OBS_CARD_DIM: usize = 18;          // present(1) + pts(1) + bonus(5) + cost(5) + shortfall(5) + afford(1)
+pub const OBS_NOBLE_DIM: usize = 8;          // present(1) + pts(1) + cost(5) + progress/eligible(1)
+pub const OBS_SELF_SUMMARY_DIM: usize = 20;
+pub const OBS_OPP_SUMMARY_DIM: usize = 18;
+pub const OBS_OPP_RESERVED_DIM: usize = 15;
+const OBS_OPP_STRIDE: usize = OBS_OPP_SUMMARY_DIM + MAX_RESERVED * OBS_OPP_RESERVED_DIM; // 63
+
+// Internal sequential section boundaries (verified by debug_assert_eq! in encoder)
+const OBS_GLOBAL_END: usize = OBS_GLOBAL_DIM;                                            // 22
+const OBS_BOARD_END: usize = OBS_GLOBAL_END + NUM_BOARD_CARDS * OBS_CARD_DIM;            // 238
+const OBS_NOBLES_END: usize = OBS_BOARD_END + MAX_NOBLES_BOARD * OBS_NOBLE_DIM;          // 278
+const OBS_SELF_SUMMARY_END: usize = OBS_NOBLES_END + OBS_SELF_SUMMARY_DIM;               // 298
+const OBS_SELF_RESERVED_END: usize = OBS_SELF_SUMMARY_END + MAX_RESERVED * OBS_CARD_DIM; // 352
+const OBS_SELF_GEMS_START: usize = OBS_NOBLES_END + 2;                                   // 280..285
+const OBS_SELF_BONUSES_START: usize = OBS_SELF_GEMS_START + NUM_COLORS + 2;              // 287..292
+
+pub const OBS_COLOR_FEATURE_STARTS: [usize; 4] = [
+    0,
+    NUM_COLORS,
+    OBS_SELF_GEMS_START,
+    OBS_SELF_BONUSES_START,
+];
+
 /// Canonical observation dimension (2-4 players, viewer-isolated):
 /// Global/Bank (22) + Board 3x4x18 (216) + Nobles 5x8 (40) + Self (74) + Opponents 3x63 (189) = 541.
-pub const OBS_DIM: usize = 541;
+pub const OBS_DIM: usize = OBS_SELF_RESERVED_END + MAX_OPPONENTS * OBS_OPP_STRIDE;
 
-/// Fixed 72-action discrete space across all phases:
-/// `0..12` buy_board | `12..15` buy_reserved | `15..27` reserve_board | `27..30` reserve_blind
-/// `30..35` take_2_same | `35..45` take_3_diff | `45..55` take_2_diff | `55..60` take_1
-/// `60` pass | `61..66` discard_color | `66` discard_gold | `67..72` choose_noble
-pub const ACTION_DIM: usize = 72;
+// Action space offsets (derived sequentially)
+pub const NUM_COLOR_TRIPLES: usize = 10; // C(5, 3)
+pub const NUM_COLOR_PAIRS: usize = 10;   // C(5, 2)
+
+pub const ACTION_BUY_BOARD_START: usize = 0;                                              // 0..12
+pub const ACTION_BUY_RESERVED_START: usize = ACTION_BUY_BOARD_START + NUM_BOARD_CARDS;    // 12..15
+pub const ACTION_RESERVE_BOARD_START: usize = ACTION_BUY_RESERVED_START + MAX_RESERVED;   // 15..27
+pub const ACTION_RESERVE_BLIND_START: usize = ACTION_RESERVE_BOARD_START + NUM_BOARD_CARDS; // 27..30
+pub const ACTION_TAKE_2_SAME_START: usize = ACTION_RESERVE_BLIND_START + NUM_TIERS;       // 30..35
+pub const ACTION_TAKE_3_DIFF_START: usize = ACTION_TAKE_2_SAME_START + NUM_COLORS;        // 35..45
+pub const ACTION_TAKE_2_DIFF_START: usize = ACTION_TAKE_3_DIFF_START + NUM_COLOR_TRIPLES; // 45..55
+pub const ACTION_TAKE_1_START: usize = ACTION_TAKE_2_DIFF_START + NUM_COLOR_PAIRS;        // 55..60
+pub const ACTION_PASS: usize = ACTION_TAKE_1_START + NUM_COLORS;                          // 60
+pub const ACTION_DISCARD_COLOR_START: usize = ACTION_PASS + 1;                            // 61..66
+pub const ACTION_DISCARD_GOLD: usize = ACTION_DISCARD_COLOR_START + NUM_COLORS;           // 66
+pub const ACTION_CHOOSE_NOBLE_START: usize = ACTION_DISCARD_GOLD + 1;                     // 67..72
+/// Fixed 72-action discrete space across all phases.
+pub const ACTION_DIM: usize = ACTION_CHOOSE_NOBLE_START + MAX_NOBLES_BOARD;               // 72
+
 pub const MAX_PLAYERS: usize = MAX_SEATS;
+pub const VALUE_DIM: usize = MAX_SEATS;
 pub const AUX_DIM: usize = 2; // [final_score_margin_norm, remaining_turns_norm]
 
 pub const IDENTITY_PERM: [usize; NUM_COLORS] = [0, 1, 2, 3, 4];
 
-pub const ACTION_BUY_BOARD_START: usize = 0;
-pub const ACTION_BUY_RESERVED_START: usize = 12;
-pub const ACTION_RESERVE_BOARD_START: usize = 15;
-pub const ACTION_RESERVE_BLIND_START: usize = 27;
-pub const ACTION_TAKE_2_SAME_START: usize = 30;
-pub const ACTION_TAKE_3_DIFF_START: usize = 35;
-pub const ACTION_TAKE_2_DIFF_START: usize = 45;
-pub const ACTION_TAKE_1_START: usize = 55;
-pub const ACTION_PASS: usize = 60;
-pub const ACTION_DISCARD_COLOR_START: usize = 61;
-pub const ACTION_DISCARD_GOLD: usize = 66;
-pub const ACTION_CHOOSE_NOBLE_START: usize = 67;
-
-pub const TRIPLES: [(usize, usize, usize); 10] = [
+pub const TRIPLES: [(usize, usize, usize); NUM_COLOR_TRIPLES] = [
     (0, 1, 2), (0, 1, 3), (0, 1, 4), (0, 2, 3), (0, 2, 4),
     (0, 3, 4), (1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4),
 ];
 
-pub const PAIRS: [(usize, usize); 10] = [
+pub const PAIRS: [(usize, usize); NUM_COLOR_PAIRS] = [
     (0, 1), (0, 2), (0, 3), (0, 4), (1, 2),
     (1, 3), (1, 4), (2, 3), (2, 4), (3, 4),
 ];
+
+/// Minimal cross-boundary Splendor schema exported to Python (`boardgame_engine_py.SPLENDOR_SPEC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplendorSpec {
+    // 1. Model I/O dimensions
+    pub obs_dim: usize,
+    pub action_dim: usize,
+    pub value_dim: usize,
+    pub aux_dim: usize,
+    // 2. Board & entity cardinalities
+    pub num_colors: usize,
+    pub num_tiers: usize,
+    pub board_slots_per_tier: usize,
+    pub max_reserved: usize,
+    pub max_nobles_board: usize,
+    pub max_players: usize,
+    // 3. Observation segment feature widths & color-feature gather indices
+    pub global_dim: usize,
+    pub card_dim: usize,
+    pub noble_dim: usize,
+    pub self_summary_dim: usize,
+    pub opp_summary_dim: usize,
+    pub opp_reserved_dim: usize,
+    pub color_feature_starts: [usize; 4],
+    // 4. Color-combination action tables
+    pub triples: [(usize, usize, usize); NUM_COLOR_TRIPLES],
+    pub pairs: [(usize, usize); NUM_COLOR_PAIRS],
+}
+
+pub const SPLENDOR_SPEC: SplendorSpec = SplendorSpec {
+    obs_dim: OBS_DIM,
+    action_dim: ACTION_DIM,
+    value_dim: VALUE_DIM,
+    aux_dim: AUX_DIM,
+    num_colors: NUM_COLORS,
+    num_tiers: NUM_TIERS,
+    board_slots_per_tier: MAX_BOARD_SLOTS,
+    max_reserved: MAX_RESERVED,
+    max_nobles_board: MAX_NOBLES_BOARD,
+    max_players: MAX_PLAYERS,
+    global_dim: OBS_GLOBAL_DIM,
+    card_dim: OBS_CARD_DIM,
+    noble_dim: OBS_NOBLE_DIM,
+    self_summary_dim: OBS_SELF_SUMMARY_DIM,
+    opp_summary_dim: OBS_OPP_SUMMARY_DIM,
+    opp_reserved_dim: OBS_OPP_RESERVED_DIM,
+    color_feature_starts: OBS_COLOR_FEATURE_STARTS,
+    triples: TRIPLES,
+    pairs: PAIRS,
+};
 
 // ======================================================================
 // 5! Color-Permutation Symmetry & Action ID Conversion
@@ -397,22 +478,22 @@ pub fn encode_observation_by_idx_into(
         0.0
     };
     w.push(excess);
-    debug_assert_eq!(w.idx, 22);
+    debug_assert_eq!(w.idx, OBS_GLOBAL_END);
 
-    // 2. Board Cards: NUM_TIERS x MAX_BOARD_SLOTS x 18 = 216 floats
+    // 2. Board Cards: NUM_TIERS x MAX_BOARD_SLOTS x OBS_CARD_DIM = 216 floats
     let mut can_buy_board = false;
     for row in &state.board {
         for slot in 0..MAX_BOARD_SLOTS {
             if let Some(card) = row.get(slot) {
                 can_buy_board |= w.push_card(card, me, perm, &inv);
             } else {
-                w.skip(18);
+                w.skip(OBS_CARD_DIM);
             }
         }
     }
-    debug_assert_eq!(w.idx, 238);
+    debug_assert_eq!(w.idx, OBS_BOARD_END);
 
-    // 3. Nobles: MAX_NOBLES_BOARD x 8 = 40 floats
+    // 3. Nobles: MAX_NOBLES_BOARD x OBS_NOBLE_DIM = 40 floats
     for slot in 0..MAX_NOBLES_BOARD {
         if let Some(noble) = state.nobles.get(slot) {
             w.push(1.0);
@@ -428,12 +509,12 @@ pub fn encode_observation_by_idx_into(
                 w.push(1.0 - (sf_sum as f32 / NOBLE_SHORTFALL_NORM).min(1.0));
             }
         } else {
-            w.skip(8);
+            w.skip(OBS_NOBLE_DIM);
         }
     }
-    debug_assert_eq!(w.idx, 278);
+    debug_assert_eq!(w.idx, OBS_NOBLES_END);
 
-    // 4. Self Summary + Reserved: 20 + 3x18 = 74 floats
+    // 4. Self Summary + Reserved: OBS_SELF_SUMMARY_DIM + MAX_RESERVED * OBS_CARD_DIM = 74 floats
     let best_opp_score = state
         .players
         .iter()
@@ -446,9 +527,11 @@ pub fn encode_observation_by_idx_into(
 
     w.push(me.score as f32 / win_f);
     w.push((me.purchased_count as f32 / PURCHASED_COUNT_NORM).min(1.5));
+    debug_assert_eq!(w.idx, OBS_SELF_GEMS_START);
     for &c in &inv { w.push(me.gems[c] as f32 / BANK_GEMS_NORM); }
     w.push(me.gold as f32 / BANK_GOLD_NORM);
     w.push(me.total_tokens() as f32 / MAX_TOKENS as f32);
+    debug_assert_eq!(w.idx, OBS_SELF_BONUSES_START);
     for &c in &inv { w.push((me.bonuses[c] as f32 / CARD_COST_NORM).min(1.5)); }
     w.push(me.reserved.len() as f32 / MAX_RESERVED as f32);
     w.push(me.nobles_count as f32 / PLAYER_NOBLES_NORM);
@@ -456,17 +539,18 @@ pub fn encode_observation_by_idx_into(
     w.push((state.winning_score.saturating_sub(me.score as u32) as f32 / SCORE_SCALE_NORM).min(1.0));
     w.push_bool(can_buy_board);
     w.push_bool(can_buy_res);
+    debug_assert_eq!(w.idx, OBS_SELF_SUMMARY_END);
 
     for slot in 0..MAX_RESERVED {
         if let Some(res) = me.reserved.get(slot) {
             w.push_card(&res.card, me, perm, &inv);
         } else {
-            w.skip(18);
+            w.skip(OBS_CARD_DIM);
         }
     }
-    debug_assert_eq!(w.idx, 352);
+    debug_assert_eq!(w.idx, OBS_SELF_RESERVED_END);
 
-    // 5. Opponents in clockwise order: (MAX_PLAYERS_CAP - 1) x (18 + 3x15) = 189 floats
+    // 5. Opponents in clockwise order: MAX_OPPONENTS x OBS_OPP_STRIDE = 189 floats
     for offset in 1..MAX_PLAYERS_CAP {
         if offset < n_players {
             let opp = &state.players[(my_idx + offset) % n_players];
@@ -493,14 +577,14 @@ pub fn encode_observation_by_idx_into(
                         for &c in &inv { w.push(res.card.cost[c] as f32 / CARD_COST_NORM); }
                         w.push_bool(can_afford(opp, &res.card));
                     } else {
-                        w.skip(12);
+                        w.skip(OBS_OPP_RESERVED_DIM - 3);
                     }
                 } else {
-                    w.skip(15);
+                    w.skip(OBS_OPP_RESERVED_DIM);
                 }
             }
         } else {
-            w.skip(63);
+            w.skip(OBS_OPP_STRIDE);
         }
     }
     debug_assert_eq!(w.idx, OBS_DIM);
@@ -597,4 +681,24 @@ impl NeuralState for SplendorState {
         Box::new(determinize_by_idx(self, viewer_idx, rng))
     }
     fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(*self) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splendor_spec_matches_canonical_contract() {
+        let s = SPLENDOR_SPEC;
+        assert_eq!(s.obs_dim, 541);
+        assert_eq!(s.action_dim, 72);
+        assert_eq!(s.value_dim, 4);
+        assert_eq!(s.aux_dim, 2);
+        assert_eq!(s.color_feature_starts, [0, 5, 280, 287]);
+        assert_eq!(OBS_GLOBAL_END, 22);
+        assert_eq!(OBS_BOARD_END, 238);
+        assert_eq!(OBS_NOBLES_END, 278);
+        assert_eq!(OBS_SELF_SUMMARY_END, 298);
+        assert_eq!(OBS_SELF_RESERVED_END, 352);
+    }
 }

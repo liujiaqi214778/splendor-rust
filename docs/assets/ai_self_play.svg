@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arr-a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="arr-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="4" y="4" width="952" height="412" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="480" y="33" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">1. Self-Play Engine — Double-Buffered Gumbel MCTS &amp; Zero-Copy Pipeline</text>
+  <text x="480" y="51" text-anchor="middle" font-size="11.5" fill="#64748B">CPU tree search (Rust Rayon) overlaps with GPU neural evaluation via ping-pong pinned host staging buffers</text>
+
+  <!-- Top Section: Ping-Pong Double-Buffer Overlap -->
+  <rect x="24" y="66" width="912" height="176" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
+  <text x="42" y="86" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#065F46">PING-PONG DOUBLE-BUFFERED CPU / GPU OVERLAP</text>
+
+  <g filter="url(#sh)">
+    <!-- Left: Rust Rayon Pools -->
+    <rect x="42" y="98" width="234" height="58" rx="9" fill="#FFFFFF" stroke="#10B981" stroke-width="1.5"/>
+    <text x="159" y="119" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">Rust Pool A (N/2 Envs)</text>
+    <text x="159" y="139" text-anchor="middle" font-size="11" fill="#475569">Rayon parallel MCTS · Copy state</text>
+
+    <rect x="42" y="168" width="234" height="58" rx="9" fill="#FFFFFF" stroke="#10B981" stroke-width="1.5"/>
+    <text x="159" y="189" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">Rust Pool B (N/2 Envs)</text>
+    <text x="159" y="209" text-anchor="middle" font-size="11" fill="#475569">Steps on CPU while GPU runs Pool A</text>
+
+    <!-- Middle: Pinned RAM Staging -->
+    <rect x="330" y="98" width="272" height="58" rx="9" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.4"/>
+    <text x="466" y="118" text-anchor="middle" font-size="12" font-weight="700" fill="#0F766E">obs_host[A / B] · Pinned RAM</text>
+    <text x="466" y="138" text-anchor="middle" font-size="11" fill="#475569">Rust writes obs in-place → async DMA H2D</text>
+
+    <rect x="330" y="168" width="272" height="58" rx="9" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.4"/>
+    <text x="466" y="188" text-anchor="middle" font-size="12" font-weight="700" fill="#5B21B6">eval_host[A / B] · Pinned RAM</text>
+    <text x="466" y="208" text-anchor="middle" font-size="11" fill="#475569">Fused [logits | val] D2H + cuda.Event sync</text>
+
+    <!-- Right: GPU Evaluator -->
+    <rect x="656" y="98" width="262" height="128" rx="9" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.6"/>
+    <text x="787" y="122" text-anchor="middle" font-size="12.5" font-weight="700" fill="#5B21B6">GPU Batched Forward (eval)</text>
+    <text x="787" y="145" text-anchor="middle" font-size="11" fill="#334155">Entity Transformer (BF16 + SDPA)</text>
+    <text x="787" y="165" text-anchor="middle" font-size="11" fill="#334155">torch.compile (CUDA Graphs)</text>
+    <rect x="676" y="180" width="222" height="32" rx="7" fill="#F5F3FF" stroke="#C4B5FD"/>
+    <text x="787" y="200" text-anchor="middle" font-size="11" font-weight="600" fill="#5B21B6">1 batched eval → N/2 leaf nodes</text>
+  </g>
+
+  <!-- Connectors Top -->
+  <line x1="276" y1="127" x2="325" y2="127" stroke="#059669" stroke-width="1.9" marker-end="url(#arr-g)"/>
+  <line x1="602" y1="127" x2="651" y2="127" stroke="#059669" stroke-width="1.9" marker-end="url(#arr-g)"/>
+  <text x="628" y="118" text-anchor="middle" font-size="10.5" font-weight="700" fill="#059669">H2D</text>
+
+  <line x1="656" y1="197" x2="607" y2="197" stroke="#7C3AED" stroke-width="1.9" marker-end="url(#arr-p)"/>
+  <text x="630" y="188" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7C3AED">D2H</text>
+  <line x1="330" y1="197" x2="281" y2="197" stroke="#7C3AED" stroke-width="1.9" marker-end="url(#arr-p)"/>
+
+  <!-- Bottom Section: Per-Env Gumbel MCTS Lifecycle -->
+  <rect x="24" y="256" width="912" height="142" rx="12" fill="#F1F5F9" fill-opacity="0.7" stroke="#94A3B8" stroke-width="1.3"/>
+  <text x="42" y="276" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#475569">PER-GAME MCTS LIFECYCLE &amp; SAMPLE EMISSION</text>
+
+  <g filter="url(#sh)">
+    <!-- Step 1 -->
+    <rect x="42" y="290" width="194" height="92" rx="9" fill="#FFFFFF" stroke="#10B981" stroke-width="1.4"/>
+    <text x="139" y="311" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">① Root &amp; Gumbel Noise</text>
+    <text x="139" y="332" text-anchor="middle" font-size="11" fill="#475569">Configurable round decay</text>
+    <text x="139" y="350" text-anchor="middle" font-size="11" fill="#475569">Top-m action shortlist</text>
+    <text x="139" y="368" text-anchor="middle" font-size="11" fill="#059669">Sequential Halving</text>
+
+    <!-- Step 2 -->
+    <rect x="268" y="290" width="194" height="92" rx="9" fill="#FFFFFF" stroke="#10B981" stroke-width="1.4"/>
+    <text x="365" y="311" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">② Zero-Alloc Tree Search</text>
+    <text x="365" y="332" text-anchor="middle" font-size="11" fill="#475569">Stack buffers + node slab</text>
+    <text x="365" y="350" text-anchor="middle" font-size="11" fill="#475569">Completed-Q (v_mix)</text>
+    <text x="365" y="368" text-anchor="middle" font-size="11" fill="#059669">Outputs improved_pi</text>
+
+    <!-- Step 3 -->
+    <rect x="494" y="290" width="194" height="92" rx="9" fill="#FFFFFF" stroke="#10B981" stroke-width="1.4"/>
+    <text x="591" y="311" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">③ Record Move History</text>
+    <text x="591" y="332" text-anchor="middle" font-size="11" fill="#475569">Apply chosen action</text>
+    <text x="591" y="350" text-anchor="middle" font-size="11" fill="#475569">Store (obs, mask, pi)</text>
+    <text x="591" y="368" text-anchor="middle" font-size="11" fill="#059669">Random 5! color symmetry</text>
+
+    <!-- Step 4 -->
+    <rect x="720" y="290" width="198" height="92" rx="9" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.6"/>
+    <text x="819" y="311" text-anchor="middle" font-size="12" font-weight="700" fill="#92400E">④ Terminal Backfill</text>
+    <text x="819" y="332" text-anchor="middle" font-size="11" fill="#475569">Attach real game outcome</text>
+    <text x="819" y="350" text-anchor="middle" font-size="11" fill="#475569">Relative val[4] + aux[2]</text>
+    <text x="819" y="368" text-anchor="middle" font-size="11" font-weight="700" fill="#D97706">Emit → ReplayBuffer</text>
+  </g>
+
+  <line x1="236" y1="336" x2="263" y2="336" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-s)"/>
+  <line x1="462" y1="336" x2="489" y2="336" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-s)"/>
+  <line x1="688" y1="336" x2="715" y2="336" stroke="#D97706" stroke-width="1.8" marker-end="url(#arr-a)"/>
+</svg>

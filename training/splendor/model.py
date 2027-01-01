@@ -1,71 +1,32 @@
 """Entity Transformer Policy+Value Network for Splendor (Gumbel AlphaZero, 2-4P).
 
-Tokenizes the canonical 541-dim Rust observation into 39 structured entity tokens:
-  - 1 global/bank token
-  - 12 board card tokens + 3 self-reserved card tokens (shared card projection)
-  - 5 noble tokens
-  - 1 self player token + 3 opponent player tokens + 9 opponent reserved card tokens
-  - 5 raw gem color tokens
-
-Backbone: standard Pre-Norm Transformer with Multi-Head Self-Attention and SwiGLU FFN.
-Action heads read directly from their corresponding contextualized entity tokens.
-Exports strictly using standard ONNX opset-17 primitives for pure-Rust `tract-onnx`.
+All game/observation/action dimensions are read directly from Rust's minimal
+`boardgame_engine_py.SPLENDOR_SPEC`. Reusable neural building blocks live in `training/common/model.py`.
 """
 
 from __future__ import annotations
 
-import math
-import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-_TRAINING_ROOT = str(Path(__file__).resolve().parent.parent)
-if _TRAINING_ROOT not in sys.path:
-    sys.path.insert(0, _TRAINING_ROOT)
-
-from common import (  # noqa: E402
+from common.model import (
+    BaseGameNet,
+    TransformerBlock,
+    TransformerPreset,
+    init_linear,
+    mlp_head,
+)
+from common.utils import (
     detect_hardware_profile as _detect_hardware_profile,
     format_param_size,
     resolve_run_dir as _resolve_run_dir,
     select_device,
 )
 
-OBS_DIM = 541
-ACTION_DIM = 72
-AUX_DIM = 2  # [final_score_margin_norm, remaining_turns_norm]
-MAX_PLAYERS = 4
-VALUE_DIM = MAX_PLAYERS
-
-# Canonical 541-dim observation offsets (mirrors `crates/games/splendor/encoding.rs`)
-SL_GLOB = slice(0, 22)
-SL_BOARD = slice(22, 238)       # 12 x 18
-SL_NOBLES = slice(238, 278)     # 5 x 8
-SL_SELF_SUM = slice(278, 298)   # 20
-SL_SELF_RES = slice(298, 352)   # 3 x 18
-OPP_OFFSETS = (352, 415, 478)   # 3 x (18 summary + 3x15 reserved = 63)
-
-TRIPLES: Tuple[Tuple[int, int, int], ...] = (
-    (0, 1, 2), (0, 1, 3), (0, 1, 4), (0, 2, 3), (0, 2, 4),
-    (0, 3, 4), (1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4),
-)
-PAIRS: Tuple[Tuple[int, int], ...] = (
-    (0, 1), (0, 2), (0, 3), (0, 4), (1, 2),
-    (1, 3), (1, 4), (2, 3), (2, 4), (3, 4),
-)
-
-
-@dataclass(frozen=True)
-class ModelPreset:
-    d_model: int
-    num_layers: int
-    num_heads: int
-    ffn_dim: int
-
+ModelPreset = TransformerPreset
 
 MODEL_PRESETS: dict[str, ModelPreset] = {
     # ~0.96M params (~3.7 MB ONNX): fast 2h training on Apple M5 16GB MPS
@@ -76,77 +37,26 @@ MODEL_PRESETS: dict[str, ModelPreset] = {
     "8m": ModelPreset(d_model=256, num_layers=9, num_heads=8, ffn_dim=768),
 }
 
-
-def _init_linear(layer: nn.Linear, std: float = 0.02) -> nn.Linear:
-    nn.init.normal_(layer.weight, mean=0.0, std=std)
-    if layer.bias is not None:
-        nn.init.zeros_(layer.bias)
-    return layer
+_CACHED_SPEC: Any | None = None
 
 
-def _mlp_head(in_dim: int, hid: int, out_dim: int = 1, tanh: bool = False) -> nn.Sequential:
-    mods: list[nn.Module] = [
-        _init_linear(nn.Linear(in_dim, hid)),
-        nn.SiLU(),
-        _init_linear(nn.Linear(hid, out_dim), std=0.01),
-    ]
-    if tanh:
-        mods.append(nn.Tanh())
-    return nn.Sequential(*mods)
+def get_splendor_spec() -> Any:
+    """Return the frozen Rust `SplendorSpec` struct exposed by `boardgame_engine_py`."""
+    global _CACHED_SPEC
+    if _CACHED_SPEC is None:
+        try:
+            import boardgame_engine_py as engine
+        except ImportError as exc:
+            raise ImportError(
+                "boardgame_engine_py is not built yet. Run `maturin develop --uv --release "
+                "--manifest-path ../../crates/engine-py/Cargo.toml` or launch `train.py` without `--skip-build`."
+            ) from exc
+        _CACHED_SPEC = engine.SPLENDOR_SPEC
+    return _CACHED_SPEC
 
 
-class MultiHeadSelfAttention(nn.Module):
-    """Explicit MatMul+Softmax MHSA (no fused SDPA op) for clean ONNX opset-17 / tract-onnx export."""
-
-    def __init__(self, d_model: int, num_heads: int) -> None:
-        super().__init__()
-        assert d_model % num_heads == 0
-        self.num_heads = num_heads
-        self.head_dim = d_model // num_heads
-        self.scale = 1.0 / math.sqrt(self.head_dim)
-        self.qkv = _init_linear(nn.Linear(d_model, 3 * d_model, bias=False))
-        self.proj = _init_linear(nn.Linear(d_model, d_model, bias=False))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        bsz, seq_len, d_model = x.shape
-        q, k, v = self.qkv(x).chunk(3, dim=-1)
-        q = q.reshape(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.reshape(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.reshape(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-        attn = F.softmax(scores, dim=-1)
-        out = torch.matmul(attn, v).transpose(1, 2).reshape(bsz, seq_len, d_model)
-        return self.proj(out)
-
-
-class SwiGLU(nn.Module):
-    def __init__(self, d_model: int, ffn_dim: int) -> None:
-        super().__init__()
-        self.gate_up = _init_linear(nn.Linear(d_model, 2 * ffn_dim, bias=False))
-        self.down = _init_linear(nn.Linear(ffn_dim, d_model, bias=False))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.gate_up(x).chunk(2, dim=-1)
-        return self.down(F.silu(gate) * up)
-
-
-class TransformerBlock(nn.Module):
-    def __init__(self, d_model: int, num_heads: int, ffn_dim: int) -> None:
-        super().__init__()
-        self.ln1 = nn.LayerNorm(d_model)
-        self.attn = MultiHeadSelfAttention(d_model, num_heads)
-        self.ln2 = nn.LayerNorm(d_model)
-        self.ffn = SwiGLU(d_model, ffn_dim)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.ln1(x))
-        x = x + self.ffn(self.ln2(x))
-        return x
-
-
-class SplendorTransformer(nn.Module):
-    """Entity Transformer outputting `(logits [B, 72], value [B, 4], aux [B, 2])`."""
+class SplendorTransformer(BaseGameNet):
+    """Entity Transformer outputting `(logits [B, action_dim], value [B, value_dim], aux [B, aux_dim])`."""
 
     def __init__(
         self,
@@ -154,51 +64,99 @@ class SplendorTransformer(nn.Module):
         num_layers: int = 4,
         num_heads: int = 4,
         ffn_dim: int | None = None,
-        obs_dim: int = OBS_DIM,
-        action_dim: int = ACTION_DIM,
-        value_dim: int = VALUE_DIM,
+        obs_dim: int | None = None,
+        action_dim: int | None = None,
+        value_dim: int | None = None,
+        spec: Any | None = None,
     ) -> None:
         super().__init__()
-        assert obs_dim == OBS_DIM and action_dim == ACTION_DIM
+        s = spec if spec is not None else get_splendor_spec()
+
+        resolved_obs_dim = s.obs_dim if obs_dim is None else obs_dim
+        resolved_action_dim = s.action_dim if action_dim is None else action_dim
+        resolved_value_dim = s.value_dim if value_dim is None else value_dim
+        assert resolved_obs_dim == s.obs_dim and resolved_action_dim == s.action_dim, (
+            f"Spec mismatch: expected obs_dim={s.obs_dim}, action_dim={s.action_dim}; "
+            f"got obs_dim={resolved_obs_dim}, action_dim={resolved_action_dim}"
+        )
         if ffn_dim is None:
             ffn_dim = ((int(d_model * 8 / 3) + 31) // 32) * 32
 
-        self.obs_dim = obs_dim
-        self.action_dim = action_dim
-        self.value_dim = value_dim
+        self.spec = s
+        self.obs_dim = resolved_obs_dim
+        self.action_dim = resolved_action_dim
+        self.value_dim = resolved_value_dim
+        self.aux_dim = s.aux_dim
         self.d_model = d_model
         self.num_layers = num_layers
         self.num_heads = num_heads
         self.ffn_dim = ffn_dim
 
-        # Static structural buffers (no learnable color bias; 5! augmentation enforces exact symmetry)
-        slot_meta = torch.zeros(15, 4)
-        for t in range(3):
-            slot_meta[t * 4 : (t + 1) * 4, t] = 1.0
-        slot_meta[12:15, 3] = 1.0
-        self.register_buffer("slot_meta", slot_meta)
-        self.register_buffer("opp_seat_eye", torch.eye(3))
-        self.register_buffer("opp_res_seat_eye", torch.eye(3).repeat_interleave(3, dim=0))
-        self.register_buffer("color_eye", torch.eye(5))
+        # Derive sequential observation slices from section widths
+        num_board_cards = s.num_tiers * s.board_slots_per_tier
+        max_opponents = s.max_players - 1
+        opp_stride = s.opp_summary_dim + s.max_reserved * s.opp_reserved_dim
+        self._num_board_cards = num_board_cards
+        self._opp_stride = opp_stride
 
-        triple_mat = torch.zeros(10, 5)
-        for i, (a, b, c) in enumerate(TRIPLES):
+        cur = 0
+        self._sl_glob = slice(cur, cur + s.global_dim)
+        cur += s.global_dim
+        self._sl_board = slice(cur, cur + num_board_cards * s.card_dim)
+        cur += num_board_cards * s.card_dim
+        self._sl_nobles = slice(cur, cur + s.max_nobles_board * s.noble_dim)
+        cur += s.max_nobles_board * s.noble_dim
+        self._sl_self_sum = slice(cur, cur + s.self_summary_dim)
+        cur += s.self_summary_dim
+        self._sl_self_res = slice(cur, cur + s.max_reserved * s.card_dim)
+        cur += s.max_reserved * s.card_dim
+        self._opp_offsets = tuple(cur + i * opp_stride for i in range(max_opponents))
+        assert cur + max_opponents * opp_stride == s.obs_dim
+        self._color_feature_starts = tuple(s.color_feature_starts)
+
+        # Derive token index slices sequentially
+        self._tok_glob = 0
+        self._tok_board = slice(1, 1 + num_board_cards)
+        self._tok_self_res = slice(self._tok_board.stop, self._tok_board.stop + s.max_reserved)
+        self._tok_nobles = slice(self._tok_self_res.stop, self._tok_self_res.stop + s.max_nobles_board)
+        self._tok_self = self._tok_nobles.stop
+        opp_end = self._tok_self + 1 + max_opponents + max_opponents * s.max_reserved
+        self._tok_colors = slice(opp_end, opp_end + s.num_colors)
+
+        # Static structural buffers (no learnable color bias; 5! augmentation enforces exact symmetry)
+        num_cards = num_board_cards + s.max_reserved
+        slot_meta_dim = s.num_tiers + 1
+        slot_meta = torch.zeros(num_cards, slot_meta_dim)
+        for t in range(s.num_tiers):
+            s0 = t * s.board_slots_per_tier
+            slot_meta[s0 : s0 + s.board_slots_per_tier, t] = 1.0
+        slot_meta[num_board_cards:, s.num_tiers] = 1.0
+        self.register_buffer("slot_meta", slot_meta)
+        self.register_buffer("opp_seat_eye", torch.eye(max_opponents))
+        self.register_buffer(
+            "opp_res_seat_eye",
+            torch.eye(max_opponents).repeat_interleave(s.max_reserved, dim=0),
+        )
+        self.register_buffer("color_eye", torch.eye(s.num_colors))
+
+        triple_mat = torch.zeros(len(s.triples), s.num_colors)
+        for i, (a, b, c) in enumerate(s.triples):
             triple_mat[i, [a, b, c]] = 1.0
         self.register_buffer("triple_mat", triple_mat)
 
-        pair_mat = torch.zeros(10, 5)
-        for i, (a, b) in enumerate(PAIRS):
+        pair_mat = torch.zeros(len(s.pairs), s.num_colors)
+        for i, (a, b) in enumerate(s.pairs):
             pair_mat[i, [a, b]] = 1.0
         self.register_buffer("pair_mat", pair_mat)
 
         # Entity token projections (raw obs slices -> d_model)
-        self.global_proj = _init_linear(nn.Linear(22, d_model))
-        self.card_proj = _init_linear(nn.Linear(18 + 4, d_model))
-        self.noble_proj = _init_linear(nn.Linear(8, d_model))
-        self.self_proj = _init_linear(nn.Linear(20, d_model))
-        self.opp_proj = _init_linear(nn.Linear(18 + 3, d_model))
-        self.opp_res_proj = _init_linear(nn.Linear(15 + 3, d_model))
-        self.color_proj = _init_linear(nn.Linear(4 + 5, d_model))
+        self.global_proj = init_linear(nn.Linear(s.global_dim, d_model))
+        self.card_proj = init_linear(nn.Linear(s.card_dim + slot_meta_dim, d_model))
+        self.noble_proj = init_linear(nn.Linear(s.noble_dim, d_model))
+        self.self_proj = init_linear(nn.Linear(s.self_summary_dim, d_model))
+        self.opp_proj = init_linear(nn.Linear(s.opp_summary_dim + max_opponents, d_model))
+        self.opp_res_proj = init_linear(nn.Linear(s.opp_reserved_dim + max_opponents, d_model))
+        self.color_proj = init_linear(nn.Linear(len(self._color_feature_starts) + s.num_colors, d_model))
 
         # 8 entity-group type embeddings (broadcast per group; no per-slot/per-color bias)
         self.type_emb = nn.Parameter(torch.randn(8, d_model) * 0.02)
@@ -209,58 +167,70 @@ class SplendorTransformer(nn.Module):
         )
         self.final_ln = nn.LayerNorm(d_model)
 
-        # Action-aligned policy heads (total 72 logits)
+        # Action-aligned policy heads (total `action_dim` logits)
         hid = max(64, d_model // 2)
-        self.buy_board_head = _mlp_head(d_model, hid, 1)
-        self.buy_reserved_head = _mlp_head(d_model, hid, 1)
-        self.reserve_board_head = _mlp_head(d_model, hid, 1)
-        self.misc_head = _mlp_head(d_model * 2, hid, 5)  # 3 blind reserve + pass + discard_gold
-        self.take2_same_head = _mlp_head(d_model, hid, 1)
-        self.take3_diff_head = _mlp_head(d_model, hid, 1)
-        self.take2_diff_head = _mlp_head(d_model, hid, 1)
-        self.take1_head = _mlp_head(d_model, hid, 1)
-        self.discard_color_head = _mlp_head(d_model, hid, 1)
-        self.noble_head = _mlp_head(d_model, hid, 1)
+        self.buy_board_head = mlp_head(d_model, hid, 1)
+        self.buy_reserved_head = mlp_head(d_model, hid, 1)
+        self.reserve_board_head = mlp_head(d_model, hid, 1)
+        self.misc_head = mlp_head(d_model * 2, hid, s.num_tiers + 2)  # blind reserves + pass + discard_gold
+        self.take2_same_head = mlp_head(d_model, hid, 1)
+        self.take3_diff_head = mlp_head(d_model, hid, 1)
+        self.take2_diff_head = mlp_head(d_model, hid, 1)
+        self.take1_head = mlp_head(d_model, hid, 1)
+        self.discard_color_head = mlp_head(d_model, hid, 1)
+        self.noble_head = mlp_head(d_model, hid, 1)
 
-        # 4-seat clockwise value head + KataGo-style game-end auxiliary head
-        self.value_head = _mlp_head(d_model * 2, d_model, value_dim, tanh=True)
-        self.aux_head = _mlp_head(d_model * 2, hid, AUX_DIM, tanh=False)
+        # Multi-seat clockwise value head + KataGo-style game-end auxiliary head
+        self.value_head = mlp_head(d_model * 2, d_model, resolved_value_dim, tanh=True)
+        self.aux_head = mlp_head(d_model * 2, hid, s.aux_dim, tanh=False)
 
     @classmethod
-    def from_preset(cls, preset_name: str) -> "SplendorTransformer":
+    def from_preset(cls, preset_name: str, spec: Any | None = None) -> "SplendorTransformer":
         p = MODEL_PRESETS[preset_name]
         return cls(
             d_model=p.d_model,
             num_layers=p.num_layers,
             num_heads=p.num_heads,
             ffn_dim=p.ffn_dim,
+            spec=spec,
         )
 
     def _tokenize(self, obs: torch.Tensor) -> torch.Tensor:
         bsz = obs.shape[0]
-        t_glob = self.global_proj(obs[:, SL_GLOB]).unsqueeze(1) + self.type_emb[0]
+        s = self.spec
 
-        board_raw = obs[:, SL_BOARD].reshape(bsz, 12, 18)
-        res_raw = obs[:, SL_SELF_RES].reshape(bsz, 3, 18)
+        t_glob = self.global_proj(obs[:, self._sl_glob]).unsqueeze(1) + self.type_emb[0]
+
+        board_raw = obs[:, self._sl_board].reshape(bsz, self._num_board_cards, s.card_dim)
+        res_raw = obs[:, self._sl_self_res].reshape(bsz, s.max_reserved, s.card_dim)
         cards_in = torch.cat(
             [torch.cat([board_raw, res_raw], dim=1), self.slot_meta.unsqueeze(0).expand(bsz, -1, -1)],
             dim=-1,
         )
         cards_tok = self.card_proj(cards_in)
-        t_board = cards_tok[:, :12] + self.type_emb[1]
-        t_self_res = cards_tok[:, 12:] + self.type_emb[2]
+        t_board = cards_tok[:, : self._num_board_cards] + self.type_emb[1]
+        t_self_res = cards_tok[:, self._num_board_cards :] + self.type_emb[2]
 
-        t_nobles = self.noble_proj(obs[:, SL_NOBLES].reshape(bsz, 5, 8)) + self.type_emb[3]
-        t_self = self.self_proj(obs[:, SL_SELF_SUM]).unsqueeze(1) + self.type_emb[4]
+        t_nobles = (
+            self.noble_proj(obs[:, self._sl_nobles].reshape(bsz, s.max_nobles_board, s.noble_dim))
+            + self.type_emb[3]
+        )
+        t_self = self.self_proj(obs[:, self._sl_self_sum]).unsqueeze(1) + self.type_emb[4]
 
-        opps_raw = torch.stack([obs[:, o : o + 18] for o in OPP_OFFSETS], dim=1)
+        opps_raw = torch.stack([obs[:, o : o + s.opp_summary_dim] for o in self._opp_offsets], dim=1)
         t_opps = (
             self.opp_proj(torch.cat([opps_raw, self.opp_seat_eye.unsqueeze(0).expand(bsz, -1, -1)], dim=-1))
             + self.type_emb[5]
         )
 
         opp_res_raw = torch.cat(
-            [obs[:, o + 18 : o + 63].reshape(bsz, 3, 15) for o in OPP_OFFSETS], dim=1
+            [
+                obs[:, o + s.opp_summary_dim : o + self._opp_stride].reshape(
+                    bsz, s.max_reserved, s.opp_reserved_dim
+                )
+                for o in self._opp_offsets
+            ],
+            dim=1,
         )
         t_opp_res = (
             self.opp_res_proj(
@@ -270,14 +240,13 @@ class SplendorTransformer(nn.Module):
         )
 
         color_raw = torch.stack(
-            [obs[:, 0:5], obs[:, 5:10], obs[:, 280:285], obs[:, 287:292]], dim=-1
+            [obs[:, st : st + s.num_colors] for st in self._color_feature_starts], dim=-1
         )
         t_colors = (
             self.color_proj(torch.cat([color_raw, self.color_eye.unsqueeze(0).expand(bsz, -1, -1)], dim=-1))
             + self.type_emb[7]
         )
 
-        # Total: 1 + 12 + 3 + 5 + 1 + 3 + 9 + 5 = 39 tokens
         return torch.cat([t_glob, t_board, t_self_res, t_nobles, t_self, t_opps, t_opp_res, t_colors], dim=1)
 
     def forward(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -286,49 +255,45 @@ class SplendorTransformer(nn.Module):
             x = blk(x)
         x = self.final_ln(x)
 
-        h_glob = x[:, 0]
-        h_board = x[:, 1:13]
-        h_self_res = x[:, 13:16]
-        h_nobles = x[:, 16:21]
-        h_self = x[:, 21]
-        h_colors = x[:, 34:39]
+        h_glob = x[:, self._tok_glob]
+        h_board = x[:, self._tok_board]
+        h_self_res = x[:, self._tok_self_res]
+        h_nobles = x[:, self._tok_nobles]
+        h_self = x[:, self._tok_self]
+        h_colors = x[:, self._tok_colors]
 
         ctx = torch.cat([h_glob, h_self], dim=-1)
         misc = self.misc_head(ctx)
+        n_tiers = self.spec.num_tiers
 
         logits = torch.cat(
             [
                 self.buy_board_head(h_board).squeeze(-1),
                 self.buy_reserved_head(h_self_res).squeeze(-1),
                 self.reserve_board_head(h_board).squeeze(-1),
-                misc[:, 0:3],
+                misc[:, 0:n_tiers],
                 self.take2_same_head(h_colors).squeeze(-1),
                 self.take3_diff_head(torch.matmul(self.triple_mat, h_colors)).squeeze(-1),
                 self.take2_diff_head(torch.matmul(self.pair_mat, h_colors)).squeeze(-1),
                 self.take1_head(h_colors).squeeze(-1),
-                misc[:, 3:4],
+                misc[:, n_tiers : n_tiers + 1],
                 self.discard_color_head(h_colors).squeeze(-1),
-                misc[:, 4:5],
+                misc[:, n_tiers + 1 : n_tiers + 2],
                 self.noble_head(h_nobles).squeeze(-1),
             ],
             dim=-1,
         )
         return logits, self.value_head(ctx), self.aux_head(ctx)
 
-    @staticmethod
-    def mask_logits(logits: torch.Tensor, legal_mask: torch.Tensor) -> torch.Tensor:
-        return torch.where(legal_mask, logits, torch.tensor(-1e9, dtype=logits.dtype, device=logits.device))
-
-    def count_parameters(self) -> int:
-        return sum(p.numel() for p in self.parameters())
-
 
 class OnnxExportWrapper(nn.Module):
-    """Exports `(logits [B, 72], value [B, 4])` for pure-Rust `tract-onnx` inference."""
+    """Exports `(logits [B, action_dim], value [B, value_dim])` for pure-Rust `tract-onnx` inference."""
 
     def __init__(self, core: SplendorTransformer) -> None:
         super().__init__()
         self.core = core
+        # Force explicit opset-17 MatMul+Softmax graph so pure-Rust `tract-onnx` loads cleanly.
+        self.core.set_use_sdpa(False)
 
     def forward(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         logits, value_vec, _aux = self.core(obs)
@@ -364,7 +329,11 @@ def save_checkpoint(
     return out
 
 
-def load_checkpoint(path: str | Path, device: torch.device) -> Tuple[SplendorTransformer, dict[str, Any]]:
+def load_checkpoint(
+    path: str | Path,
+    device: torch.device,
+    spec: Any | None = None,
+) -> Tuple[SplendorTransformer, dict[str, Any]]:
     ckpt = torch.load(path, map_location=device, weights_only=False)
     cfg = ckpt.get("config", {})
     model = SplendorTransformer(
@@ -372,9 +341,10 @@ def load_checkpoint(path: str | Path, device: torch.device) -> Tuple[SplendorTra
         num_layers=cfg.get("num_layers", 4),
         num_heads=cfg.get("num_heads", 4),
         ffn_dim=cfg.get("ffn_dim"),
-        obs_dim=cfg.get("obs_dim", OBS_DIM),
-        action_dim=cfg.get("action_dim", ACTION_DIM),
-        value_dim=cfg.get("value_dim", VALUE_DIM),
+        obs_dim=cfg.get("obs_dim"),
+        action_dim=cfg.get("action_dim"),
+        value_dim=cfg.get("value_dim"),
+        spec=spec,
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
@@ -396,4 +366,3 @@ def resolve_run_dir(
 ) -> tuple[Path, int, bool]:
     """Resolve `checkpoints/az_p{N}_{id}` directory."""
     return _resolve_run_dir(checkpoints_root, f"az_p{num_players}_", resume)
-

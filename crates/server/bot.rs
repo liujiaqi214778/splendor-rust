@@ -454,6 +454,7 @@ impl OnnxMctsBot {
             c_visit: 50.0,
             c_scale: 0.1,
             add_gumbel: false,
+            ..GumbelConfig::default()
         };
 
         let policy_sample = meta

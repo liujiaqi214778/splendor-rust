@@ -51,6 +51,24 @@ pub struct GumbelConfig {
     pub c_visit: f32,
     pub c_scale: f32,
     pub add_gumbel: bool,
+    /// Optional round threshold after which root Gumbel noise scales down to `gumbel_late_scale`.
+    /// `None` keeps unattenuated (`1.0`) root noise across all rounds (game-agnostic default).
+    pub gumbel_decay_round: Option<u32>,
+    /// Multiplier applied to root Gumbel noise when `round_num > gumbel_decay_round`.
+    pub gumbel_late_scale: f32,
+}
+
+impl GumbelConfig {
+    #[inline]
+    pub fn gumbel_scale_for_round(self, round_num: u32) -> f32 {
+        if !self.add_gumbel {
+            return 0.0;
+        }
+        match self.gumbel_decay_round {
+            Some(decay_round) if round_num > decay_round => self.gumbel_late_scale.max(0.0),
+            _ => 1.0,
+        }
+    }
 }
 
 impl Default for GumbelConfig {
@@ -61,6 +79,8 @@ impl Default for GumbelConfig {
             c_visit: 50.0,
             c_scale: 0.1,
             add_gumbel: true,
+            gumbel_decay_round: None,
+            gumbel_late_scale: 1.0,
         }
     }
 }
@@ -452,9 +472,9 @@ impl<S: SearchState> GumbelTree<S> {
                 }
 
                 let round_num = root.state.round_num();
+                let g_scale = cfg.gumbel_scale_for_round(round_num);
                 self.gumbel.clear();
-                if cfg.add_gumbel {
-                    let g_scale = if round_num <= 12 { 1.0f32 } else { 0.25f32 };
+                if g_scale > 0.0 {
                     self.gumbel.extend((0..k).map(|_| g_scale * sample_gumbel(rng)));
                 } else {
                     self.gumbel.resize(k, 0.0);
@@ -948,6 +968,7 @@ mod tests {
             c_visit: 50.0,
             c_scale: 0.1,
             add_gumbel: false,
+            ..GumbelConfig::default()
         };
         let mut tree = GumbelTree::new();
         let _root_obs = tree.start_root(&state, &mut rng);
@@ -999,6 +1020,7 @@ mod tests {
             c_visit: 50.0,
             c_scale: 0.1,
             add_gumbel: false,
+            ..GumbelConfig::default()
         };
         let mut max_batch = 0usize;
         let chosen = run_determinized_gumbel_mcts(&state, cfg, 4, &mut rng, |_obs, bsz| {
@@ -1007,5 +1029,25 @@ mod tests {
         });
         assert_eq!(chosen, 2, "must pick immediate winning move");
         assert_eq!(max_batch, 4, "must batch leaf evaluations across all 4 determinized worlds");
+    }
+
+    #[test]
+    fn gumbel_scale_respects_config_decay_round() {
+        let default_cfg = GumbelConfig::default();
+        assert_eq!(default_cfg.gumbel_decay_round, None);
+        assert_eq!(default_cfg.gumbel_scale_for_round(1), 1.0);
+        assert_eq!(default_cfg.gumbel_scale_for_round(100), 1.0);
+
+        let no_noise = GumbelConfig { add_gumbel: false, ..default_cfg };
+        assert_eq!(no_noise.gumbel_scale_for_round(1), 0.0);
+
+        let decayed = GumbelConfig {
+            gumbel_decay_round: Some(12),
+            gumbel_late_scale: 0.25,
+            ..default_cfg
+        };
+        assert_eq!(decayed.gumbel_scale_for_round(1), 1.0);
+        assert_eq!(decayed.gumbel_scale_for_round(12), 1.0);
+        assert_eq!(decayed.gumbel_scale_for_round(13), 0.25);
     }
 }

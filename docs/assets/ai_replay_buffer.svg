@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="4" y="4" width="952" height="392" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="480" y="33" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">2. Replay Buffer — Circular Sliding-Window Experience Store</text>
+  <text x="480" y="51" text-anchor="middle" font-size="11.5" fill="#64748B">Decouples self-play collection from supervised updates · breaks intra-game correlation · zero-H2D VRAM sampling</text>
+
+  <!-- Left Panel: Write Path (Phase 1) -->
+  <rect x="24" y="66" width="234" height="270" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
+  <text x="40" y="88" font-size="12" font-weight="700" fill="#065F46">Write Path (Phase 1)</text>
+  <text x="40" y="104" font-size="11" fill="#047857">Self-Play Engine output</text>
+
+  <g filter="url(#sh)">
+    <rect x="38" y="118" width="206" height="60" rx="8" fill="#FFFFFF" stroke="#6EE7B7"/>
+    <text x="141" y="139" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">Completed Games</text>
+    <text x="141" y="158" text-anchor="middle" font-size="11" fill="#475569">Outcomes backfilled per seat</text>
+
+    <rect x="38" y="192" width="206" height="60" rx="8" fill="#FFFFFF" stroke="#6EE7B7"/>
+    <text x="141" y="213" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">Batch Append</text>
+    <text x="141" y="232" text-anchor="middle" font-size="11" fill="#475569">Collects iteration quota</text>
+
+    <rect x="38" y="266" width="206" height="54" rx="8" fill="#D1FAE5" stroke="#10B981"/>
+    <text x="141" y="287" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065F46">One-Time Upload</text>
+    <text x="141" y="305" text-anchor="middle" font-size="11" fill="#047857">Cast obs fp32 → fp16</text>
+  </g>
+
+  <!-- Connector: push() -->
+  <line x1="258" y1="293" x2="306" y2="293" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-g)"/>
+  <text x="284" y="283" text-anchor="middle" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#059669">push()</text>
+
+  <!-- Center Panel: Circular Ring Buffer -->
+  <rect x="312" y="66" width="336" height="270" rx="12" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.6"/>
+  <text x="328" y="88" font-size="12.5" font-weight="700" fill="#92400E">Circular Ring Buffer (VRAM Resident)</text>
+  <text x="328" y="104" font-size="11" fill="#B45309">5 row-aligned tensors · 1.4 KB/sample (~2.05 GB)</text>
+
+  <g filter="url(#sh)">
+    <!-- 5 Aligned Tensor Table -->
+    <rect x="326" y="116" width="308" height="128" rx="8" fill="#FFFFFF" stroke="#FDE68A"/>
+
+    <!-- Row 1: obs -->
+    <rect x="336" y="125" width="46" height="18" rx="4" fill="#D1FAE5"/>
+    <text x="359" y="138" text-anchor="middle" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#065F46">obs</text>
+    <text x="392" y="138" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#0F172A">[N, 541] fp16</text>
+    <text x="498" y="138" font-size="11" fill="#475569">Board state input</text>
+
+    <!-- Row 2: mask -->
+    <rect x="336" y="148" width="46" height="18" rx="4" fill="#E0E7FF"/>
+    <text x="359" y="161" text-anchor="middle" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#3730A3">mask</text>
+    <text x="392" y="161" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#0F172A">[N, 72]  bool</text>
+    <text x="498" y="161" font-size="11" fill="#475569">Legal action mask</text>
+
+    <!-- Row 3: pi -->
+    <rect x="336" y="171" width="46" height="18" rx="4" fill="#EDE9FE"/>
+    <text x="359" y="184" text-anchor="middle" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#5B21B6">pi</text>
+    <text x="392" y="184" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#0F172A">[N, 72]  fp32</text>
+    <text x="498" y="184" font-size="11" fill="#475569">MCTS policy target</text>
+
+    <!-- Row 4: val -->
+    <rect x="336" y="194" width="46" height="18" rx="4" fill="#DBEAFE"/>
+    <text x="359" y="207" text-anchor="middle" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#1E40AF">val</text>
+    <text x="392" y="207" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#0F172A">[N, 4]   fp32</text>
+    <text x="498" y="207" font-size="11" fill="#475569">4-seat outcome</text>
+
+    <!-- Row 5: aux -->
+    <rect x="336" y="217" width="46" height="18" rx="4" fill="#FEF3C7"/>
+    <text x="359" y="230" text-anchor="middle" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#92400E">aux</text>
+    <text x="392" y="230" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#0F172A">[N, 2]   fp32</text>
+    <text x="498" y="230" font-size="11" fill="#475569">Margin &amp; turns left</text>
+
+    <!-- Circular Ring Bar -->
+    <rect x="326" y="254" width="308" height="70" rx="8" fill="#FFFFFF" stroke="#FDE68A"/>
+    <rect x="338" y="264" width="106" height="22" rx="4" fill="#A7F3D0" stroke="#10B981"/>
+    <text x="391" y="279" text-anchor="middle" font-size="10.5" font-weight="600" fill="#065F46">Newest writes</text>
+
+    <rect x="446" y="264" width="106" height="22" rx="4" fill="#FDE68A" stroke="#F59E0B"/>
+    <text x="499" y="279" text-anchor="middle" font-size="10.5" font-weight="600" fill="#92400E">Recent window</text>
+
+    <rect x="554" y="264" width="68" height="22" rx="4" fill="#E2E8F0" stroke="#94A3B8"/>
+    <text x="588" y="279" text-anchor="middle" font-size="10.5" fill="#475569">Evict next</text>
+
+    <polygon points="445,288 440,295 450,295" fill="#D97706"/>
+    <text x="445" y="308" text-anchor="middle" font-size="10.5" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#B45309">ptr (mod N)</text>
+    <text x="548" y="308" text-anchor="middle" font-size="10" fill="#64748B">Fallback: host pinned DMA</text>
+  </g>
+
+  <!-- Connector: sample() -->
+  <line x1="648" y1="150" x2="696" y2="150" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arr-p)"/>
+  <text x="674" y="140" text-anchor="middle" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#7C3AED">sample</text>
+  <text x="674" y="167" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">0 H2D</text>
+
+  <!-- Right Panel: Read Path (Phase 2) -->
+  <rect x="702" y="66" width="234" height="270" rx="12" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.4"/>
+  <text x="718" y="88" font-size="12" font-weight="700" fill="#5B21B6">Read Path (Phase 2)</text>
+  <text x="718" y="104" font-size="11" fill="#6D28D9">Supervised GPU updates</text>
+
+  <g filter="url(#sh)">
+    <rect x="716" y="118" width="206" height="60" rx="8" fill="#FFFFFF" stroke="#C4B5FD"/>
+    <text x="819" y="139" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">On-Device Indexing</text>
+    <text x="819" y="158" text-anchor="middle" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#5B21B6">torch.randint(0, size)</text>
+
+    <rect x="716" y="192" width="206" height="60" rx="8" fill="#FFFFFF" stroke="#C4B5FD"/>
+    <text x="819" y="213" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">Mini-Batch Mixing</text>
+    <text x="819" y="232" text-anchor="middle" font-size="11" fill="#475569">Cross-game &amp; cross-iter i.i.d.</text>
+
+    <rect x="716" y="266" width="206" height="54" rx="8" fill="#EDE9FE" stroke="#8B5CF6"/>
+    <text x="819" y="287" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5B21B6">Sample Reuse (~1.5×)</text>
+    <text x="819" y="305" text-anchor="middle" font-size="11" fill="#6D28D9">Feeds Entity Transformer</text>
+  </g>
+
+  <!-- Bottom Role Summary Strip -->
+  <rect x="24" y="350" width="912" height="32" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="480" y="370" text-anchor="middle" font-size="11.5" fill="#334155">
+    <tspan font-weight="700" fill="#92400E">Core Roles:</tspan>  ① Breaks temporal correlation within games   ·   ② Evicts stale weak-policy data via sliding window   ·   ③ Maximizes MCTS sample efficiency
+  </text>
+</svg>

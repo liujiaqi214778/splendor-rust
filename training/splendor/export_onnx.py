@@ -4,17 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import onnx
 import torch
 
-_TRAINING_ROOT = str(Path(__file__).resolve().parent.parent)
-if _TRAINING_ROOT not in sys.path:
-    sys.path.insert(0, _TRAINING_ROOT)
-
-from common import file_sha256  # noqa: E402
+from common.utils import REPO_ROOT, file_sha256
 from model import OnnxExportWrapper, default_onnx_filename, load_checkpoint
 
 
@@ -27,7 +22,7 @@ def export_to_onnx(
     core, ckpt = load_checkpoint(checkpoint_path, torch.device("cpu"))
     num_players = int(ckpt.get("config", {}).get("num_players", 2))
     default_name = default_onnx_filename(num_players, core.count_parameters())
-    out_path = Path(onnx_output_path or (Path("../../models/splendor") / default_name))
+    out_path = Path(onnx_output_path or (REPO_ROOT / "models" / "splendor" / default_name))
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     wrapper = OnnxExportWrapper(core).eval()

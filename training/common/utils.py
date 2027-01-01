@@ -20,7 +20,8 @@ from typing import Iterable
 
 import torch
 
-TRAINING_ROOT = Path(__file__).resolve().parent
+COMMON_DIR = Path(__file__).resolve().parent
+TRAINING_ROOT = COMMON_DIR.parent
 REPO_ROOT = TRAINING_ROOT.parent
 ENGINE_PY_MANIFEST = REPO_ROOT / "crates" / "engine-py" / "Cargo.toml"
 

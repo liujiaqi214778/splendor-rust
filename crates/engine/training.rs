@@ -569,6 +569,7 @@ impl<G: TrainingGame> BatchedEvalEngine<G> {
             c_visit: 50.0,
             c_scale: 0.1,
             add_gumbel: false,
+            ..GumbelConfig::default()
         };
 
         Ok(Self {
