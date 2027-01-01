@@ -4,7 +4,7 @@ description: >-
   Guide and engineering checklist for adding or refactoring turn-based board game
   engines in this Rust + Python workspace (flat crates/games/<game>/ layout,
   GameMatch, GameFactory, NeuralState, legal_actions, hidden-information view
-  cropping, ComputePool CPU offloading, Rust CLI/iced GUI, and Python pure CLI/MCP).
+  cropping, ComputePool CPU offloading, and unified Rust CLI/iced GUI/rmcp MCP client).
   Use when implementing a new board game, modifying game rules, or adding client UI.
 ---
 
@@ -16,8 +16,8 @@ Follow these rules whenever adding a new board game or refactoring engine/client
 
 - **Flat Crate Layout (No `src/` subdirs)**: All Rust crates place source files directly in the crate root (`lib.rs` / `main.rs` via `Cargo.toml`).
   - `crates/engine/`: 100% pure synchronous game-agnostic traits & engines (`base.rs`, `registry.rs`, `gumbel_mcts.rs`, `mcts.rs`, `training.rs`, `rnad.rs`, zero `tokio`).
-  - `crates/games/<game>/`: One crate per game (`splendor/`, `holdem/`), e.g., `models.rs`, `rules.rs`, `encoding.rs`, `bots.rs`, `training.rs`, `README.md`, `README.zh-CN.md`.
-  - `docs/assets/<game>/`: Static game configs/assets (e.g., `docs/assets/splendor/cards.json`). All non-root docs live in `docs/`.
+  - `crates/games/<game>/`: One crate per game (`splendor/`, `holdem/`), e.g., `cards.rs`, `models.rs`, `rules.rs`, `encoding.rs`, `bots.rs`, `training.rs`, `README.md`, `README.zh-CN.md`.
+  - `docs/assets/`: Architecture/protocol/AI SVGs and static doc assets. All non-root docs live in `docs/`.
 - **Pure Engine Isolation**: `crates/engine/` and `crates/games/<game>/` MUST remain pure and transport-agnostic—never import Tokio networking, TCP, or room state.
 - **Single Source of Truth**: Validation, state transitions, tie-breakers, and hidden-info redaction live solely in `crates/games/<game>/`. Clients are thin renderers and command parsers.
 - **Zero-Blocking Heavy Compute**: Never block Tokio async workers with >2ms CPU work; offload via `compute.spawn_cpu(...)` / `compute.spawn_cpu_timeout(...)` (`crates/server/compute.rs`).
@@ -46,7 +46,7 @@ Refer to `docs/ADDING_A_GAME.md` and `crates/engine/base.rs`:
 
 - **Rust CLI (`crates/client-rs/`)**: Put game-specific rendering & command parsing in `crates/client-rs/<game>_cli.rs` (`splendor_cli.rs`, `holdem_cli.rs`); keep `main.rs` and `render.rs` generic.
 - **Rust Native GUI (`crates/client-rs/gui/`)**: Put ALL game-specific state, `Msg` enum, update handler, views, and widgets in `crates/client-rs/gui/<game>_gui.rs` (`splendor_gui.rs`, `holdem_gui.rs`). Keep `gui/mod.rs` (generic `config_inputs`, scrollable 1–N seats, lobby/room shell) and `gui/theme.rs` strictly game-agnostic.
-- **Python Client (`client-py/`)**: Pure CLI + MCP server only (`client/cli.py`, `client/mcp_server.py`, `client/renderers/`). Do NOT reintroduce Textual/Rich TUI dependencies.
+- **Rust MCP (`crates/client-rs/mcp.rs`)**: Game-agnostic stdio MCP server (`rmcp`, `--mcp`) consuming server-pushed `legal_actions` and `rules_prompt` — new games work automatically with zero MCP changes.
 - **Universal `-h`**: Every CLI command MUST provide `<cmd> -h` / `--help` help text.
 
 ## 4. Mandatory Verification Checklist
@@ -55,6 +55,6 @@ Refer to `docs/ADDING_A_GAME.md` and `crates/engine/base.rs`:
 2. **Hidden-Info Redaction**: Assert `get_view(Some(opponent))` and `get_view(None)` hide private state while owner sees full details.
 3. **Timeout & Forfeit**: Verify `handle_timeout` and `remove_player` advance turns cleanly and terminate when `< min_players` remain.
 4. **Build & Tests**:
-   - `cargo test --workspace`
+   - `cargo clippy --workspace --all-targets`
    - `cargo check -p boardgame-client --features gui`
-   - `cd client-py && uv run pytest -v`
+   - `cargo test --workspace`

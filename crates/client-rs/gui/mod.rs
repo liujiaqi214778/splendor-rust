@@ -20,19 +20,19 @@ use iced::{Element, Length, Size, Subscription, Task, Theme};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::net::NetworkClient;
+use crate::net::{NetworkClient, TlsOptions};
 use plugin::{GameGui, GameGuiRegistry, GameUiEffect, GameUiMsg, GameViewCtx, default_registry};
 use theme::{BG_OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY, UiScale, app_theme};
 use widgets::{FeedKind, FeedStore, json_slice};
 
 type EventRx = Arc<Mutex<Option<mpsc::UnboundedReceiver<(String, Value)>>>>;
 
-pub fn run(host: String, port: u16, initial_name: Option<String>) -> iced::Result {
+pub fn run(host: String, port: u16, initial_name: Option<String>, tls: TlsOptions) -> iced::Result {
     iced::application(App::title, App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
         .window_size(Size::new(1480.0, 920.0))
-        .run_with(move || App::new(host, port, initial_name))
+        .run_with(move || App::new(host, port, initial_name, tls))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +51,8 @@ struct App {
     port_input: String,
     name_input: String,
     username: String,
+    tls: TlsOptions,
+    session_token: Option<String>,
     connecting: bool,
     status_error: Option<String>,
     net: Option<NetworkClient>,
@@ -86,7 +88,7 @@ enum Message {
     PortChanged(String),
     NameChanged(String),
     ConnectPressed,
-    Connected(Result<(NetworkClient, Value, String), String>),
+    Connected(Result<(NetworkClient, Value, String, Option<String>, Option<Value>), String>),
     DisconnectPressed,
     // Server push event
     ServerEvent(String, Value),
@@ -126,7 +128,12 @@ enum Message {
 }
 
 impl App {
-    fn new(host: String, port: u16, initial_name: Option<String>) -> (Self, Task<Message>) {
+    fn new(
+        host: String,
+        port: u16,
+        initial_name: Option<String>,
+        tls: TlsOptions,
+    ) -> (Self, Task<Message>) {
         let clean_name = initial_name
             .map(|n| n.split_whitespace().collect::<Vec<_>>().join("_"))
             .unwrap_or_default();
@@ -139,6 +146,8 @@ impl App {
             port_input: port.to_string(),
             name_input: clean_name,
             username: String::new(),
+            tls,
+            session_token: None,
             connecting: false,
             status_error: None,
             net: None,
@@ -307,14 +316,25 @@ impl App {
         self.connecting = true;
         self.status_error = None;
         let rx_holder = self.event_rx.clone();
+        let tls = self.tls.clone();
+        let cached_token = (self.username == uname)
+            .then(|| self.session_token.clone())
+            .flatten();
 
         Task::perform(
             async move {
-                let (net, rx) = NetworkClient::connect(&host, port).await.map_err(|e| e.to_string())?;
-                let login_data = net.login(&uname).await.map_err(|e| e.to_string())?;
+                let (net, rx) = NetworkClient::connect_with_tls(&host, port, &tls)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let login_data = net
+                    .login_with_token(&uname, cached_token.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let actual = login_data["name"].as_str().unwrap_or(&uname).to_string();
+                let token = login_data["session_token"].as_str().map(String::from);
+                let resumed_room = login_data.get("room").filter(|r| r.is_object()).cloned();
                 *rx_holder.lock().await = Some(rx);
-                Ok((net, login_data["lobby"].clone(), actual))
+                Ok((net, login_data["lobby"].clone(), actual, token, resumed_room))
             },
             Message::Connected,
         )
@@ -348,18 +368,28 @@ impl App {
             Message::Connected(res) => {
                 self.connecting = false;
                 match res {
-                    Ok((net, lobby, uname)) => {
+                    Ok((net, lobby, uname, token, resumed_room)) => {
                         self.net = Some(net);
                         self.session_gen = self.session_gen.wrapping_add(1);
                         self.username = uname.clone();
+                        self.session_token = token;
                         self.lobby = Some(lobby);
-                        self.screen = Screen::Lobby;
                         self.status_error = None;
                         self.feed.clear_all();
-                        self.feed.push(
-                            FeedKind::System,
-                            format!("Connected to {}:{} as '{uname}'.", self.host_input, self.port_input),
-                        );
+                        if let Some(room) = resumed_room {
+                            self.sync_room_state(room);
+                            self.screen = Screen::Room;
+                            self.feed.push(
+                                FeedKind::System,
+                                format!("Reconnected to {}:{} as '{uname}' (session resumed).", self.host_input, self.port_input),
+                            );
+                        } else {
+                            self.screen = Screen::Lobby;
+                            self.feed.push(
+                                FeedKind::System,
+                                format!("Connected to {}:{} as '{uname}'.", self.host_input, self.port_input),
+                            );
+                        }
                     }
                     Err(e) => self.status_error = Some(e),
                 }
@@ -369,6 +399,7 @@ impl App {
                 if let Some(net) = self.net.take() {
                     net.logout();
                 }
+                self.session_token = None;
                 self.screen = Screen::Login;
                 self.lobby = None;
                 self.status_error = None;

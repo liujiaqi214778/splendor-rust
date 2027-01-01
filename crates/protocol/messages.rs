@@ -7,7 +7,7 @@ use uuid::Uuid;
 pub const PROTOCOL_VERSION: &str = "2.0";
 pub const DEFAULT_PORT: u16 = 26104;
 
-// Standard error codes (exact match with Python protocol/messages.py)
+// Standard error codes
 pub const ERR_VERSION: &str = "VERSION_MISMATCH";
 pub const ERR_AUTH: &str = "AUTH_FAILED";
 pub const ERR_LOCKED: &str = "SERVER_LOCKED";
@@ -16,6 +16,7 @@ pub const ERR_INVALID_REQ: &str = "INVALID_REQUEST";
 pub const ERR_NOT_FOUND: &str = "NOT_FOUND";
 pub const ERR_ROOM_STATE: &str = "INVALID_ROOM_STATE";
 pub const ERR_RULE: &str = "RULE_VIOLATION";
+pub const ERR_RATE_LIMIT: &str = "RATE_LIMITED";
 pub const ERR_INTERNAL: &str = "INTERNAL_ERROR";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

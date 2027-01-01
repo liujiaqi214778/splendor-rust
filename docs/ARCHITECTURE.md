@@ -1,16 +1,17 @@
 # Architecture (`splendor-rust`)
 
-> Related docs: **[ADDING_A_GAME.md](ADDING_A_GAME.md)** · **[PROTOCOL.md](PROTOCOL.md)** · **[AI Training & MCTS](../training/splendor/README.md)**
+> Related docs: **[ADDING_A_GAME.md](ADDING_A_GAME.md)** · **[PROTOCOL.md](PROTOCOL.md)** · **[MCP.md](MCP.md)** · **[AI Training & MCTS](../training/splendor/README.md)**
 
 ## 1. System Overview
 
 The codebase enforces a strict crate separation:
 
 - **`crates/utils`**: Zero-dependency foundational data structures (e.g., stack-allocated `Copy` `InlineVec` in `vec.rs`).
-- **`crates/protocol`**: 4-byte length-prefixed UTF-8 JSON framing (`req` / `res` / `evt`).
+- **`crates/protocol`**: 4-byte length-prefixed UTF-8 JSON framing (`req` / `res` / `evt`), transport-generic over `AsyncRead`/`AsyncWrite` (plaintext TCP or TLS).
 - **`crates/engine`**: Pure synchronous, zero-`tokio` game-agnostic traits (`GameMatch` / `GameFactory` / `NeuralState` / `SearchState` / `TrainingGame` / `RnadGame`), 2022 Gumbel AlphaZero MCTS (`gumbel_mcts.rs`, `training.rs`), DeepMind R-NaD (`rnad.rs`), and shared MCTS math utilities (`mcts.rs`).
 - **`crates/games/<game>`**: Standalone game rule & AI crates (e.g., `crates/games/splendor` with compile-time static `cards.rs`, `crates/games/holdem`).
-- **`crates/server`**: Game-agnostic Tokio async server (`LobbyManager`, per-room `Room`, `ClientHandle`, `BotCatalog`, `BotAgent`, isolated Rayon `ComputePool` in `compute.rs`), registering built-in game factories in `lobby.rs`.
+- **`crates/server`**: Game-agnostic Tokio async server (`GameServer`, optional `tokio-rustls` TLS, connection hardening, `LobbyManager` with session tokens & reconnect grace period, per-room `Room`, `ClientHandle`, `BotCatalog`, `BotAgent`, isolated Rayon `ComputePool` in `compute.rs`), registering built-in game factories in `lobby.rs`.
+- **`crates/client-rs`**: Single unified Rust client binary (`boardgame-client`) supporting three modes over the same async `NetworkClient` (plaintext TCP / TLS + 25s active `ping` heartbeat + session token reconnect): interactive CLI (default), native desktop GUI (`iced`, `--features gui`), and a game-agnostic stdio MCP server (`rmcp`, `--mcp`).
 
 ![System Architecture](assets/architecture.svg)
 
@@ -23,14 +24,12 @@ flowchart TD
     engine["crates/engine (pure sync, no tokio)"]
     splendor["crates/games/splendor"]
     holdem["crates/games/holdem"]
-    server["crates/server (+ compute.rs)"]
-    client_rs["crates/client-rs (CLI / iced GUI)"]
+    server["crates/server (+ compute.rs, tls.rs)"]
+    client_rs["crates/client-rs (CLI / iced GUI / rmcp MCP)"]
     engine_py["crates/engine-py (PyO3)"]
     train_common["training/common/{utils,model}.py"]
     train_sp["training/splendor"]
     train_hd["training/holdem"]
-    py_proto["client-py/protocol"]
-    py_client["client-py/client (CLI / MCP)"]
 
     splendor --> utils
     splendor --> engine
@@ -51,8 +50,6 @@ flowchart TD
     train_sp --> train_common
     train_hd --> engine_py
     train_hd --> train_common
-
-    py_client --> py_proto
 ```
 
 ---
@@ -61,6 +58,8 @@ flowchart TD
 
 | Mechanism | File | Why |
 |---|---|---|
+| **Connection Hardening & Optional TLS** | `crates/server/lib.rs`, `crates/server/tls.rs` | Enforces global & unauthenticated connection `Semaphore` caps, `login_timeout` (10s), `idle_timeout` (90s, paired with client 25s `ping`), per-connection `TokenBucket` rate limits (`ERR_RATE_LIMIT`), and optional `tokio-rustls` TLS (`--tls-cert` / `--tls-key`). |
+| **Session Token & Reconnect Grace** | `crates/server/lobby.rs`, `crates/server/room.rs` | `auth.login` issues a 256-bit random `session_token`. Unexpected mid-match TCP drops hold the seat for `--reconnect-grace` seconds (default 60s) without forfeiting; reconnecting with the valid token cancels the grace timer, reattaches the socket, and replays `game.state` (impostors are rejected with `AUTH_FAILED`). |
 | **Partitioned IO/CPU Threads** | `crates/server/main.rs`, `crates/server/compute.rs` | Physical cores are split via `default_thread_partition` (`io + cpu == N`) so Tokio IO workers and Rayon compute threads never oversubscribe $2\times N$. |
 | **Per-Room `Mutex` + Cached Summary** | `crates/server/room.rs` | Each `Room` owns an isolated `tokio::sync::Mutex` and publishes an immutable `Arc<RoomSummary>` cache; lobby listings read cached summaries without contending with active matches. |
 | **Read-Concurrent `LobbyManager`** | `crates/server/lobby.rs` | Uses a short-lived synchronous `RwLock<LobbyInner>` (never held across `.await`), enforced default pagination, and empty dynamic-room GC. |
@@ -93,11 +92,20 @@ The engine exposes three small traits:
 - **`OnnxMctsBot`**: Dynamically reads `[1, obs_dim]` / `[1, action_dim]` from the ONNX graph via pure-Rust `tract-onnx`, checks `NeuralState` compatibility, and runs either `gumbel_mcts::run_determinized_gumbel_mcts` (default, e.g. Splendor) or direct temperature-softmax `"policy_sample"` (e.g. Hold'em R-NaD) on `ComputePool`.
 - **`OllamaBot`**: Sends compact `board_summary`, last 6 events, numbered `legal_actions`, and a 1-sentence rolling `last_plan` memo with JSON Schema `format` (`{thought, plan, choice, chat}`). Retries once on out-of-range `choice`, then falls back to `HeuristicBot`.
 - **Live Delegation (`game.delegate` / `auto`)**: Attaches an optional `DelegatedBot` to a human `RoomSeat`. The human keeps receiving `game.state` live while the bot plays their turns; `auto off` cancels any in-flight bot task immediately.
-- **Empty-Room Cleanup**: When the last human leaves or disconnects, active timers and bot tasks are aborted, all bots are cleared, and dynamically created rooms are garbage-collected.
+- **Empty-Room Cleanup**: When the last human leaves or disconnects (after any active match reconnect grace window expires), active timers and bot tasks are aborted, all bots are cleared, and dynamically created rooms are garbage-collected.
 
 ---
 
-## 5. Admin Console (`crates/server/lib.rs`)
+## 5. Unified Rust Client & MCP (`crates/client-rs`)
+
+![Client Event Flow](assets/client_event_flow.svg)
+
+- **`NetworkClient` (`crates/client-rs/net.rs`)**: Generic over plaintext `TcpStream` and `tokio-rustls` `TlsStream`, correlates RPC responses via per-request `oneshot` channels, dispatches push events via `mpsc`, and runs an active 25s `ping` heartbeat after login.
+- **Game-Agnostic MCP (`crates/client-rs/mcp.rs`)**: Embedded `rmcp` stdio server (`boardgame-client --mcp`) exposing 11 tools. Consumes server-pushed `legal_actions` and `rules_prompt` so desktop AI agents can play any game via `submit_move(choice=<index>)` (see **[MCP.md](MCP.md)**).
+
+---
+
+## 6. Admin Console (`crates/server/lib.rs`)
 
 Available interactively on the server TTY:
 - `report [-h | p | b | r | a]` — players, bots (live ONNX + Ollama status), rooms, or full summary (including `ComputePool` active/queued jobs)

@@ -21,10 +21,16 @@ futures.workspace = true
 rand.workspace = true
 rayon.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tract-onnx = "0.21"
+
+[dev-dependencies]
+rcgen.workspace = true

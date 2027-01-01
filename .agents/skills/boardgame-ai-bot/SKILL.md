@@ -59,7 +59,7 @@ Follow these principles when developing server bots (`crates/server/bot.rs`), se
 
 ## 6. Verification & Strength-Regression Checklist
 
-- **Unit & Integration**: `cargo test -p boardgame-server` and `cd client-py && uv run pytest -v`.
+- **Unit & Integration**: `cargo test -p boardgame-server` and `cargo test -p boardgame-client`.
 - **Mandatory Win-Rate Regression Check**: Whenever touching `gumbel_mcts.rs`, `bot.rs` inference, or ONNX export, legality & speed tests alone are **NOT enough**—always verify search strength does not regress (e.g., MCTS beats `TEST_MCTS_SIMS=0` and stronger models beat weaker models via duplicate-deal benchmark):
 
   ```bash

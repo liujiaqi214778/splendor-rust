@@ -9,7 +9,7 @@ Lobby, rooms, spectators, turn timers, chat, `ComputePool`, and all server bots 
 1. **Game Crate (`crates/games/<game>/`)**: Implement `GameMatch` and `GameFactory` (put static assets in `docs/assets/<game>/`).
 2. **Register (`crates/server/lobby.rs`)**: Add the game crate dependency and register its factory in `LobbyManager::new()`.
 3. **Optional Neural+MCTS**: Implement `NeuralState` (and `SearchState` + `TrainingGame` for Gumbel AlphaZero) and return `Some(...)` from `GameMatch::neural_state()`.
-4. **Optional Client UI**: Add board rendering & command parsing in `crates/client-rs/<game>_cli.rs` and/or `client-py/client/`.
+4. **Optional Client UI**: Add board rendering & command parsing in `crates/client-rs/<game>_cli.rs` and/or a GUI plugin in `crates/client-rs/gui/<game>_gui.rs` (`boardgame-client --mcp` works automatically via server-pushed `legal_actions`).
 5. **Tests**: Verify every `legal_actions()` entry succeeds, hidden info is redacted, and timeout/forfeit work cleanly.
 
 ---

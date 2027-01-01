@@ -1,14 +1,18 @@
 //! Binary entrypoint for the Rust async board game server.
 
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use boardgame_protocol::DEFAULT_PORT;
 use boardgame_server::bot::BotCatalog;
-use boardgame_server::lobby::LobbyManager;
-use boardgame_server::{ComputePool, GameServer, default_thread_partition};
+use boardgame_server::lobby::{DEFAULT_RECONNECT_GRACE_SEC, LobbyManager};
+use boardgame_server::tls::load_tls_acceptor;
+use boardgame_server::{
+    ComputePool, GameServer, ServerSecurityConfig, default_thread_partition,
+};
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
@@ -60,6 +64,26 @@ struct Args {
     /// Determinized MCTS simulations per move for local ONNX bots (0 = pure neural policy)
     #[arg(long, default_value_t = 64)]
     mcts_sims: usize,
+
+    /// Path to PEM certificate chain to enable TLS (requires --tls-key)
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to PEM private key to enable TLS (requires --tls-cert)
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Seconds to hold a disconnected player's active match seat before forfeiting (0 = disabled)
+    #[arg(long, default_value_t = DEFAULT_RECONNECT_GRACE_SEC)]
+    reconnect_grace: u64,
+
+    /// Idle read timeout in seconds for authenticated connections
+    #[arg(long, default_value_t = 90)]
+    idle_timeout: u64,
+
+    /// Timeout in seconds to complete TLS handshake and auth.login after TCP connect
+    #[arg(long, default_value_t = 10)]
+    login_timeout: u64,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -115,7 +139,27 @@ async fn async_main(
         compute,
         bot_catalog,
     );
-    let server = Arc::new(GameServer::new(lobby));
+    lobby.set_reconnect_grace_sec(args.reconnect_grace);
+
+    let security = ServerSecurityConfig {
+        max_connections: args.max_players.saturating_mul(4).max(64),
+        login_timeout: Duration::from_secs(args.login_timeout.max(1)),
+        idle_timeout: Duration::from_secs(args.idle_timeout.max(5)),
+        ..ServerSecurityConfig::default()
+    };
+    let mut game_server = GameServer::new(lobby).with_security_config(security);
+    match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => {
+            let acceptor = load_tls_acceptor(cert, key)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+            game_server = game_server.with_tls(acceptor);
+        }
+        (None, None) => {}
+        _ => {
+            return Err("Both --tls-cert and --tls-key must be provided together to enable TLS".into());
+        }
+    }
+    let server = Arc::new(game_server);
 
     // Warm bot discovery cache once on startup (off-thread, non-blocking to TCP bind)
     let warm_catalog = server.lobby.bot_catalog().clone();

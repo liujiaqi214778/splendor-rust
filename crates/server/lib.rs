@@ -1,40 +1,144 @@
-//! Tokio multi-threaded async TCP server library.
+//! Tokio multi-threaded async TCP/TLS server library with connection hardening.
 
 pub mod bot;
 pub mod compute;
 pub mod lobby;
 pub mod room;
 pub mod session;
+pub mod tls;
 
 pub use compute::{ComputeError, ComputePool, default_thread_partition};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boardgame_protocol::transport::{read_envelope, write_envelope};
-use boardgame_protocol::{Envelope, PROTOCOL_VERSION, ProtocolError};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use boardgame_protocol::{ERR_RATE_LIMIT, Envelope, PROTOCOL_VERSION, ProtocolError};
+use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 use crate::lobby::LobbyManager;
 use crate::session::{ClientHandle, OUTBOUND_QUEUE_CAPACITY};
 
+/// Connection-level hardening limits for `GameServer`.
+#[derive(Debug, Clone)]
+pub struct ServerSecurityConfig {
+    /// Maximum simultaneous raw TCP connections (authenticated + unauthenticated).
+    pub max_connections: usize,
+    /// Maximum simultaneous unauthenticated connections awaiting TLS + `auth.login`.
+    pub max_unauth_connections: usize,
+    /// Maximum time allowed from TCP accept to completing TLS handshake and `auth.login`.
+    pub login_timeout: Duration,
+    /// Idle read timeout after login; clients must send periodic `ping` heartbeats to stay connected.
+    pub idle_timeout: Duration,
+    /// Per-connection sustained request rate limit (requests per second).
+    pub rate_limit_per_sec: f64,
+    /// Per-connection request burst size.
+    pub rate_limit_burst: f64,
+    /// Consecutive rate-limit violations before forcefully closing an abusive connection.
+    pub rate_limit_max_strikes: u32,
+}
+
+impl Default for ServerSecurityConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 256,
+            max_unauth_connections: 32,
+            login_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(90),
+            rate_limit_per_sec: 20.0,
+            rate_limit_burst: 40.0,
+            rate_limit_max_strikes: 20,
+        }
+    }
+}
+
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last: Instant,
+    strikes: u32,
+    max_strikes: u32,
+}
+
+enum RateCheck {
+    Allowed,
+    Rejected,
+    KickAbuser,
+}
+
+impl TokenBucket {
+    fn new(rate_per_sec: f64, burst: f64, max_strikes: u32) -> Self {
+        let cap = burst.max(1.0);
+        Self {
+            tokens: cap,
+            capacity: cap,
+            refill_per_sec: rate_per_sec.max(0.1),
+            last: Instant::now(),
+            strikes: 0,
+            max_strikes: max_strikes.max(1),
+        }
+    }
+
+    fn check(&mut self) -> RateCheck {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            self.strikes = 0;
+            RateCheck::Allowed
+        } else {
+            self.strikes = self.strikes.saturating_add(1);
+            if self.strikes >= self.max_strikes {
+                RateCheck::KickAbuser
+            } else {
+                RateCheck::Rejected
+            }
+        }
+    }
+}
+
 pub struct GameServer {
     pub lobby: Arc<LobbyManager>,
     next_conn_id: Arc<AtomicU64>,
     shutdown_notify: Arc<Notify>,
+    security: ServerSecurityConfig,
+    tls_acceptor: Option<TlsAcceptor>,
 }
 
 impl GameServer {
     pub fn new(lobby: Arc<LobbyManager>) -> Self {
+        let default_max_conn = lobby.max_players().saturating_mul(4).max(64);
+        let security = ServerSecurityConfig {
+            max_connections: default_max_conn,
+            ..ServerSecurityConfig::default()
+        };
         Self {
             lobby,
             next_conn_id: Arc::new(AtomicU64::new(1)),
             shutdown_notify: Arc::new(Notify::new()),
+            security,
+            tls_acceptor: None,
         }
+    }
+
+    pub fn with_security_config(mut self, security: ServerSecurityConfig) -> Self {
+        self.security = security;
+        self
+    }
+
+    pub fn with_tls(mut self, acceptor: TlsAcceptor) -> Self {
+        self.tls_acceptor = Some(acceptor);
+        self
     }
 
     pub fn shutdown_handle(&self) -> Arc<Notify> {
@@ -44,10 +148,20 @@ impl GameServer {
     /// Bind and accept connections until notified to shut down.
     pub async fn serve_listener(&self, listener: TcpListener) -> std::io::Result<()> {
         let local_addr = listener.local_addr()?;
+        let transport_mode = if self.tls_acceptor.is_some() { "TLS" } else { "plaintext TCP" };
         info!(
-            "Rust Board Game Server (protocol v{PROTOCOL_VERSION}) listening on {local_addr} (CPU pool: {} threads)",
-            self.lobby.compute_pool().num_threads()
+            "Rust Board Game Server (protocol v{PROTOCOL_VERSION}, {transport_mode}) listening on {local_addr} \
+             (CPU pool: {} threads | limits: max_conn={}, max_unauth={}, login={}s, idle={}s, grace={}s)",
+            self.lobby.compute_pool().num_threads(),
+            self.security.max_connections,
+            self.security.max_unauth_connections,
+            self.security.login_timeout.as_secs(),
+            self.security.idle_timeout.as_secs(),
+            self.lobby.reconnect_grace_sec(),
         );
+
+        let conn_sem = Arc::new(Semaphore::new(self.security.max_connections.max(1)));
+        let unauth_sem = Arc::new(Semaphore::new(self.security.max_unauth_connections.max(1)));
 
         loop {
             tokio::select! {
@@ -58,10 +172,58 @@ impl GameServer {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, peer)) => {
+                            let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
+                                warn!("Rejecting connection from {peer}: global max_connections ({}) reached", self.security.max_connections);
+                                drop(stream);
+                                continue;
+                            };
+                            let Ok(unauth_permit) = unauth_sem.clone().try_acquire_owned() else {
+                                warn!("Rejecting connection from {peer}: max_unauth_connections ({}) reached", self.security.max_unauth_connections);
+                                drop(stream);
+                                continue;
+                            };
+
                             let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
                             let lobby = self.lobby.clone();
+                            let security = self.security.clone();
+                            let tls = self.tls_acceptor.clone();
                             tokio::spawn(async move {
-                                handle_connection(conn_id, peer, stream, lobby).await;
+                                let _conn_guard = conn_permit;
+                                let _ = stream.set_nodelay(true);
+                                let login_deadline = tokio::time::Instant::now() + security.login_timeout;
+                                if let Some(acceptor) = tls {
+                                    match tokio::time::timeout_at(login_deadline, acceptor.accept(stream)).await {
+                                        Ok(Ok(tls_stream)) => {
+                                            handle_connection_stream(
+                                                conn_id,
+                                                peer,
+                                                tls_stream,
+                                                lobby,
+                                                security,
+                                                login_deadline,
+                                                unauth_permit,
+                                            )
+                                            .await;
+                                        }
+                                        Ok(Err(e)) => {
+                                            warn!("TLS handshake failed from {peer}: {e}");
+                                        }
+                                        Err(_) => {
+                                            warn!("TLS handshake timed out from {peer}");
+                                        }
+                                    }
+                                } else {
+                                    handle_connection_stream(
+                                        conn_id,
+                                        peer,
+                                        stream,
+                                        lobby,
+                                        security,
+                                        login_deadline,
+                                        unauth_permit,
+                                    )
+                                    .await;
+                                }
                             });
                         }
                         Err(e) => {
@@ -193,14 +355,18 @@ impl GameServer {
     }
 }
 
-async fn handle_connection(
+async fn handle_connection_stream<S>(
     conn_id: u64,
     peer: SocketAddr,
-    stream: TcpStream,
+    stream: S,
     lobby: Arc<LobbyManager>,
-) {
-    let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+    security: ServerSecurityConfig,
+    login_deadline: tokio::time::Instant,
+    unauth_permit: OwnedSemaphorePermit,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Envelope>(OUTBOUND_QUEUE_CAPACITY);
     let closed = Arc::new(AtomicBool::new(false));
     let evicted = Arc::new(AtomicBool::new(false));
@@ -236,21 +402,85 @@ async fn handle_connection(
         }
     });
 
+    let mut authenticated = false;
+    let mut unauth_guard = Some(unauth_permit);
+    let mut clean_logout = false;
+    let mut rate_limiter = TokenBucket::new(
+        security.rate_limit_per_sec,
+        security.rate_limit_burst,
+        security.rate_limit_max_strikes,
+    );
+
     loop {
         if closed.load(Ordering::Acquire) {
             break;
         }
-        let read_res = tokio::select! {
-            biased;
-            _ = close_notify.notified() => break,
-            res = read_envelope(&mut reader) => res,
+        let read_outcome = if !authenticated {
+            tokio::select! {
+                biased;
+                _ = close_notify.notified() => break,
+                timed = tokio::time::timeout_at(login_deadline, read_envelope(&mut reader)) => {
+                    match timed {
+                        Ok(res) => res,
+                        Err(_) => {
+                            warn!("Login timeout exceeded for {peer}");
+                            handle.kick("Login timeout exceeded");
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = close_notify.notified() => break,
+                timed = tokio::time::timeout(security.idle_timeout, read_envelope(&mut reader)) => {
+                    match timed {
+                        Ok(res) => res,
+                        Err(_) => {
+                            warn!("Idle timeout exceeded for {peer} (conn_id={conn_id})");
+                            handle.kick("Idle timeout exceeded");
+                            break;
+                        }
+                    }
+                }
+            }
         };
-        match read_res {
+
+        match read_outcome {
             Ok(Some(Envelope::Request { id, action, data })) => {
+                match rate_limiter.check() {
+                    RateCheck::Allowed => {}
+                    RateCheck::Rejected => {
+                        handle.reply_error(
+                            &id,
+                            ERR_RATE_LIMIT,
+                            "Too many requests; slow down",
+                        );
+                        continue;
+                    }
+                    RateCheck::KickAbuser => {
+                        warn!("Disconnecting abusive peer {peer} (conn_id={conn_id}): sustained rate limit breach");
+                        handle.reply_error(
+                            &id,
+                            ERR_RATE_LIMIT,
+                            "Sustained rate limit violation; closing connection",
+                        );
+                        handle.kick("Rate limit exceeded");
+                        break;
+                    }
+                }
+
                 if action == "auth.logout" {
+                    clean_logout = true;
+                    let _ = handle.reply(&id, json!({ "logged_out": true }));
                     break;
                 }
                 lobby.handle_request(&handle, &id, &action, data).await;
+                if !authenticated && lobby.is_conn_authenticated(conn_id) {
+                    authenticated = true;
+                    unauth_guard.take();
+                }
             }
             Ok(Some(_)) => continue,
             Ok(None) => break,
@@ -262,9 +492,10 @@ async fn handle_connection(
         }
     }
 
+    drop(unauth_guard);
     let was_evicted = handle.is_evicted();
     handle.close();
-    lobby.disconnect(conn_id).await;
+    lobby.disconnect_with_mode(conn_id, clean_logout || was_evicted).await;
     drop(handle);
     if was_evicted {
         writer_task.abort();

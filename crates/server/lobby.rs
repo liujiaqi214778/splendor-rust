@@ -1,8 +1,9 @@
 //! Central Lobby coordinator routing logins, room lifecycles, chat, and admin reports.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boardgame_engine::GameRegistry;
 use boardgame_holdem::HoldemFactory;
@@ -11,7 +12,9 @@ use boardgame_protocol::{
     ERR_AUTH, ERR_FULL, ERR_INVALID_REQ, ERR_LOCKED, ERR_NOT_FOUND, ERR_ROOM_STATE, ERR_VERSION,
     PROTOCOL_VERSION,
 };
+use rand::RngCore;
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 use tracing::info;
 
 use crate::bot::BotCatalog;
@@ -27,15 +30,26 @@ pub const MAX_LOBBY_ROOM_LIMIT: usize = 100;
 pub const DEFAULT_LOBBY_PLAYER_LIMIT: usize = 100;
 pub const MAX_LOBBY_PLAYER_LIMIT: usize = 200;
 
+/// Default grace period (seconds) to hold a disconnected player's active match seat.
+pub const DEFAULT_RECONNECT_GRACE_SEC: u64 = 60;
+
 #[derive(Clone)]
 struct PlayerEntry {
     name: String,
     handle: ClientHandle,
     room_id: Option<u32>,
+    session_token: String,
+}
+
+struct DisconnectedSession {
+    room_id: u32,
+    session_token: String,
+    grace_task: JoinHandle<()>,
 }
 
 struct LobbyInner {
     players: HashMap<String, PlayerEntry>,
+    disconnected_sessions: HashMap<String, DisconnectedSession>,
     conn_to_name: HashMap<u64, String>,
     rooms: BTreeMap<u32, Arc<Room>>,
     next_room_id: u32,
@@ -49,6 +63,7 @@ pub struct LobbyManager {
     max_rooms: usize,
     default_game: String,
     turn_timeout_override: Option<u64>,
+    reconnect_grace_sec: AtomicU64,
     initial_room_ids: HashSet<u32>,
     registry: GameRegistry,
     compute: ComputePool,
@@ -118,6 +133,7 @@ impl LobbyManager {
             max_rooms,
             default_game: default_factory.name().to_string(),
             turn_timeout_override,
+            reconnect_grace_sec: AtomicU64::new(DEFAULT_RECONNECT_GRACE_SEC),
             initial_room_ids,
             registry,
             compute,
@@ -125,6 +141,7 @@ impl LobbyManager {
             started_at: Instant::now(),
             inner: RwLock::new(LobbyInner {
                 players: HashMap::new(),
+                disconnected_sessions: HashMap::new(),
                 conn_to_name: HashMap::new(),
                 rooms,
                 next_room_id: next_rid,
@@ -170,6 +187,22 @@ impl LobbyManager {
 
     pub fn ollama_url(&self) -> &str {
         self.bot_catalog.ollama_url()
+    }
+
+    pub fn max_players(&self) -> usize {
+        self.max_players
+    }
+
+    pub fn reconnect_grace_sec(&self) -> u64 {
+        self.reconnect_grace_sec.load(Ordering::Acquire)
+    }
+
+    pub fn set_reconnect_grace_sec(&self, secs: u64) {
+        self.reconnect_grace_sec.store(secs, Ordering::Release);
+    }
+
+    pub fn is_conn_authenticated(&self, conn_id: u64) -> bool {
+        self.read_inner().conn_to_name.contains_key(&conn_id)
     }
 
     fn collect_room_summaries(&self) -> Vec<Arc<RoomSummary>> {
@@ -381,7 +414,78 @@ impl LobbyManager {
         Ok((reply, None))
     }
 
-    pub async fn disconnect(&self, conn_id: u64) {
+    /// Handle TCP disconnect for `conn_id`.
+    ///
+    /// When `immediate` is `false` and the player is actively seated in a `PLAYING` room with a
+    /// non-zero reconnect grace window, their seat is preserved until either they reconnect with
+    /// their `session_token` or the grace timer expires.
+    pub async fn disconnect_with_mode(self: &Arc<Self>, conn_id: u64, immediate: bool) {
+        let grace_sec = self.reconnect_grace_sec();
+        if !immediate && grace_sec > 0 {
+            let candidate = {
+                let g = self.read_inner();
+                g.conn_to_name.get(&conn_id).and_then(|name| {
+                    let entry = g.players.get(name)?;
+                    let rid = entry.room_id?;
+                    let room = g.rooms.get(&rid)?.clone();
+                    Some((name.clone(), rid, room, entry.session_token.clone()))
+                })
+            };
+
+            if let Some((name, room_id, room, session_token)) = candidate
+                && room
+                    .mark_human_disconnected_if_conn(&name, conn_id, grace_sec)
+                    .await
+            {
+                let weak: Weak<LobbyManager> = Arc::downgrade(self);
+                let mut moved_to_grace = false;
+                {
+                    let mut g = self.write_inner();
+                    if g.conn_to_name
+                        .get(&conn_id)
+                        .is_some_and(|mapped| mapped == &name)
+                    {
+                        g.conn_to_name.remove(&conn_id);
+                        g.players.remove(&name);
+                        let task_name = name.clone();
+                        let task_token = session_token.clone();
+                        let grace_task = tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(grace_sec)).await;
+                            if let Some(lobby) = weak.upgrade() {
+                                lobby.expire_disconnected(&task_name, &task_token).await;
+                            }
+                        });
+                        if let Some(prev) = g.disconnected_sessions.insert(
+                            name.clone(),
+                            DisconnectedSession {
+                                room_id,
+                                session_token,
+                                grace_task,
+                            },
+                        ) {
+                            prev.grace_task.abort();
+                        }
+                        moved_to_grace = true;
+                    }
+                }
+                if moved_to_grace {
+                    info!(
+                        "Player '{}' disconnected mid-match (Room #{room_id}); holding seat for {grace_sec}s",
+                        name
+                    );
+                    return;
+                }
+            }
+        }
+
+        self.disconnect_immediate(conn_id).await;
+    }
+
+    pub async fn disconnect(self: &Arc<Self>, conn_id: u64) {
+        self.disconnect_with_mode(conn_id, false).await;
+    }
+
+    async fn disconnect_immediate(&self, conn_id: u64) {
         let removed = {
             let mut g = self.write_inner();
             let Some(name) = g.conn_to_name.remove(&conn_id) else {
@@ -402,6 +506,27 @@ impl LobbyManager {
         info!("Player '{}' disconnected", removed.0);
     }
 
+    async fn expire_disconnected(&self, name: &str, expected_token: &str) {
+        let expired_room = {
+            let mut g = self.write_inner();
+            let matches = g
+                .disconnected_sessions
+                .get(name)
+                .is_some_and(|s| constant_time_eq(s.session_token.as_bytes(), expected_token.as_bytes()));
+            if !matches {
+                return;
+            }
+            let session = g.disconnected_sessions.remove(name).unwrap();
+            g.rooms.get(&session.room_id).cloned()
+        };
+        if let Some(room) = expired_room
+            && room.remove_player(name, "timed out after disconnecting from").await
+        {
+            self.maybe_gc_dynamic_room(&room).await;
+        }
+        info!("Player '{name}' reconnect grace period expired; removed from match");
+    }
+
     // ------------------------------------------------------------------
     // Request Handlers
     // ------------------------------------------------------------------
@@ -411,7 +536,31 @@ impl LobbyManager {
         handle: &ClientHandle,
         data: &JsonObj,
     ) -> RoomResult<(Value, Option<(&'static str, Value)>)> {
-        let name = {
+        enum LoginOutcome {
+            Fresh {
+                name: String,
+                token: String,
+            },
+            ResumeDisconnected {
+                name: String,
+                token: String,
+                room: Option<Arc<Room>>,
+            },
+            TakeoverOnline {
+                name: String,
+                token: String,
+                old_handle: ClientHandle,
+                room: Option<Arc<Room>>,
+            },
+        }
+
+        let provided_token = data
+            .get("session_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let outcome = {
             let mut g = self.write_inner();
             g.total_attempts += 1;
             if g.conn_to_name.contains_key(&handle.conn_id) {
@@ -424,12 +573,6 @@ impl LobbyManager {
                     format!("Protocol mismatch: client={version}, server={PROTOCOL_VERSION}"),
                 ));
             }
-            if g.locked {
-                return Err((ERR_LOCKED, "Server is currently locked".to_string()));
-            }
-            if g.players.len() >= self.max_players {
-                return Err((ERR_FULL, format!("Server is full (max {} players)", self.max_players)));
-            }
             let name = data
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -439,25 +582,165 @@ impl LobbyManager {
             if name.is_empty() || name.chars().count() > 15 || name.chars().any(char::is_whitespace) {
                 return Err((ERR_AUTH, "Username must be 1-15 non-whitespace characters".to_string()));
             }
-            if g.players.contains_key(&name) {
-                return Err((ERR_AUTH, format!("Username '{name}' is already online")));
+
+            // 1. Reconnecting to a disconnected match seat within the grace window
+            if let Some(disc) = g.disconnected_sessions.get(&name) {
+                let valid = provided_token.is_some_and(|tok| {
+                    constant_time_eq(tok.as_bytes(), disc.session_token.as_bytes())
+                });
+                if !valid {
+                    return Err((
+                        ERR_AUTH,
+                        format!(
+                            "Player '{name}' is disconnected awaiting reconnection; valid session_token required"
+                        ),
+                    ));
+                }
+                let disc = g.disconnected_sessions.remove(&name).unwrap();
+                disc.grace_task.abort();
+                let room = g.rooms.get(&disc.room_id).cloned();
+                let token = disc.session_token;
+                g.players.insert(
+                    name.clone(),
+                    PlayerEntry {
+                        name: name.clone(),
+                        handle: handle.clone(),
+                        room_id: room.as_ref().map(|r| r.room_id),
+                        session_token: token.clone(),
+                    },
+                );
+                g.conn_to_name.insert(handle.conn_id, name.clone());
+                g.total_logins += 1;
+                LoginOutcome::ResumeDisconnected { name, token, room }
+            } else if let Some(existing) = g.players.get(&name) {
+                // 2. Seamless session takeover if the caller proves ownership with session_token
+                let valid = provided_token.is_some_and(|tok| {
+                    constant_time_eq(tok.as_bytes(), existing.session_token.as_bytes())
+                });
+                if !valid {
+                    return Err((ERR_AUTH, format!("Username '{name}' is already online")));
+                }
+                let old_handle = existing.handle.clone();
+                let room_id = existing.room_id;
+                let token = existing.session_token.clone();
+                let room = room_id.and_then(|rid| g.rooms.get(&rid).cloned());
+                g.conn_to_name.remove(&old_handle.conn_id);
+                if let Some(entry) = g.players.get_mut(&name) {
+                    entry.handle = handle.clone();
+                }
+                g.conn_to_name.insert(handle.conn_id, name.clone());
+                g.total_logins += 1;
+                LoginOutcome::TakeoverOnline {
+                    name,
+                    token,
+                    old_handle,
+                    room,
+                }
+            } else {
+                // 3. Brand-new session login
+                if g.locked {
+                    return Err((ERR_LOCKED, "Server is currently locked".to_string()));
+                }
+                if g.players.len() + g.disconnected_sessions.len() >= self.max_players {
+                    return Err((ERR_FULL, format!("Server is full (max {} players)", self.max_players)));
+                }
+                let token = generate_session_token();
+                g.players.insert(
+                    name.clone(),
+                    PlayerEntry {
+                        name: name.clone(),
+                        handle: handle.clone(),
+                        room_id: None,
+                        session_token: token.clone(),
+                    },
+                );
+                g.conn_to_name.insert(handle.conn_id, name.clone());
+                g.total_logins += 1;
+                LoginOutcome::Fresh { name, token }
             }
-            g.players.insert(
-                name.clone(),
-                PlayerEntry {
-                    name: name.clone(),
-                    handle: handle.clone(),
-                    room_id: None,
-                },
-            );
-            g.conn_to_name.insert(handle.conn_id, name.clone());
-            g.total_logins += 1;
-            name
         };
 
-        info!("Player '{name}' logged in from {}", handle.peer);
-        let snap = self.lobby_snapshot().await;
-        Ok((json!({ "name": name, "lobby": snap }), None))
+        match outcome {
+            LoginOutcome::Fresh { name, token } => {
+                info!("Player '{name}' logged in from {}", handle.peer);
+                let snap = self.lobby_snapshot().await;
+                Ok((
+                    json!({
+                        "name": name,
+                        "session_token": token,
+                        "resumed": false,
+                        "lobby": snap,
+                    }),
+                    None,
+                ))
+            }
+            LoginOutcome::ResumeDisconnected { name, token, room } => {
+                info!("Player '{name}' reconnected from {}", handle.peer);
+                let reattached = match room {
+                    Some(r) => r.reattach_human(&name, handle.clone()).await,
+                    None => None,
+                };
+                if reattached.is_none()
+                    && let Some(p) = self.write_inner().players.get_mut(&name)
+                {
+                    p.room_id = None;
+                }
+                let snap = self.lobby_snapshot().await;
+                match reattached {
+                    Some((room_summary, live_state)) => {
+                        let post = live_state.map(|s| ("game.state", s));
+                        Ok((
+                            json!({
+                                "name": name,
+                                "session_token": token,
+                                "resumed": true,
+                                "lobby": snap,
+                                "room": room_summary,
+                            }),
+                            post,
+                        ))
+                    }
+                    None => Ok((
+                        json!({
+                            "name": name,
+                            "session_token": token,
+                            "resumed": false,
+                            "lobby": snap,
+                        }),
+                        None,
+                    )),
+                }
+            }
+            LoginOutcome::TakeoverOnline {
+                name,
+                token,
+                old_handle,
+                room,
+            } => {
+                old_handle.kick("Session resumed from another connection");
+                info!("Player '{name}' resumed active session from {}", handle.peer);
+                let reattached = match room {
+                    Some(r) => r.reattach_human(&name, handle.clone()).await,
+                    None => None,
+                };
+                let snap = self.lobby_snapshot().await;
+                let mut payload = json!({
+                    "name": name,
+                    "session_token": token,
+                    "resumed": true,
+                    "lobby": snap,
+                });
+                let post = if let Some((room_summary, live_state)) = reattached {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("room".to_string(), room_summary);
+                    }
+                    live_state.map(|s| ("game.state", s))
+                } else {
+                    None
+                };
+                Ok((payload, post))
+            }
+        }
     }
 
     async fn handle_room_create(
@@ -789,14 +1072,26 @@ impl LobbyManager {
     }
 
     pub async fn kick_player(&self, name: &str, reason: &str) -> bool {
-        let target = self.read_inner().players.get(name).map(|p| p.handle.clone());
-        if let Some(h) = target {
+        let online_target = self.read_inner().players.get(name).map(|p| p.handle.clone());
+        if let Some(h) = online_target {
             h.kick(reason);
-            self.disconnect(h.conn_id).await;
-            true
-        } else {
-            false
+            self.disconnect_immediate(h.conn_id).await;
+            return true;
         }
+        let disc_room = {
+            let mut g = self.write_inner();
+            g.disconnected_sessions.remove(name).and_then(|disc| {
+                disc.grace_task.abort();
+                g.rooms.get(&disc.room_id).cloned()
+            })
+        };
+        if let Some(room) = disc_room {
+            if room.remove_player(name, "was kicked from").await {
+                self.maybe_gc_dynamic_room(&room).await;
+            }
+            return true;
+        }
+        false
     }
 
     pub async fn kick_all(&self, reason: &str) {
@@ -808,12 +1103,37 @@ impl LobbyManager {
             .collect();
         for h in handles {
             h.kick(reason);
-            self.disconnect(h.conn_id).await;
+            self.disconnect_immediate(h.conn_id).await;
+        }
+        let disc_entries: Vec<(String, Option<Arc<Room>>)> = {
+            let mut g = self.write_inner();
+            let drained: Vec<_> = g.disconnected_sessions.drain().collect();
+            drained
+                .into_iter()
+                .map(|(name, disc)| {
+                    disc.grace_task.abort();
+                    let room = g.rooms.get(&disc.room_id).cloned();
+                    (name, room)
+                })
+                .collect()
+        };
+        for (name, room_opt) in disc_entries {
+            if let Some(room) = room_opt
+                && room.remove_player(&name, "was kicked from").await
+            {
+                self.maybe_gc_dynamic_room(&room).await;
+            }
         }
     }
 
     pub async fn shutdown(&self) {
         self.set_locked(true).await;
+        {
+            let mut g = self.write_inner();
+            for (_, disc) in g.disconnected_sessions.drain() {
+                disc.grace_task.abort();
+            }
+        }
         let rooms: Vec<Arc<Room>> = self.read_inner().rooms.values().cloned().collect();
         for r in rooms {
             r.shutdown().await;
@@ -843,16 +1163,27 @@ impl LobbyManager {
         };
 
         let mut sections = Vec::new();
-        let (online, locked, logins, attempts) = {
+        let (online, disconnected, locked, logins, attempts) = {
             let g = self.read_inner();
-            (g.players.len(), g.locked, g.total_logins, g.total_attempts)
+            (
+                g.players.len(),
+                g.disconnected_sessions.len(),
+                g.locked,
+                g.total_logins,
+                g.total_attempts,
+            )
+        };
+        let disc_suffix = if disconnected > 0 {
+            format!(", {disconnected} reconnecting")
+        } else {
+            String::new()
         };
 
         if mode == "all" {
             let up = self.started_at.elapsed().as_secs();
             sections.push(format!(
                 "Server: Uptime {}h {}m {}s | Locked: {locked} | CPU pool: {}/{} active ({} queued)\n\
-                 Connections: {online}/{} online ({logins} logged in / {attempts} attempted)",
+                 Connections: {online}/{} online{disc_suffix} ({logins} logged in / {attempts} attempted)",
                 up / 3600,
                 (up % 3600) / 60,
                 up % 60,
@@ -868,7 +1199,7 @@ impl LobbyManager {
             let mut lines = Vec::new();
             if mode == "player" {
                 lines.push(format!(
-                    "Online players: {online}/{} | Locked: {locked} | Connections: {logins} logged in / {attempts} attempted",
+                    "Online players: {online}/{}{disc_suffix} | Locked: {locked} | Connections: {logins} logged in / {attempts} attempted",
                     self.max_players
                 ));
             }
@@ -963,4 +1294,26 @@ fn parse_seat_value(val: &Value) -> Option<(Option<usize>, bool)> {
 fn parse_optional_seat(data: &JsonObj) -> Option<(Option<usize>, bool)> {
     let val = data.get("seat")?;
     if val.is_null() { None } else { parse_seat_value(val) }
+}
+
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }

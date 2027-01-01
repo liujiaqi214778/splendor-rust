@@ -1,25 +1,27 @@
-//! Event-driven command-line Rust client (`boardgame-client`, plus optional `--gui`).
+//! Event-driven Rust board game client (`boardgame-client`: CLI, `--mcp`, and optional `--gui`).
 
 #[cfg(feature = "gui")]
 mod gui;
 mod holdem_cli;
+mod mcp;
 mod net;
 mod render;
 mod splendor_cli;
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 
 use boardgame_protocol::DEFAULT_PORT;
 use clap::Parser;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use crate::net::NetworkClient;
+use crate::net::{NetworkClient, TlsOptions};
 use crate::render::{
     lobby_command_help, lobby_help, render_bot_list, render_lobby, render_room_detail,
 };
 
-fn render_game_board(game: Option<&str>, view: &Value, viewer: &str) -> String {
+pub(crate) fn render_game_board(game: Option<&str>, view: &Value, viewer: &str) -> String {
     match game.unwrap_or("").to_lowercase().as_str() {
         "splendor" | "" => splendor_cli::render_board(view, viewer),
         "texasholdem" | "holdem" | "poker" => holdem_cli::render_board(view, viewer),
@@ -27,7 +29,7 @@ fn render_game_board(game: Option<&str>, view: &Value, viewer: &str) -> String {
     }
 }
 
-fn parse_game_command(game: Option<&str>, tokens: &[&str]) -> Result<Value, String> {
+pub(crate) fn parse_game_command(game: Option<&str>, tokens: &[&str]) -> Result<Value, String> {
     match game.unwrap_or("").to_lowercase().as_str() {
         "splendor" | "" => splendor_cli::parse_command(tokens),
         "texasholdem" | "holdem" | "poker" => holdem_cli::parse_command(tokens),
@@ -52,7 +54,7 @@ fn resolve_command_help(game: Option<&str>, cmd: &str) -> Option<&'static str> {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "boardgame-client", about = "Rust Board Game Client (CLI + optional iced GUI)")]
+#[command(name = "boardgame-client", about = "Rust Board Game Client (CLI, MCP stdio server, and optional iced GUI)")]
 struct Args {
     /// Server IP/hostname
     #[arg(long, default_value = "127.0.0.1")]
@@ -66,6 +68,22 @@ struct Args {
     #[arg(long)]
     name: Option<String>,
 
+    /// Optional session token from a previous login to resume a disconnected/active match
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Enable TLS encryption (`tokio-rustls`) when connecting to the server
+    #[arg(long, default_value_t = false)]
+    tls: bool,
+
+    /// Path to a custom PEM CA certificate for verifying self-signed/private server TLS certs (implies --tls)
+    #[arg(long)]
+    tls_ca: Option<PathBuf>,
+
+    /// Run as a game-agnostic MCP stdio server (powered by `rmcp`) for desktop AI agents
+    #[arg(long, default_value_t = false)]
+    mcp: bool,
+
     /// Launch native iced desktop GUI (requires compiling with `--features gui`)
     #[arg(long, default_value_t = false)]
     gui: bool,
@@ -74,6 +92,7 @@ struct Args {
 #[derive(Default)]
 struct CliState {
     username: String,
+    session_token: Option<String>,
     current_room: Option<Value>,
     seat: Option<usize>,
     ready: bool,
@@ -185,10 +204,24 @@ async fn rpc(net: &NetworkClient, action: &str, data: Value) -> Option<Value> {
 
 fn main() {
     let args = Args::parse();
+    let tls_opts = TlsOptions {
+        enabled: args.tls,
+        ca_cert_path: args.tls_ca.clone(),
+    };
+
+    if args.mcp {
+        let rt = tokio::runtime::Runtime::new().expect("Failed to initialize Tokio runtime");
+        if let Err(e) = rt.block_on(mcp::run_mcp_stdio(args.host, args.port, tls_opts)) {
+            eprintln!("MCP server error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.gui {
         #[cfg(feature = "gui")]
         {
-            if let Err(e) = gui::run(args.host, args.port, args.name) {
+            if let Err(e) = gui::run(args.host, args.port, args.name, tls_opts) {
                 eprintln!("GUI error: {e}");
                 std::process::exit(1);
             }
@@ -207,10 +240,10 @@ fn main() {
     }
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to initialize Tokio runtime");
-    rt.block_on(run_cli(args));
+    rt.block_on(run_cli(args, tls_opts));
 }
 
-async fn run_cli(args: Args) {
+async fn run_cli(args: Args, tls_opts: TlsOptions) {
     let raw_name = match args.name {
         Some(n) => n,
         None => {
@@ -229,20 +262,38 @@ async fn run_cli(args: Args) {
         std::process::exit(1);
     }
 
-    println!("Connecting to {}:{} as '{username}'...", args.host, args.port);
-    let (net, mut evt_rx) = NetworkClient::connect(&args.host, args.port)
+    let tls_label = if tls_opts.is_tls() { " (TLS)" } else { "" };
+    println!("Connecting to {}:{}{tls_label} as '{username}'...", args.host, args.port);
+    let (net, mut evt_rx) = NetworkClient::connect_with_tls(&args.host, args.port, &tls_opts)
         .await
         .unwrap_or_else(|e| {
             eprintln!("Connection failed: {e}");
             std::process::exit(1);
         });
-    let login_data = net.login(&username).await.unwrap_or_else(|e| {
-        eprintln!("Login failed: {e}");
-        std::process::exit(1);
-    });
+    let login_data = net
+        .login_with_token(&username, args.token.as_deref())
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("Login failed: {e}");
+            std::process::exit(1);
+        });
 
-    let mut state = CliState { username, ..Default::default() };
-    println!("{}", render_lobby(&login_data["lobby"], &state.username));
+    let session_token = login_data["session_token"].as_str().map(String::from);
+    let resumed = login_data["resumed"].as_bool().unwrap_or(false);
+    let mut state = CliState {
+        username,
+        session_token,
+        ..Default::default()
+    };
+    if resumed && let Some(room) = login_data.get("room").filter(|r| r.is_object()) {
+        state.sync_room(room.clone());
+        println!("\x1b[32;1m[Session Resumed]\x1b[0m Reattached to Room #{}.", room["room_id"].as_u64().unwrap_or(0));
+        if room["status"].as_str() != Some("PLAYING") {
+            println!("{}", render_room_detail(room));
+        }
+    } else {
+        println!("{}", render_lobby(&login_data["lobby"], &state.username));
+    }
     println!("Type 'help' to view available commands.");
     state.print_prompt();
 
@@ -376,7 +427,16 @@ fn handle_server_event(state: &mut CliState, event: &str, data: Value) -> bool {
         }
         "connection.lost" => {
             let reason = data["reason"].as_str().unwrap_or("Connection closed");
-            state.emit_async(&format!("\n\x1b[31;1m[Disconnected] {reason}\x1b[0m"), false);
+            let mut msg = format!("\n\x1b[31;1m[Disconnected] {reason}\x1b[0m");
+            if state.active_game.is_some()
+                && let Some(tok) = &state.session_token
+            {
+                msg.push_str(&format!(
+                    "\nTo resume your match before the grace period expires, reconnect with:\n  --name {} --token {tok}",
+                    state.username
+                ));
+            }
+            state.emit_async(&msg, false);
             true
         }
         _ => false,

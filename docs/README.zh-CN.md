@@ -9,9 +9,9 @@
 
 基于 **Rust（Tokio + Rayon + `tract-onnx`）** 与 **PyTorch** 构建的简洁联机桌游框架与强化学习实验项目，聚焦三个核心主题：
 
-1. **异步服务端框架（`crates/server`）**：完全游戏无关的 TCP/JSON 服务端、房间级 `Mutex` 隔离、无阻塞写队列、回合计时器、观战/座位管理与无锁 Bot 调度（支持 MCTS 与直采混合策略）。
+1. **异步服务端框架（`crates/server`）**：完全游戏无关的 TCP/TLS JSON 服务端，内置连接级防护与限流、Session Token 鉴权与断线重连宽限、房间级 `Mutex` 隔离、有界写队列、支持同时/回合制行动的计时器、观战/座位管理与无锁 Bot 调度。
 2. **纯逻辑游戏引擎与游戏库（`crates/engine`、`crates/games/{splendor,holdem}`）**：纯同步 `GameMatch` / `GameFactory` Trait、通用 **Gumbel AlphaZero**（`gumbel_mcts.rs`）与 **R-NaD**（`rnad.rs`），以及独立的 2–4 人 **《璀璨宝石》** 与 2–10 人 **德州扑克** crate。
-3. **强化学习训练与推理（`crates/engine-py`、`training/{splendor,holdem}/`）**：共用 `boardgame_engine_py` PyO3 胶水层驱动批量 **Gumbel AlphaZero**（璀璨宝石）与 **DeepMind R-NaD**（德州扑克），导出 ONNX 后由纯 Rust `tract-onnx` 直接推理。
+3. **统一 Rust 客户端（`crates/client-rs`）与强化学习训练推理（`crates/engine-py`、`training/{splendor,holdem}/`）**：单一 Rust 二进制覆盖终端 CLI、原生 `iced` 桌面 GUI 与游戏无关 `rmcp` MCP 服务；PyO3 胶水层驱动批量 Gumbel AlphaZero 与 DeepMind R-NaD 训练，导出 ONNX 后由纯 Rust `tract-onnx` 直接推理。
 
 ![Architecture](assets/architecture.svg)
 
@@ -27,7 +27,7 @@
 | **[璀璨宝石 AI（Gumbel AZ）](../training/splendor/README.md)** · **[德州扑克 AI（R-NaD）](../training/holdem/README.md)** | 从零自博弈 Gumbel AlphaZero 与 DeepMind R-NaD 训练、ONNX 导出与基准测试 |
 | **[ADDING_A_GAME.md](ADDING_A_GAME.md)** | 接入新游戏的极简清单（规则 + 可选 ONNX/MCTS） |
 | **[PROTOCOL.md](PROTOCOL.md)** · **[cli-cmd.md](cli-cmd.md)** | v2.0 通信协议、服务端参数、管理员控制台与客户端命令 |
-| **[Ollama 指南](../LLM/Ollama/README.md)** · **[MCP 指南](../client-py/MCP_README.md)** | 本地 Ollama 大模型 Bot 与桌面 AI Agent（MCP）接入 |
+| **[Ollama 指南](../LLM/Ollama/README.md)** · **[MCP 指南](MCP.md)** | 本地 Ollama 大模型 Bot 与游戏无关的 Rust MCP 服务（`boardgame-client --mcp`） |
 
 ---
 
@@ -59,20 +59,27 @@ python3 models/download.py splendor_az_p2_8m_3h
 ### 1. 启动服务端
 
 ```bash
+# 明文 TCP（本地开发）
 cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104
+
+# 可选 TLS 加密 + 自定义断线重连宽限（秒）
+cargo run --release -p boardgame-server -- --host 0.0.0.0 --port 26104 \
+  --tls-cert cert.pem --tls-key key.pem --reconnect-grace 60
 ```
 
 启动时自动发现内置 `heuristic`、`models/<game>/*.onnx` 本地神经网络模型（`splendor_ppo_2`、`splendor_ppo_4`、`splendor_az_*`）及运行中的本地 Ollama 模型。
 
-### 2. 启动客户端
+### 2. 启动客户端（CLI / GUI / MCP）
 
 ```bash
-# Rust CLI（加 `--features gui -- --gui` 启动原生 iced 桌面端）
+# Rust 终端 CLI（TLS 可加 `--tls` / `--tls-ca cert.pem`，断线续连可加 `--token <tok>`）
 cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
 
-# Python CLI
-cd client-py && uv sync
-uv run client.py --host 127.0.0.1 --port 26104 --name bob
+# 原生 iced 桌面 GUI
+cargo run -p boardgame-client --features gui -- --host 127.0.0.1 --port 26104 --name alice --gui
+
+# 游戏无关的 MCP stdio 服务（供桌面 AI Agent 接入，详见 docs/MCP.md）
+cargo run --release -p boardgame-client -- --mcp
 ```
 
 ### 3. 挑战训练好的神经网络 + MCTS Bot
@@ -91,8 +98,9 @@ uv run client.py --host 127.0.0.1 --port 26104 --name bob
 ## 运行测试
 
 ```bash
+cargo clippy --workspace --all-targets
+cargo check -p boardgame-client --features gui
 cargo test --workspace
-cargo build -p boardgame-server && cd client-py && uv run pytest -v
 ```
 
 ## License

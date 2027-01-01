@@ -1,43 +1,49 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 230" width="820" height="230" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 250" width="880" height="250" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <defs>
     <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
     </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
   </defs>
-  <rect x="4" y="4" width="812" height="222" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
-  <text x="410" y="32" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0F172A">Async Client Event Flow (Zero-Polling)</text>
+  <rect x="4" y="4" width="872" height="242" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="440" y="31" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0F172A">Rust Client Event Flow (Zero-Polling · CLI / GUI / MCP)</text>
 
-  <!-- Input Lane -->
-  <rect x="28" y="54" width="160" height="50" rx="8" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.4"/>
-  <text x="108" y="76" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E3A8A">stdin (add_reader)</text>
-  <text x="108" y="93" text-anchor="middle" font-size="10" fill="#475569">asyncio.Queue</text>
+  <!-- Request Lane -->
+  <rect x="26" y="52" width="188" height="58" rx="8" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.4"/>
+  <text x="120" y="74" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E3A8A">Frontends (client-rs)</text>
+  <text x="120" y="92" text-anchor="middle" font-size="10" fill="#475569">CLI · iced GUI · rmcp MCP</text>
 
-  <rect x="228" y="54" width="184" height="50" rx="8" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.4"/>
-  <text x="320" y="76" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">BoardGameCLI</text>
-  <text x="320" y="93" text-anchor="middle" font-size="10" fill="#475569">_dispatch_line → request()</text>
+  <rect x="252" y="52" width="204" height="58" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
+  <text x="354" y="74" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065F46">NetworkClient (net.rs)</text>
+  <text x="354" y="92" text-anchor="middle" font-size="10" fill="#047857">req_id → oneshot · 25s ping</text>
 
-  <rect x="454" y="54" width="160" height="50" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
-  <text x="534" y="76" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065F46">NetworkClient</text>
-  <text x="534" y="93" text-anchor="middle" font-size="10" fill="#047857">req_id → Future map</text>
+  <rect x="494" y="52" width="164" height="58" rx="8" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1.4"/>
+  <text x="576" y="74" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400E">Writer Task</text>
+  <text x="576" y="92" text-anchor="middle" font-size="10" fill="#B45309">mpsc out_tx → frames</text>
 
-  <rect x="652" y="54" width="140" height="50" rx="8" fill="#F1F5F9" stroke="#64748B" stroke-width="1.4"/>
-  <text x="722" y="76" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">TCP Socket</text>
-  <text x="722" y="93" text-anchor="middle" font-size="10" fill="#475569">JsonStream (v2.0)</text>
+  <rect x="696" y="52" width="156" height="58" rx="8" fill="#F1F5F9" stroke="#64748B" stroke-width="1.4"/>
+  <text x="774" y="74" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">TCP / TLS Stream</text>
+  <text x="774" y="92" text-anchor="middle" font-size="10" fill="#475569">tokio-rustls · v2.0</text>
 
   <!-- Return / Event Lane -->
-  <rect x="454" y="144" width="160" height="56" rx="8" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.4"/>
-  <text x="534" y="167" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5B21B6">_read_loop</text>
-  <text x="534" y="185" text-anchor="middle" font-size="10" fill="#6D28D9">res → Future · evt → cb</text>
+  <rect x="494" y="154" width="180" height="64" rx="8" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.4"/>
+  <text x="584" y="177" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5B21B6">Reader Task</text>
+  <text x="584" y="195" text-anchor="middle" font-size="10" fill="#6D28D9">res → oneshot::Sender</text>
+  <text x="584" y="210" text-anchor="middle" font-size="10" fill="#6D28D9">evt → mpsc evt_tx</text>
 
-  <rect x="28" y="144" width="384" height="56" rx="8" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.4"/>
-  <text x="220" y="167" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">_on_server_event() → _emit()</text>
-  <text x="220" y="186" text-anchor="middle" font-size="10" fill="#475569">Clear prompt line (\r\033[K), print board/notice, restore prompt</text>
+  <rect x="26" y="154" width="430" height="64" rx="8" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.4"/>
+  <text x="241" y="177" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F172A">Async Event Dispatcher (evt_rx)</text>
+  <text x="241" y="195" text-anchor="middle" font-size="10" fill="#475569">CLI: clear &amp; redraw prompt  ·  GUI: iced Subscription</text>
+  <text x="241" y="210" text-anchor="middle" font-size="10" fill="#475569">MCP: cache legal_actions + Notify::notify_waiters() · Token resume</text>
 
   <!-- Arrows -->
-  <line x1="188" y1="79" x2="224" y2="79" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
-  <line x1="412" y1="79" x2="450" y2="79" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
-  <line x1="614" y1="79" x2="648" y2="79" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
-  <path d="M 722 104 L 722 172 L 618 172" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
-  <line x1="454" y1="172" x2="416" y2="172" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
-  <line x1="534" y1="144" x2="534" y2="108" stroke="#059669" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr)"/>
+  <line x1="214" y1="81" x2="248" y2="81" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <line x1="456" y1="81" x2="490" y2="81" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <line x1="658" y1="81" x2="692" y2="81" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <path d="M 774 110 L 774 186 L 678 186" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <line x1="494" y1="186" x2="460" y2="186" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <path d="M 550 154 L 550 132 L 354 132 L 354 114" fill="none" stroke="#059669" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr-green)"/>
+  <text x="452" y="127" text-anchor="middle" font-size="9.5" font-weight="600" fill="#047857">RPC response (id match)</text>
 </svg>

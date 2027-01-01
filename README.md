@@ -9,9 +9,9 @@
 
 A minimal, high-concurrency board game framework and AI lab built in **Rust (Tokio + Rayon + `tract-onnx`)** and **PyTorch**. Built to teach three things clearly:
 
-1. **Async Server Framework (`crates/server`)**: Game-agnostic TCP/JSON server, per-room `Mutex` isolation, non-blocking write queues, turn timers, spectator/seat management, and lock-free bot dispatch (MCTS & direct policy sampling).
+1. **Async Server Framework (`crates/server`)**: Game-agnostic TCP/TLS JSON server with connection hardening, session-token reconnect, per-room `Mutex` isolation, bounded write queues, per-actor turn timers (sequential & simultaneous), spectator/seat management, and lock-free bot dispatch (MCTS & direct policy sampling).
 2. **Pure Game Engine & Games (`crates/engine`, `crates/games/{splendor,holdem}`)**: Game-agnostic `GameMatch` / `GameFactory` traits, **Gumbel AlphaZero (`gumbel_mcts.rs`)**, **R-NaD (`rnad.rs`)**, plus official 2–4P **Splendor** and 2–10P **No-Limit Texas Hold'em** crates.
-3. **RL Training & Serving (`crates/engine-py`, `training/{splendor,holdem}/`)**: Shared `boardgame_engine_py` PyO3 glue driving batched **Gumbel AlphaZero** (Splendor) and **DeepMind R-NaD** (Texas Hold'em), exported to ONNX for pure-Rust `tract-onnx` serving.
+3. **Unified Rust Client (`crates/client-rs`) & RL Lab (`crates/engine-py`, `training/{splendor,holdem}/`)**: One Rust client binary for Terminal CLI, native `iced` GUI, and game-agnostic `rmcp` MCP stdio server; PyO3 `boardgame_engine_py` glue driving batched Gumbel AlphaZero & DeepMind R-NaD exported to ONNX for pure-Rust `tract-onnx` serving.
 
 ![Architecture](docs/assets/architecture.svg)
 
@@ -27,7 +27,7 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 | **[Splendor AI (Gumbel AZ)](training/splendor/README.md)** · **[Hold'em AI (R-NaD)](training/holdem/README.md)** | From-scratch Gumbel AlphaZero (`1m`/`3m`/`8m`) & DeepMind R-NaD, ONNX export & benchmarks |
 | **[ADDING_A_GAME.md](docs/ADDING_A_GAME.md)** | Minimal checklist to plug in a new board game (rules + optional ONNX/MCTS) |
 | **[PROTOCOL.md](docs/PROTOCOL.md)** · **[cli-cmd.md](docs/cli-cmd.md)** | Wire protocol v2.0, server flags, admin console, and CLI commands |
-| **[Ollama Guide](LLM/Ollama/README.md)** · **[MCP Guide](client-py/MCP_README.md)** | Local LLM bots via Ollama and desktop AI agents via MCP |
+| **[Ollama Guide](LLM/Ollama/README.md)** · **[MCP Guide](docs/MCP.md)** | Local LLM bots via Ollama and game-agnostic desktop AI agents (`boardgame-client --mcp`) |
 
 ---
 
@@ -36,21 +36,27 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 ### 1. Start the Server
 
 ```bash
+# Plaintext TCP (local dev)
 cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104
+
+# Optional TLS + custom reconnect grace window
+cargo run --release -p boardgame-server -- --host 0.0.0.0 --port 26104 \
+  --tls-cert cert.pem --tls-key key.pem --reconnect-grace 60
 ```
 
 Auto-discovers built-in `heuristic`, local `models/<game>/*.onnx` neural bots (`splendor_ppo_2`, `splendor_ppo_4`, `splendor_az_*`), and any running local Ollama models.
 
-### 2. Connect a Client
+### 2. Connect a Client (CLI / GUI / MCP)
 
 ```bash
-# Rust CLI (or add `--features gui -- --gui` for native iced GUI)
+# Rust Terminal CLI (add `--tls` / `--tls-ca cert.pem` for TLS, `--token <tok>` to resume a match)
 cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
+
+# Native iced desktop GUI
 cargo run -p boardgame-client --features gui -- --host 127.0.0.1 --port 26104 --name alice --gui
 
-# Python CLI
-cd client-py && uv sync
-uv run client.py --host 127.0.0.1 --port 26104 --name bob
+# Game-agnostic MCP stdio server for desktop AI agents (see docs/MCP.md)
+cargo run --release -p boardgame-client -- --mcp
 ```
 
 ### 3. Play Against a Trained Neural+MCTS Bot
@@ -93,8 +99,9 @@ python3 models/download.py splendor_az_p2_8m_3h
 ## Verification
 
 ```bash
+cargo clippy --workspace --all-targets
+cargo check -p boardgame-client --features gui
 cargo test --workspace
-cargo build -p boardgame-server && cd client-py && uv run pytest -v
 ```
 
 ## License

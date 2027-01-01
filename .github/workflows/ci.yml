@@ -38,33 +38,7 @@ jobs:
       - name: Check optional iced GUI build
         run: cargo check -p boardgame-client --features gui
 
-      - name: Run cargo test
+      - name: Run cargo test (unit, server, TLS, reconnect & MCP stdio E2E)
         env:
           PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: cargo test --workspace
-
-  python-e2e:
-    name: Cross-Language E2E (Python CLI/TUI/MCP <-> Rust Server)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build Rust server binary
-        run: cargo build -p boardgame-server
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: Install Python 3.14 & dependencies
-        working-directory: client-py
-        run: uv sync
-
-      - name: Run pytest E2E suite
-        working-directory: client-py
-        run: uv run pytest -v

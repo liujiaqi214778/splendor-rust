@@ -49,6 +49,7 @@ pub struct SeatSummary {
     pub room_id: u32,
     pub ready: bool,
     pub is_bot: bool,
+    pub disconnected: bool,
     pub bot_model: Option<String>,
     pub delegate_model: Option<String>,
 }
@@ -139,7 +140,10 @@ struct DelegatedBot {
 
 #[derive(Clone)]
 enum SeatKind {
-    Human(ClientHandle),
+    Human {
+        /// `None` while the human is temporarily disconnected inside the reconnect grace window.
+        handle: Option<ClientHandle>,
+    },
     Bot {
         agent: Arc<dyn BotAgent>,
         model: String,
@@ -163,7 +167,11 @@ struct Spectator {
 
 impl RoomSeat {
     fn is_human(&self) -> bool {
-        matches!(self.kind, SeatKind::Human(_))
+        matches!(self.kind, SeatKind::Human { .. })
+    }
+
+    fn is_disconnected(&self) -> bool {
+        matches!(self.kind, SeatKind::Human { handle: None })
     }
 
     fn is_bot(&self) -> bool {
@@ -173,7 +181,7 @@ impl RoomSeat {
     fn active_bot_agent(&self) -> Option<Arc<dyn BotAgent>> {
         match &self.kind {
             SeatKind::Bot { agent, .. } => Some(agent.clone()),
-            SeatKind::Human(_) => self.delegate.as_ref().map(|d| d.agent.clone()),
+            SeatKind::Human { .. } => self.delegate.as_ref().map(|d| d.agent.clone()),
         }
     }
 
@@ -187,7 +195,7 @@ impl RoomSeat {
         };
         let bot_model = match &self.kind {
             SeatKind::Bot { model, .. } => Some(model.clone()),
-            SeatKind::Human(_) => None,
+            SeatKind::Human { .. } => None,
         };
         SeatSummary {
             seat,
@@ -196,6 +204,7 @@ impl RoomSeat {
             room_id,
             ready: self.ready,
             is_bot: self.is_bot(),
+            disconnected: self.is_disconnected(),
             bot_model,
             delegate_model: self.delegate.as_ref().map(|d| d.model.clone()),
         }
@@ -315,8 +324,8 @@ impl RoomInner {
             .iter()
             .flatten()
             .filter_map(|s| match &s.kind {
-                SeatKind::Human(h) => Some(h),
-                SeatKind::Bot { .. } => None,
+                SeatKind::Human { handle: Some(h) } => Some(h),
+                SeatKind::Human { handle: None } | SeatKind::Bot { .. } => None,
             })
             .chain(self.spectators.iter().map(|sp| &sp.handle));
 
@@ -434,6 +443,11 @@ impl RoomInner {
             self.config
         );
 
+        let rules_prompt = self
+            .active_match
+            .as_ref()
+            .map(|g| g.bot_rules_prompt())
+            .unwrap_or_default();
         self.broadcast(
             None,
             "game.started",
@@ -443,6 +457,7 @@ impl RoomInner {
                 "players": player_ids,
                 "turn_timeout_sec": timeout,
                 "config": self.config,
+                "rules_prompt": rules_prompt,
             }),
         );
 
@@ -471,42 +486,60 @@ impl RoomInner {
         }
     }
 
-    fn broadcast_game_views(&self, events: &[DomainEvent]) {
-        let Some(game) = self.active_match.as_ref() else {
-            return;
-        };
-        let timeout = self.turn_timeout();
+    fn build_game_state_payload(
+        &self,
+        viewer_name: Option<&str>,
+        serialized_events: &[Value],
+        include_rules_prompt: bool,
+    ) -> Option<Value> {
+        let game = self.active_match.as_ref()?;
         let current_actors = game.current_actors();
+        let legal_actions = match viewer_name {
+            Some(name)
+                if !game.is_over() && current_actors.iter().any(|actor| actor == name) =>
+            {
+                game.legal_actions(name)
+            }
+            _ => Vec::new(),
+        };
+        let mut payload = json!({
+            "room_id": self.room_id,
+            "game": self.factory.name(),
+            "view": game.get_view(viewer_name),
+            "current_actors": current_actors,
+            "legal_actions": legal_actions,
+            "events": serialized_events,
+            "turn_timeout_sec": self.turn_timeout(),
+        });
+        if include_rules_prompt
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("rules_prompt".to_string(), json!(game.bot_rules_prompt()));
+        }
+        Some(payload)
+    }
+
+    fn broadcast_game_views(&self, events: &[DomainEvent]) {
+        if self.active_match.is_none() {
+            return;
+        }
         let serialized_events: Vec<Value> = events
             .iter()
             .map(|e| serde_json::to_value(e).unwrap_or_else(|_| json!({})))
             .collect();
 
         for seat in self.seats.iter().flatten() {
-            if let SeatKind::Human(handle) = &seat.kind {
-                let _ = handle.push(
-                    "game.state",
-                    json!({
-                        "room_id": self.room_id,
-                        "game": self.factory.name(),
-                        "view": game.get_view(Some(&seat.name)),
-                        "current_actors": &current_actors,
-                        "events": serialized_events,
-                        "turn_timeout_sec": timeout,
-                    }),
-                );
+            if let SeatKind::Human { handle: Some(handle) } = &seat.kind
+                && let Some(payload) =
+                    self.build_game_state_payload(Some(&seat.name), &serialized_events, false)
+            {
+                let _ = handle.push("game.state", payload);
             }
         }
 
-        if !self.spectators.is_empty() {
-            let payload = json!({
-                "room_id": self.room_id,
-                "game": self.factory.name(),
-                "view": game.get_view(None),
-                "current_actors": &current_actors,
-                "events": serialized_events,
-                "turn_timeout_sec": timeout,
-            });
+        if !self.spectators.is_empty()
+            && let Some(payload) = self.build_game_state_payload(None, &serialized_events, false)
+        {
             for spec in &self.spectators {
                 let _ = spec.handle.push("game.state", payload.clone());
             }
@@ -697,7 +730,7 @@ impl RoomInner {
                 continue;
             }
             let actor_handle = self.seats.iter().flatten().find_map(|s| match &s.kind {
-                SeatKind::Human(h) if s.name == actor => Some(h.clone()),
+                SeatKind::Human { handle: Some(h) } if s.name == actor => Some(h.clone()),
                 _ => None,
             });
             let expected_gen = self.alloc_gen();
@@ -835,18 +868,7 @@ impl Room {
 
         let summary = g.summary_json();
         let live_state = (g.status == RoomStatus::Playing)
-            .then(|| {
-                g.active_match.as_ref().map(|game| {
-                    json!({
-                        "room_id": g.room_id,
-                        "game": g.factory.name(),
-                        "view": game.get_view(None),
-                        "current_actors": game.current_actors(),
-                        "events": [],
-                        "turn_timeout_sec": g.turn_timeout(),
-                    })
-                })
-            })
+            .then(|| g.build_game_state_payload(None, &[], true))
             .flatten();
         Ok((summary, live_state))
     }
@@ -903,7 +925,7 @@ impl Room {
             let handle = take_human_handle(&mut g, old_seat, spec_idx)?;
             g.seats[dst] = Some(RoomSeat {
                 name: name.to_string(),
-                kind: SeatKind::Human(handle),
+                kind: SeatKind::Human { handle: Some(handle) },
                 ready: false,
                 in_game: false,
                 delegate: None,
@@ -1012,6 +1034,86 @@ impl Room {
         } else {
             false
         }
+    }
+
+    /// Mark a seated human temporarily disconnected inside an active match if their current
+    /// connection still matches `expected_conn_id`.
+    ///
+    /// Returns `true` if the seat is preserved for the reconnect grace window, or `false` if the
+    /// player is not seated in an active match (or already reattached to a newer connection).
+    pub async fn mark_human_disconnected_if_conn(
+        &self,
+        name: &str,
+        expected_conn_id: u64,
+        grace_sec: u64,
+    ) -> bool {
+        let mut g = self.inner.lock().await;
+        if g.status != RoomStatus::Playing {
+            return false;
+        }
+        let Some(seat_idx) = g.find_seat(name) else {
+            return false;
+        };
+        let Some(seat) = g.seats[seat_idx].as_mut() else {
+            return false;
+        };
+        match &mut seat.kind {
+            SeatKind::Human { handle }
+                if handle.as_ref().is_some_and(|h| h.conn_id == expected_conn_id) =>
+            {
+                *handle = None;
+                g.broadcast_updated(
+                    None,
+                    format!("{name} disconnected (waiting up to {grace_sec}s to reconnect)."),
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Reattach a human player's new `ClientHandle` after reconnect or session takeover.
+    ///
+    /// Works for both seated players (including disconnected seats) and spectators.
+    /// Returns `(room_summary, optional_live_game_state)` if the player is present in this room.
+    pub async fn reattach_human(
+        &self,
+        name: &str,
+        new_handle: ClientHandle,
+    ) -> Option<(Value, Option<Value>)> {
+        let mut g = self.inner.lock().await;
+        if let Some(seat_idx) = g.find_seat(name) {
+            let was_disconnected = {
+                let seat = g.seats[seat_idx].as_mut()?;
+                match &mut seat.kind {
+                    SeatKind::Human { handle } => {
+                        let was_disc = handle.is_none();
+                        *handle = Some(new_handle.clone());
+                        was_disc
+                    }
+                    SeatKind::Bot { .. } => return None,
+                }
+            };
+            let notice = if was_disconnected {
+                format!("{name} reconnected to Room #{}.", g.room_id)
+            } else {
+                format!("{name} resumed session in Room #{}.", g.room_id)
+            };
+            let summary = g.broadcast_updated(Some(new_handle.conn_id), notice);
+            let live_state = (g.status == RoomStatus::Playing)
+                .then(|| g.build_game_state_payload(Some(name), &[], true))
+                .flatten();
+            return Some((summary, live_state));
+        }
+        if let Some(spec_idx) = g.find_spectator(name) {
+            g.spectators[spec_idx].handle = new_handle;
+            let summary = g.summary_json();
+            let live_state = (g.status == RoomStatus::Playing)
+                .then(|| g.build_game_state_payload(None, &[], true))
+                .flatten();
+            return Some((summary, live_state));
+        }
+        None
     }
 
     /// Remove a human player (spectator or seated); auto-clears all bots when last human leaves.
@@ -1313,7 +1415,7 @@ fn take_human_handle(
     if let Some(old) = old_seat {
         match g.seats[old].take() {
             Some(RoomSeat {
-                kind: SeatKind::Human(h),
+                kind: SeatKind::Human { handle: Some(h) },
                 ..
             }) => Ok(h),
             _ => Err((ERR_ROOM_STATE, "Unable to move seat".to_string())),

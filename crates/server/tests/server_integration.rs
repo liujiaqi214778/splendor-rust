@@ -1279,3 +1279,443 @@ async fn test_bot_catalog_init_once_refresh_and_onnx_reload() {
 
     mock_task.abort();
 }
+
+#[tokio::test]
+async fn test_connection_hardening_limits_timeouts_and_rate_limit() {
+    use boardgame_protocol::ERR_RATE_LIMIT;
+    use boardgame_server::ServerSecurityConfig;
+
+    let pool = ComputePool::new(2).unwrap();
+    let catalog =
+        boardgame_server::bot::BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50));
+    let lobby = LobbyManager::new(10, 10, 1, "Splendor", None, pool, catalog);
+    let security = ServerSecurityConfig {
+        max_connections: 10,
+        max_unauth_connections: 1,
+        login_timeout: Duration::from_millis(250),
+        idle_timeout: Duration::from_millis(400),
+        rate_limit_per_sec: 5.0,
+        rate_limit_burst: 3.0,
+        rate_limit_max_strikes: 3,
+    };
+    let server = Arc::new(GameServer::new(lobby.clone()).with_security_config(security));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = server.clone();
+    let srv_task = tokio::spawn(async move {
+        srv.serve_listener(listener).await.unwrap();
+    });
+
+    // 1. max_unauth_connections=1: first idle unauth socket occupies slot; second is rejected immediately.
+    let mut slowloris1 = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut slowloris2 = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    let second_eof = tokio::time::timeout(Duration::from_millis(200), slowloris2.recv())
+        .await
+        .expect("rejected unauth socket should close promptly");
+    assert!(matches!(second_eof, Ok(None) | Err(_)));
+
+    // 2. login_timeout evicts slowloris1 after ~250ms.
+    let mut saw_login_timeout_close = false;
+    for _ in 0..3 {
+        match tokio::time::timeout(Duration::from_millis(500), slowloris1.recv()).await {
+            Ok(Ok(Some(Envelope::Event { event, .. }))) if event == "server.closed" => {
+                saw_login_timeout_close = true;
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => {
+                saw_login_timeout_close = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_login_timeout_close, "unauthenticated peer must be evicted on login_timeout");
+
+    // 3. Authenticated peer kept alive by ping, then evicted once idle past idle_timeout.
+    let mut pinger = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    pinger
+        .send(&Envelope::request_with_id(
+            "l1",
+            "auth.login",
+            json!({"version": PROTOCOL_VERSION, "name": "pinger"}),
+        ))
+        .await
+        .unwrap();
+    let res = pinger.recv().await.unwrap().unwrap();
+    assert!(matches!(res, Envelope::Response { ok: true, .. }));
+
+    // Send pings every 200ms (< 400ms idle_timeout) -> stays alive past 500ms total.
+    for i in 0..3 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        pinger
+            .send(&Envelope::request_with_id(format!("p{i}"), "ping", json!({})))
+            .await
+            .unwrap();
+        let resp = pinger.recv().await.unwrap().unwrap();
+        assert!(matches!(resp, Envelope::Response { ok: true, .. }));
+    }
+
+    // Now stay silent past 400ms -> server kicks on idle timeout.
+    let mut saw_idle_close = false;
+    for _ in 0..3 {
+        match tokio::time::timeout(Duration::from_millis(700), pinger.recv()).await {
+            Ok(Ok(Some(Envelope::Event { event, data }))) if event == "server.closed" => {
+                assert!(data["reason"].as_str().unwrap_or("").contains("Idle"));
+                saw_idle_close = true;
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => {
+                saw_idle_close = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_idle_close, "silent authenticated peer must be evicted on idle_timeout");
+
+    // 4. Token-bucket rate limiter returns ERR_RATE_LIMIT then kicks sustained abuser.
+    let mut flooder = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    flooder
+        .send(&Envelope::request_with_id(
+            "fl",
+            "auth.login",
+            json!({"version": PROTOCOL_VERSION, "name": "flooder"}),
+        ))
+        .await
+        .unwrap();
+    let _ = flooder.recv().await.unwrap().unwrap();
+
+    for i in 0..8 {
+        let _ = flooder
+            .send(&Envelope::request_with_id(format!("f{i}"), "ping", json!({})))
+            .await;
+    }
+    let mut saw_rate_limit_err = false;
+    let mut saw_flood_kick = false;
+    for _ in 0..12 {
+        match tokio::time::timeout(Duration::from_millis(400), flooder.recv()).await {
+            Ok(Ok(Some(Envelope::Response { ok: false, error: Some(e), .. })))
+                if e.code == ERR_RATE_LIMIT =>
+            {
+                saw_rate_limit_err = true;
+            }
+            Ok(Ok(Some(Envelope::Event { event, .. }))) if event == "server.closed" => {
+                saw_flood_kick = true;
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => {
+                saw_flood_kick = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_rate_limit_err, "rate limiter must emit RATE_LIMITED error");
+    assert!(saw_flood_kick, "sustained rate limit abuser must be kicked");
+
+    server.shutdown_handle().notify_waiters();
+    srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_session_token_reconnect_impostor_rejection_takeover_and_grace_expiry() {
+    use boardgame_protocol::ERR_AUTH;
+
+    async fn recv_resp(stream: &mut JsonStream<TcpStream>, expected_id: &str) -> (bool, serde_json::Value, Option<String>) {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                Envelope::Response { id, ok, data, error } if id == expected_id => {
+                    return (ok, data, error.map(|e| e.code));
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    let pool = ComputePool::new(2).unwrap();
+    let catalog =
+        boardgame_server::bot::BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50));
+    let lobby = LobbyManager::new(10, 10, 1, "Splendor", None, pool, catalog);
+    lobby.set_reconnect_grace_sec(1);
+    let server = Arc::new(GameServer::new(lobby.clone()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = server.clone();
+    let srv_task = tokio::spawn(async move {
+        srv.serve_listener(listener).await.unwrap();
+    });
+
+    // Alice & Bob login and start a Splendor match in Room #0.
+    let mut alice = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    let mut bob = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+
+    alice
+        .send(&Envelope::request_with_id(
+            "la",
+            "auth.login",
+            json!({"version": PROTOCOL_VERSION, "name": "alice"}),
+        ))
+        .await
+        .unwrap();
+    let (ok, la_data, _) = recv_resp(&mut alice, "la").await;
+    assert!(ok);
+    let alice_token = la_data["session_token"].as_str().unwrap().to_string();
+    assert_eq!(alice_token.len(), 64);
+    assert_eq!(la_data["resumed"], json!(false));
+
+    bob.send(&Envelope::request_with_id(
+        "lb",
+        "auth.login",
+        json!({"version": PROTOCOL_VERSION, "name": "bob"}),
+    ))
+    .await
+    .unwrap();
+    let (ok, lb_data, _) = recv_resp(&mut bob, "lb").await;
+    assert!(ok);
+    let bob_token = lb_data["session_token"].as_str().unwrap().to_string();
+
+    for (stream, id, seat) in [(&mut alice, "ja", 1), (&mut bob, "jb", 2)] {
+        stream
+            .send(&Envelope::request_with_id(id, "room.join", json!({"room_id": 0, "seat": seat})))
+            .await
+            .unwrap();
+        let (ok, _, _) = recv_resp(stream, id).await;
+        assert!(ok);
+    }
+    alice.send(&Envelope::request_with_id("ra", "room.ready", json!({}))).await.unwrap();
+    let (ok, _, _) = recv_resp(&mut alice, "ra").await;
+    assert!(ok);
+    bob.send(&Envelope::request_with_id("rb", "room.ready", json!({}))).await.unwrap();
+
+    // Wait for initial game.state on both Alice and Bob (Bob's game.state arrives before rb reply).
+    let mut bob_state: Option<serde_json::Value> = None;
+    let mut saw_rb_ok = false;
+    while !(saw_rb_ok && bob_state.is_some()) {
+        match tokio::time::timeout(Duration::from_secs(3), bob.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            Envelope::Response { id, ok, .. } if id == "rb" => {
+                assert!(ok);
+                saw_rb_ok = true;
+            }
+            Envelope::Event { event, data } if event == "game.state" => {
+                bob_state = Some(data);
+            }
+            _ => {}
+        }
+    }
+    let alice_state = loop {
+        if let Envelope::Event { event, data } =
+            tokio::time::timeout(Duration::from_secs(3), alice.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            && event == "game.state"
+        {
+            break data;
+        }
+    };
+    let saw_legal_actions = [&alice_state, bob_state.as_ref().unwrap()]
+        .iter()
+        .any(|st| !st["legal_actions"].as_array().unwrap().is_empty());
+    assert!(saw_legal_actions, "active actor must receive game-agnostic legal_actions");
+
+    // 1. Alice drops TCP unexpectedly -> match stays PLAYING during grace period.
+    drop(alice);
+    let disc_notice = loop {
+        if let Envelope::Event { event, data } =
+            tokio::time::timeout(Duration::from_secs(3), bob.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            && event == "room.updated"
+            && data["notice"].as_str().unwrap_or("").contains("disconnected")
+        {
+            break data;
+        }
+    };
+    assert_eq!(disc_notice["room"]["status"], json!("PLAYING"));
+    let alice_seat = disc_notice["room"]["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == json!("alice"))
+        .unwrap();
+    assert_eq!(alice_seat["disconnected"], json!(true));
+
+    // 2. Impostor attempting to claim 'alice' without or with wrong session_token is rejected.
+    let mut impostor = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    impostor
+        .send(&Envelope::request_with_id(
+            "imp",
+            "auth.login",
+            json!({"version": PROTOCOL_VERSION, "name": "alice", "session_token": "wrong"}),
+        ))
+        .await
+        .unwrap();
+    let (ok, _, code) = recv_resp(&mut impostor, "imp").await;
+    assert!(!ok);
+    assert_eq!(code.as_deref(), Some(ERR_AUTH));
+    drop(impostor);
+
+    // 3. Real Alice reconnects with valid session_token -> resumes seat & receives full game.state!
+    let mut alice2 = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    alice2
+        .send(&Envelope::request_with_id(
+            "re1",
+            "auth.login",
+            json!({"version": PROTOCOL_VERSION, "name": "alice", "session_token": alice_token}),
+        ))
+        .await
+        .unwrap();
+    let mut saw_resumed_resp = false;
+    let mut saw_replayed_state = false;
+    while !(saw_resumed_resp && saw_replayed_state) {
+        match tokio::time::timeout(Duration::from_secs(3), alice2.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            Envelope::Response { id, ok, data, .. } if id == "re1" => {
+                assert!(ok);
+                assert_eq!(data["resumed"], json!(true));
+                assert_eq!(data["room"]["status"], json!("PLAYING"));
+                saw_resumed_resp = true;
+            }
+            Envelope::Event { event, data } if event == "game.state" => {
+                assert_eq!(data["game"], json!("Splendor"));
+                assert!(data["rules_prompt"].as_str().is_some_and(|s| !s.is_empty()));
+                saw_replayed_state = true;
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Online session takeover: Bob connects on a second socket with bob_token -> old socket kicked, match preserved.
+    let mut bob2 = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    bob2.send(&Envelope::request_with_id(
+        "bt",
+        "auth.login",
+        json!({"version": PROTOCOL_VERSION, "name": "bob", "session_token": bob_token}),
+    ))
+    .await
+    .unwrap();
+    let (ok, bt_data, _) = recv_resp(&mut bob2, "bt").await;
+    assert!(ok);
+    assert_eq!(bt_data["resumed"], json!(true));
+    drop(bob);
+
+    // 5. Alice drops again and does NOT reconnect within 1s grace -> match forfeits & finishes.
+    drop(alice2);
+    let saw_forfeit_end = loop {
+        match tokio::time::timeout(Duration::from_secs(4), bob2.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            Envelope::Event { event, .. } if event == "game.ended" => break true,
+            _ => continue,
+        }
+    };
+    assert!(saw_forfeit_end, "grace period expiry must forfeit match cleanly");
+
+    server.shutdown_handle().notify_waiters();
+    srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_server_tls_handshake_and_encrypted_gameplay() {
+    use boardgame_server::tls::acceptor_from_pem;
+    use rustls::pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let ck = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    let cert_pem = ck.cert.pem();
+    let key_pem = ck.signing_key.serialize_pem();
+    let acceptor = acceptor_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+
+    let pool = ComputePool::new(2).unwrap();
+    let catalog =
+        boardgame_server::bot::BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50));
+    let lobby = LobbyManager::new(10, 10, 1, "Splendor", None, pool, catalog);
+    let server = Arc::new(GameServer::new(lobby.clone()).with_tls(acceptor));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = server.clone();
+    let srv_task = tokio::spawn(async move {
+        srv.serve_listener(listener).await.unwrap();
+    });
+
+    // 1. Plaintext client fails against TLS server.
+    let mut plain = JsonStream::new(TcpStream::connect(addr).await.unwrap());
+    let _ = plain
+        .send(&Envelope::request_with_id(
+            "p1",
+            "auth.login",
+            json!({"version": PROTOCOL_VERSION, "name": "plain"}),
+        ))
+        .await;
+    let plain_res = tokio::time::timeout(Duration::from_secs(2), plain.recv())
+        .await
+        .expect("plaintext peer must fail promptly against TLS server");
+    assert!(matches!(plain_res, Ok(None) | Err(_)));
+
+    // 2. TLS client trusting the ephemeral CA succeeds cleanly.
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem.as_bytes())) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls_stream = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let mut tls_client = JsonStream::new(tls_stream);
+
+    tls_client
+        .send(&Envelope::request_with_id(
+            "t1",
+            "auth.login",
+            json!({"version": PROTOCOL_VERSION, "name": "tls_alice"}),
+        ))
+        .await
+        .unwrap();
+    let resp = tls_client.recv().await.unwrap().unwrap();
+    match resp {
+        Envelope::Response { id, ok, data, .. } => {
+            assert_eq!(id, "t1");
+            assert!(ok);
+            assert_eq!(data["name"], json!("tls_alice"));
+            assert!(data["session_token"].as_str().is_some_and(|t| t.len() == 64));
+        }
+        other => panic!("expected login response over TLS, got {other:?}"),
+    }
+
+    server.shutdown_handle().notify_waiters();
+    srv_task.await.unwrap();
+}

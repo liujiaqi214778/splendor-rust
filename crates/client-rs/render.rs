@@ -2,6 +2,23 @@
 
 use serde_json::Value;
 
+pub(crate) fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_esc = false;
+    for ch in s.chars() {
+        if in_esc {
+            if ch == 'm' {
+                in_esc = false;
+            }
+        } else if ch == '\x1b' {
+            in_esc = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn visible_len(s: &str) -> usize {
     let (mut len, mut in_esc) = (0usize, false);
     for ch in s.chars() {
@@ -130,7 +147,9 @@ pub fn render_lobby(lobby: &Value, viewer: &str) -> String {
 
 fn format_occupied_seat(snum: u64, p: &Value) -> String {
     let name = p["name"].as_str().unwrap_or("?");
-    let badge = if p["ready"].as_bool().unwrap_or(false) {
+    let badge = if p["disconnected"].as_bool().unwrap_or(false) {
+        "\x1b[31;1m[OFFLINE]\x1b[0m"
+    } else if p["ready"].as_bool().unwrap_or(false) {
         "\x1b[32;1m[READY]\x1b[0m"
     } else {
         "\x1b[33m[WAITING]\x1b[0m"
