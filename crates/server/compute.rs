@@ -84,12 +84,12 @@ impl ComputePool {
 
     /// Number of compute jobs currently executing on Rayon worker threads.
     pub fn active_jobs(&self) -> usize {
-        self.active_jobs.load(Ordering::Relaxed)
+        self.active_jobs.load(Ordering::Acquire)
     }
 
     /// Number of compute jobs waiting in the async admission queue.
     pub fn queued_jobs(&self) -> usize {
-        self.queued_jobs.load(Ordering::Relaxed)
+        self.queued_jobs.load(Ordering::Acquire)
     }
 
     /// Returns `true` when idle worker threads exist for nested Rayon data-parallelism.
@@ -97,7 +97,7 @@ impl ComputePool {
     /// sequentially to avoid nested fork-join contention and cache thrashing.
     #[inline]
     pub fn has_spare_capacity(&self) -> bool {
-        self.active_jobs.load(Ordering::Relaxed) < self.num_threads
+        self.active_jobs.load(Ordering::Acquire) < self.num_threads
     }
 
     /// Run a CPU-heavy closure on the dedicated thread pool without blocking Tokio IO.
@@ -123,13 +123,17 @@ impl ComputePool {
         let (tx, rx) = oneshot::channel();
         let active = self.active_jobs.clone();
         self.pool.spawn(move || {
-            let _permit = permit;
             if tx.is_closed() {
+                drop(permit);
                 return;
             }
             active.fetch_add(1, Ordering::AcqRel);
-            let _active_guard = CounterGuard(active);
+            let active_guard = CounterGuard(active);
             let result = job();
+            // Release counter & permit BEFORE waking the caller so `active_jobs()` and
+            // semaphore capacity are strictly consistent as soon as `spawn_cpu().await` returns.
+            drop(active_guard);
+            drop(permit);
             let _ = tx.send(result);
         });
         rx.await.map_err(|_| ComputeError::Cancelled)
@@ -169,13 +173,15 @@ mod tests {
     #[tokio::test]
     async fn test_spawn_cpu_offloads_work() {
         let pool = ComputePool::new(2).unwrap();
-        let sum: u64 = pool
-            .spawn_cpu(|| (1u64..=10_000).sum())
-            .await
-            .unwrap();
-        assert_eq!(sum, 50_005_000);
-        assert_eq!(pool.active_jobs(), 0);
-        assert_eq!(pool.queued_jobs(), 0);
+        for _ in 0..200 {
+            let sum: u64 = pool
+                .spawn_cpu(|| (1u64..=10_000).sum())
+                .await
+                .unwrap();
+            assert_eq!(sum, 50_005_000);
+            assert_eq!(pool.active_jobs(), 0);
+            assert_eq!(pool.queued_jobs(), 0);
+        }
     }
 
     #[tokio::test]

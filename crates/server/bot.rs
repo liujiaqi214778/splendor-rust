@@ -1567,7 +1567,7 @@ mod onnx_tests {
         let mut steps = 0usize;
         let t_move = Instant::now();
         let mut neural_moves = 0usize;
-        while !m.state.is_over && steps < 240 {
+        while !m.state.is_over && steps < 340 {
             let cur = m.current_player_id().unwrap().to_string();
             let mask = legal_action_mask(&m.state, m.state.current_idx);
             let act = if cur == "Neural" {
