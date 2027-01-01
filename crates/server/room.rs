@@ -2,7 +2,7 @@
 //! fixed numbered seats (1..=max_players), spectator area, live bot delegation,
 //! generation-guarded turn timers, and two-phase lock-free BotAgent dispatch.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -211,10 +211,9 @@ struct RoomInner {
     spectators: Vec<Spectator>,
     active_match: Option<Box<dyn GameMatch>>,
     recent_events: VecDeque<String>,
-    timer_gen: u64,
-    timer_task: Option<JoinHandle<()>>,
-    bot_gen: u64,
-    bot_task: Option<JoinHandle<()>>,
+    next_task_gen: u64,
+    timer_tasks: HashMap<String, (u64, JoinHandle<()>)>,
+    bot_tasks: HashMap<String, (u64, JoinHandle<()>)>,
     retired: bool,
     summary_cache: Arc<RwLock<Arc<RoomSummary>>>,
 }
@@ -350,23 +349,43 @@ impl RoomInner {
         }
     }
 
-    fn cancel_timer(&mut self) {
-        self.timer_gen = self.timer_gen.wrapping_add(1);
-        if let Some(h) = self.timer_task.take() {
+    fn alloc_gen(&mut self) -> u64 {
+        self.next_task_gen = self.next_task_gen.wrapping_add(1);
+        self.next_task_gen
+    }
+
+    fn cancel_all_timers(&mut self) {
+        for (_, (_, h)) in self.timer_tasks.drain() {
             h.abort();
         }
     }
 
-    fn cancel_bot(&mut self) {
-        self.bot_gen = self.bot_gen.wrapping_add(1);
-        if let Some(h) = self.bot_task.take() {
+    fn cancel_all_bots(&mut self) {
+        for (_, (_, h)) in self.bot_tasks.drain() {
             h.abort();
         }
+    }
+
+    fn cancel_actor_timer(&mut self, actor: &str) {
+        if let Some((_, h)) = self.timer_tasks.remove(actor) {
+            h.abort();
+        }
+    }
+
+    fn cancel_actor_bot(&mut self, actor: &str) {
+        if let Some((_, h)) = self.bot_tasks.remove(actor) {
+            h.abort();
+        }
+    }
+
+    fn cancel_actor_tasks(&mut self, actor: &str) {
+        self.cancel_actor_timer(actor);
+        self.cancel_actor_bot(actor);
     }
 
     fn reset_empty(&mut self) {
-        self.cancel_timer();
-        self.cancel_bot();
+        self.cancel_all_timers();
+        self.cancel_all_bots();
         self.status = RoomStatus::Waiting;
         self.active_match = None;
         self.recent_events.clear();
@@ -431,10 +450,12 @@ impl RoomInner {
             "game_started",
             format!("{} started! Turn order: {}.", self.factory.name(), turn_order.join(", ")),
         );
+        self.cancel_all_timers();
+        self.cancel_all_bots();
         self.record_events(std::slice::from_ref(&start_event));
         self.broadcast_game_views(&[start_event]);
-        self.arm_timer(Arc::downgrade(room));
-        self.trigger_bot(Arc::downgrade(room), &room.compute);
+        self.sync_timers(Arc::downgrade(room));
+        self.sync_bots(Arc::downgrade(room), &room.compute);
     }
 
     /// Unified post-step transition shared by human moves, bot moves, timeouts, and forfeits.
@@ -445,8 +466,8 @@ impl RoomInner {
             self.finish_match(events);
         } else {
             self.broadcast_game_views(&events);
-            self.arm_timer(Arc::downgrade(room));
-            self.trigger_bot(Arc::downgrade(room), &room.compute);
+            self.sync_timers(Arc::downgrade(room));
+            self.sync_bots(Arc::downgrade(room), &room.compute);
         }
     }
 
@@ -455,6 +476,7 @@ impl RoomInner {
             return;
         };
         let timeout = self.turn_timeout();
+        let current_actors = game.current_actors();
         let serialized_events: Vec<Value> = events
             .iter()
             .map(|e| serde_json::to_value(e).unwrap_or_else(|_| json!({})))
@@ -468,6 +490,7 @@ impl RoomInner {
                         "room_id": self.room_id,
                         "game": self.factory.name(),
                         "view": game.get_view(Some(&seat.name)),
+                        "current_actors": &current_actors,
                         "events": serialized_events,
                         "turn_timeout_sec": timeout,
                     }),
@@ -480,6 +503,7 @@ impl RoomInner {
                 "room_id": self.room_id,
                 "game": self.factory.name(),
                 "view": game.get_view(None),
+                "current_actors": &current_actors,
                 "events": serialized_events,
                 "turn_timeout_sec": timeout,
             });
@@ -490,8 +514,8 @@ impl RoomInner {
     }
 
     fn finish_match(&mut self, events: Vec<DomainEvent>) {
-        self.cancel_timer();
-        self.cancel_bot();
+        self.cancel_all_timers();
+        self.cancel_all_bots();
         self.broadcast_game_views(&events);
         let result = self
             .active_match
@@ -532,96 +556,169 @@ impl RoomInner {
         );
     }
 
-    /// Phase 1 + Phase 2 of lock-free bot dispatch: build minimal context under lock, run async off-lock.
-    fn trigger_bot(&mut self, weak_room: Weak<Room>, compute: &ComputePool) {
-        self.cancel_bot();
+    /// Reconcile per-actor bot tasks against `GameMatch::current_actors()`.
+    ///
+    /// Supports both sequential (1 actor) and simultaneous-action (N actors) games:
+    /// - Aborts tasks for actors no longer in `current_actors()` or whose bot/delegation was removed.
+    /// - Preserves in-flight bot tasks for actors still waiting in the same simultaneous turn.
+    /// - Spawns lock-free off-room tasks for newly eligible bot/delegated actors.
+    fn sync_bots(&mut self, weak_room: Weak<Room>, compute: &ComputePool) {
         if self.status != RoomStatus::Playing {
+            self.cancel_all_bots();
             return;
         }
-        let Some(game) = self.active_match.as_ref().filter(|g| !g.is_over()) else {
-            return;
-        };
-        let Some(actor) = game.current_actors().into_iter().next() else {
-            return;
-        };
-        let Some(agent) = self
-            .seats
-            .iter()
-            .flatten()
-            .find(|s| s.name == actor)
-            .and_then(RoomSeat::active_bot_agent)
-        else {
-            return;
-        };
-
-        let legal_actions = game.legal_actions(&actor);
-        let heuristic_choice = game.heuristic_pick(&actor, &legal_actions);
-        let (rules_prompt, board_summary) = if agent.needs_prompt() {
-            (game.bot_rules_prompt(), game.bot_prompt_summary(&actor))
-        } else {
-            (String::new(), String::new())
-        };
-        let neural_state = if agent.needs_neural_state() {
-            game.neural_state()
-        } else {
-            None
-        };
-
-        let ctx = BotTurnContext {
-            bot_name: actor.clone(),
-            game_name: self.factory.name().to_string(),
-            rules_prompt,
-            board_summary,
-            legal_actions,
-            heuristic_choice,
-            recent_events: self.recent_events.iter().cloned().collect(),
-            neural_state,
-        };
-        let expected_gen = self.bot_gen;
-        let pool = compute.clone();
-
-        self.bot_task = Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let decision = agent.decide(ctx, &pool).await;
-            if let Some(room) = weak_room.upgrade() {
-                room.commit_bot_decision(expected_gen, actor, decision).await;
-            }
-        }));
-    }
-
-    fn arm_timer(&mut self, weak_room: Weak<Room>) {
-        self.cancel_timer();
-        let timeout = self.turn_timeout();
-        if self.status != RoomStatus::Playing || timeout == 0 {
-            return;
-        }
-        let Some(actor) = self
+        let Some(actors) = self
             .active_match
             .as_ref()
-            .and_then(|g| g.current_actors().into_iter().next())
+            .filter(|g| !g.is_over())
+            .map(|g| g.current_actors())
         else {
+            self.cancel_all_bots();
             return;
         };
-        let actor_handle = self.seats.iter().flatten().find_map(|s| match &s.kind {
-            SeatKind::Human(h) if s.name == actor => Some(h.clone()),
-            _ => None,
-        });
-        let expected_gen = self.timer_gen;
 
-        self.timer_task = Some(tokio::spawn(async move {
-            if timeout > 15 {
-                tokio::time::sleep(Duration::from_secs(timeout - 10)).await;
-                if let Some(h) = actor_handle {
-                    let _ = h.push("game.timer_warning", json!({"seconds_left": 10}));
-                }
-                tokio::time::sleep(Duration::from_secs(10)).await;
+        let active_set: HashSet<&str> = actors.iter().map(String::as_str).collect();
+        let mut stale: Vec<String> = Vec::new();
+        for actor in self.bot_tasks.keys() {
+            let still_bot = active_set.contains(actor.as_str())
+                && self
+                    .seats
+                    .iter()
+                    .flatten()
+                    .find(|s| s.name == *actor)
+                    .and_then(RoomSeat::active_bot_agent)
+                    .is_some();
+            if !still_bot {
+                stale.push(actor.clone());
+            }
+        }
+        for actor in stale {
+            self.cancel_actor_bot(&actor);
+        }
+
+        let Some(game) = self.active_match.as_ref() else {
+            return;
+        };
+
+        let mut to_spawn: Vec<(String, Arc<dyn BotAgent>, BotTurnContext)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let recent_events: Vec<String> = self.recent_events.iter().cloned().collect();
+        let game_name = self.factory.name().to_string();
+
+        for actor in actors {
+            if !seen.insert(actor.clone()) || self.bot_tasks.contains_key(&actor) {
+                continue;
+            }
+            let Some(agent) = self
+                .seats
+                .iter()
+                .flatten()
+                .find(|s| s.name == actor)
+                .and_then(RoomSeat::active_bot_agent)
+            else {
+                continue;
+            };
+
+            let legal_actions = game.legal_actions(&actor);
+            let heuristic_choice = game.heuristic_pick(&actor, &legal_actions);
+            let (rules_prompt, board_summary) = if agent.needs_prompt() {
+                (game.bot_rules_prompt(), game.bot_prompt_summary(&actor))
             } else {
-                tokio::time::sleep(Duration::from_secs(timeout)).await;
+                (String::new(), String::new())
+            };
+            let neural_state = if agent.needs_neural_state() {
+                game.neural_state()
+            } else {
+                None
+            };
+
+            let ctx = BotTurnContext {
+                bot_name: actor.clone(),
+                game_name: game_name.clone(),
+                rules_prompt,
+                board_summary,
+                legal_actions,
+                heuristic_choice,
+                recent_events: recent_events.clone(),
+                neural_state,
+            };
+            to_spawn.push((actor, agent, ctx));
+        }
+
+        for (actor, agent, ctx) in to_spawn {
+            let expected_gen = self.alloc_gen();
+            let pool = compute.clone();
+            let weak = weak_room.clone();
+            let actor_key = actor.clone();
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let decision = agent.decide(ctx, &pool).await;
+                if let Some(room) = weak.upgrade() {
+                    room.commit_bot_decision(expected_gen, actor, decision).await;
+                }
+            });
+            self.bot_tasks.insert(actor_key, (expected_gen, handle));
+        }
+    }
+
+    /// Reconcile independent per-actor turn timers against `GameMatch::current_actors()`.
+    ///
+    /// Other pending simultaneous actors keep their original countdown undisturbed when one actor submits.
+    fn sync_timers(&mut self, weak_room: Weak<Room>) {
+        let timeout = self.turn_timeout();
+        if self.status != RoomStatus::Playing || timeout == 0 {
+            self.cancel_all_timers();
+            return;
+        }
+        let Some(actors) = self
+            .active_match
+            .as_ref()
+            .filter(|g| !g.is_over())
+            .map(|g| g.current_actors())
+        else {
+            self.cancel_all_timers();
+            return;
+        };
+
+        let active_set: HashSet<&str> = actors.iter().map(String::as_str).collect();
+        let stale: Vec<String> = self
+            .timer_tasks
+            .keys()
+            .filter(|a| !active_set.contains(a.as_str()))
+            .cloned()
+            .collect();
+        for actor in stale {
+            self.cancel_actor_timer(&actor);
+        }
+
+        let mut seen: HashSet<String> = HashSet::new();
+        for actor in actors {
+            if !seen.insert(actor.clone()) || self.timer_tasks.contains_key(&actor) {
+                continue;
             }
-            if let Some(room) = weak_room.upgrade() {
-                room.on_turn_timeout(expected_gen, actor).await;
-            }
-        }));
+            let actor_handle = self.seats.iter().flatten().find_map(|s| match &s.kind {
+                SeatKind::Human(h) if s.name == actor => Some(h.clone()),
+                _ => None,
+            });
+            let expected_gen = self.alloc_gen();
+            let weak = weak_room.clone();
+            let actor_key = actor.clone();
+            let handle = tokio::spawn(async move {
+                if timeout > 15 {
+                    tokio::time::sleep(Duration::from_secs(timeout - 10)).await;
+                    if let Some(h) = actor_handle {
+                        let _ = h.push("game.timer_warning", json!({"seconds_left": 10}));
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(timeout)).await;
+                }
+                if let Some(room) = weak.upgrade() {
+                    room.on_turn_timeout(expected_gen, actor).await;
+                }
+            });
+            self.timer_tasks.insert(actor_key, (expected_gen, handle));
+        }
     }
 }
 
@@ -675,10 +772,9 @@ impl Room {
             spectators: Vec::new(),
             active_match: None,
             recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
-            timer_gen: 0,
-            timer_task: None,
-            bot_gen: 0,
-            bot_task: None,
+            next_task_gen: 0,
+            timer_tasks: HashMap::new(),
+            bot_tasks: HashMap::new(),
             retired: false,
             summary_cache: summary_cache.clone(),
         };
@@ -745,6 +841,7 @@ impl Room {
                         "room_id": g.room_id,
                         "game": g.factory.name(),
                         "view": game.get_view(None),
+                        "current_actors": game.current_actors(),
                         "events": [],
                         "turn_timeout_sec": g.turn_timeout(),
                     })
@@ -940,7 +1037,9 @@ impl Room {
             return false;
         }
         if g.status == RoomStatus::Playing {
-            g.cancel_bot();
+            g.cancel_actor_timer(name);
+            // Mid-game disconnect alters seat count / bank state; re-snapshot active bots cleanly.
+            g.cancel_all_bots();
             if let Some(events) = g.active_match.as_mut().map(|m| m.remove_player(name)) {
                 g.after_match_step(self, events);
             }
@@ -1055,6 +1154,7 @@ impl Room {
             .as_mut()
             .ok_or_else(|| (ERR_ROOM_STATE, "No active match in room".to_string()))?;
         let events = game.apply_action(name, &action).map_err(|e| (ERR_RULE, e.0))?;
+        g.cancel_actor_tasks(name);
         g.after_match_step(self, events.clone());
         Ok(events)
     }
@@ -1097,20 +1197,22 @@ impl Room {
         let is_my_turn = g
             .active_match
             .as_ref()
-            .and_then(|m| m.current_actors().into_iter().next())
-            .is_some_and(|a| a == player_name);
+            .is_some_and(|m| m.current_actors().iter().any(|a| a == player_name));
         if is_my_turn {
             if model_opt.is_some() {
-                g.trigger_bot(Arc::downgrade(self), &self.compute);
+                // Cancel any prior delegated bot for this seat (e.g. switching models) and dispatch new one.
+                g.cancel_actor_bot(player_name);
+                g.sync_bots(Arc::downgrade(self), &self.compute);
             } else {
-                g.cancel_bot();
-                g.arm_timer(Arc::downgrade(self));
+                g.cancel_actor_bot(player_name);
+                g.cancel_actor_timer(player_name);
+                g.sync_timers(Arc::downgrade(self));
             }
         }
         Ok((model_opt, summary))
     }
 
-    /// Phase 3 of lock-free bot dispatch: re-lock room, verify generation, commit move.
+    /// Phase 3 of lock-free bot dispatch: re-lock room, verify per-actor generation, commit move.
     async fn commit_bot_decision(
         self: &Arc<Self>,
         expected_gen: u64,
@@ -1118,9 +1220,14 @@ impl Room {
         decision: BotDecision,
     ) {
         let mut g = self.inner.lock().await;
-        if g.bot_gen != expected_gen || g.status != RoomStatus::Playing {
+        if g.status != RoomStatus::Playing
+            || !g.bot_tasks.get(&bot_name).is_some_and(|(task_gen, _)| *task_gen == expected_gen)
+        {
             return;
         }
+        g.bot_tasks.remove(&bot_name);
+        g.cancel_actor_timer(&bot_name);
+
         if let Some(msg) = decision.warn_log {
             warn!("[Room #{} | {}] {msg}", g.room_id, g.factory.name());
         }
@@ -1136,6 +1243,9 @@ impl Room {
         let Some(game) = g.active_match.as_mut() else {
             return;
         };
+        if !game.current_actors().iter().any(|a| a == &bot_name) {
+            return;
+        }
         let events = match game.apply_action(&bot_name, &decision.action) {
             Ok(evts) => evts,
             Err(err) => {
@@ -1175,10 +1285,20 @@ impl Room {
 
     async fn on_turn_timeout(self: &Arc<Self>, expected_gen: u64, actor: String) {
         let mut g = self.inner.lock().await;
-        if g.timer_gen != expected_gen || g.status != RoomStatus::Playing {
+        if g.status != RoomStatus::Playing
+            || !g.timer_tasks.get(&actor).is_some_and(|(task_gen, _)| *task_gen == expected_gen)
+        {
             return;
         }
-        g.cancel_bot();
+        g.timer_tasks.remove(&actor);
+        g.cancel_actor_bot(&actor);
+        let still_actor = g
+            .active_match
+            .as_ref()
+            .is_some_and(|m| m.current_actors().iter().any(|a| a == &actor));
+        if !still_actor {
+            return;
+        }
         if let Some(events) = g.active_match.as_mut().map(|m| m.handle_timeout(&actor)) {
             g.after_match_step(self, events);
         }
@@ -1200,6 +1320,376 @@ fn take_human_handle(
         }
     } else {
         Ok(g.spectators.remove(spec_idx.unwrap()).handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use boardgame_engine::LegalAction;
+    use boardgame_protocol::Envelope;
+    use futures::future::BoxFuture;
+    use tokio::sync::{Notify, mpsc};
+
+    struct SimultaneousPickFactory {
+        rounds_total: u32,
+        timeouts_log: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl GameFactory for SimultaneousPickFactory {
+        fn name(&self) -> &'static str {
+            "SimPick"
+        }
+        fn min_players(&self) -> usize {
+            2
+        }
+        fn max_players(&self) -> usize {
+            4
+        }
+        fn create_match(
+            &self,
+            player_ids: &[String],
+            _seed: Option<u64>,
+            _config: &BTreeMap<String, Value>,
+        ) -> Result<Box<dyn GameMatch>, RuleError> {
+            Ok(Box::new(SimultaneousPickMatch {
+                players: player_ids.to_vec(),
+                pending: player_ids.to_vec(),
+                round: 1,
+                rounds_total: self.rounds_total,
+                is_over: false,
+                timeouts_log: self.timeouts_log.clone(),
+            }))
+        }
+    }
+
+    struct SimultaneousPickMatch {
+        players: Vec<String>,
+        pending: Vec<String>,
+        round: u32,
+        rounds_total: u32,
+        is_over: bool,
+        timeouts_log: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl SimultaneousPickMatch {
+        fn record_submission(&mut self, player_id: &str, kind: &str) -> Vec<DomainEvent> {
+            self.pending.retain(|p| p != player_id);
+            let mut events = vec![DomainEvent::new(kind, format!("{player_id} acted ({kind})."))];
+            if self.pending.is_empty() {
+                if self.round >= self.rounds_total {
+                    self.is_over = true;
+                    events.push(DomainEvent::new("game_over", "All rounds resolved."));
+                } else {
+                    self.round += 1;
+                    self.pending = self.players.clone();
+                    events.push(DomainEvent::new("round_advanced", format!("Round {} started.", self.round)));
+                }
+            }
+            events
+        }
+    }
+
+    impl GameMatch for SimultaneousPickMatch {
+        fn game_name(&self) -> &'static str {
+            "SimPick"
+        }
+        fn player_order(&self) -> Vec<String> {
+            self.players.clone()
+        }
+        fn current_actors(&self) -> Vec<String> {
+            if self.is_over {
+                Vec::new()
+            } else {
+                self.pending.clone()
+            }
+        }
+        fn legal_actions(&self, player_id: &str) -> Vec<LegalAction> {
+            if self.pending.iter().any(|p| p == player_id) {
+                vec![LegalAction {
+                    action: json!({"type": "pick", "choice": 1}),
+                    label: "pick 1".to_string(),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        fn apply_action(&mut self, player_id: &str, _action: &Value) -> Result<Vec<DomainEvent>, RuleError> {
+            if !self.pending.iter().any(|p| p == player_id) {
+                return Err(RuleError::new(format!("{player_id} already acted this round")));
+            }
+            Ok(self.record_submission(player_id, "pick"))
+        }
+        fn handle_timeout(&mut self, player_id: &str) -> Vec<DomainEvent> {
+            self.timeouts_log.lock().unwrap().push(player_id.to_string());
+            if !self.pending.iter().any(|p| p == player_id) {
+                return Vec::new();
+            }
+            self.record_submission(player_id, "timeout")
+        }
+        fn remove_player(&mut self, player_id: &str) -> Vec<DomainEvent> {
+            self.players.retain(|p| p != player_id);
+            self.pending.retain(|p| p != player_id);
+            if self.players.len() < 2 {
+                self.is_over = true;
+            }
+            vec![DomainEvent::new("player_left", format!("{player_id} left."))]
+        }
+        fn get_view(&self, _viewer_id: Option<&str>) -> Value {
+            json!({
+                "game": "SimPick",
+                "round": self.round,
+                "pending": self.pending,
+                "current_player": self.pending.first().cloned(),
+                "players": self.players.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+                "is_over": self.is_over,
+            })
+        }
+        fn is_over(&self) -> bool {
+            self.is_over
+        }
+        fn get_result(&self) -> Option<Value> {
+            self.is_over.then(|| json!({"summary": "SimPick finished."}))
+        }
+    }
+
+    struct DelayedBot {
+        label: String,
+        delay: Duration,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl BotAgent for DelayedBot {
+        fn model_label(&self) -> String {
+            self.label.clone()
+        }
+        fn decide<'a>(
+            &'a self,
+            _ctx: BotTurnContext,
+            _compute: &'a ComputePool,
+        ) -> BoxFuture<'a, BotDecision> {
+            let delay = self.delay;
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                BotDecision {
+                    action: json!({"type": "pick", "choice": 1}),
+                    chat: None,
+                    fallback_notice: None,
+                    warn_log: None,
+                }
+            })
+        }
+    }
+
+    fn mock_human(conn_id: u64) -> (ClientHandle, mpsc::Receiver<Envelope>) {
+        let (tx, rx) = mpsc::channel(128);
+        let handle = ClientHandle::new(
+            conn_id,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10000 + conn_id as u16),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+        );
+        (handle, rx)
+    }
+
+    fn mock_bot_entry(name: &str) -> BotCatalogEntry {
+        BotCatalogEntry {
+            id: 0,
+            name: name.to_string(),
+            kind: "mock".to_string(),
+            description: "mock bot".to_string(),
+            game: None,
+            model_path: None,
+        }
+    }
+
+    async fn wait_for_event<F>(rx: &mut mpsc::Receiver<Envelope>, timeout: Duration, mut pred: F) -> Value
+    where
+        F: FnMut(&str, &Value) -> bool,
+    {
+        tokio::time::timeout(timeout, async {
+            while let Some(env) = rx.recv().await {
+                if let Envelope::Event { event, data } = env
+                    && pred(&event, &data)
+                {
+                    return data;
+                }
+            }
+            panic!("channel closed before expected event");
+        })
+        .await
+        .expect("timed out waiting for expected room event")
+    }
+
+    #[tokio::test]
+    async fn simultaneous_bots_run_concurrently_without_cancelling_other_actors() {
+        let timeouts = Arc::new(StdMutex::new(Vec::new()));
+        let factory = Arc::new(SimultaneousPickFactory {
+            rounds_total: 2,
+            timeouts_log: timeouts,
+        });
+        let compute = ComputePool::new(2).unwrap();
+        let room = Room::new(1, factory, compute, Some(0));
+
+        let (alice_h, mut alice_rx) = mock_human(1);
+        room.add_spectator("alice".to_string(), alice_h).await.unwrap();
+        room.select_seat("alice", Some(1), false).await.unwrap();
+
+        let fast_calls = Arc::new(AtomicUsize::new(0));
+        let slow_calls = Arc::new(AtomicUsize::new(0));
+        let fast_bot: Arc<dyn BotAgent> = Arc::new(DelayedBot {
+            label: "fast".to_string(),
+            delay: Duration::from_millis(0),
+            calls: fast_calls.clone(),
+        });
+        let slow_bot: Arc<dyn BotAgent> = Arc::new(DelayedBot {
+            label: "slow".to_string(),
+            delay: Duration::from_millis(180),
+            calls: slow_calls.clone(),
+        });
+        let (fast_name, _) = room.add_bot("alice", 1, mock_bot_entry("fast"), fast_bot).await.unwrap();
+        let (slow_name, _) = room.add_bot("alice", 1, mock_bot_entry("slow"), slow_bot).await.unwrap();
+
+        // Readying Alice starts the match with all 3 actors active simultaneously.
+        room.toggle_ready("alice").await.unwrap();
+
+        let r1_state = wait_for_event(&mut alice_rx, Duration::from_secs(2), |ev, d| {
+            ev == "game.state" && d["view"]["round"] == json!(1)
+        })
+        .await;
+        let actors: Vec<String> = r1_state["current_actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(actors, vec!["alice".to_string(), fast_name.clone(), slow_name.clone()]);
+
+        // Alice submits immediately while FastBot and SlowBot are still thinking.
+        room.apply_player_action("alice", json!({"type": "pick", "choice": 1}))
+            .await
+            .unwrap();
+
+        // Wait until both bots finish Round 1 and Round 2 begins.
+        let r2_state = wait_for_event(&mut alice_rx, Duration::from_secs(2), |ev, d| {
+            ev == "game.state" && d["view"]["round"] == json!(2)
+        })
+        .await;
+        assert_eq!(r2_state["current_actors"].as_array().unwrap().len(), 3);
+        // SlowBot must have been invoked once for Round 1 (not cancelled/restarted by Alice or FastBot).
+        assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fast_calls.load(Ordering::SeqCst), 1);
+
+        // Finish Round 2 and confirm match ends cleanly.
+        room.apply_player_action("alice", json!({"type": "pick", "choice": 1}))
+            .await
+            .unwrap();
+        wait_for_event(&mut alice_rx, Duration::from_secs(2), |ev, _| ev == "game.ended").await;
+        assert_eq!(slow_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fast_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_per_actor_timeout_preserves_other_countdown() {
+        let timeouts = Arc::new(StdMutex::new(Vec::new()));
+        let factory = Arc::new(SimultaneousPickFactory {
+            rounds_total: 2,
+            timeouts_log: timeouts.clone(),
+        });
+        let compute = ComputePool::new(1).unwrap();
+        let room = Room::new(2, factory, compute, Some(1));
+
+        let (alice_h, mut alice_rx) = mock_human(1);
+        let (bob_h, _bob_rx) = mock_human(2);
+        room.add_spectator("alice".to_string(), alice_h).await.unwrap();
+        room.add_spectator("bob".to_string(), bob_h).await.unwrap();
+        room.select_seat("alice", Some(1), false).await.unwrap();
+        room.select_seat("bob", Some(2), false).await.unwrap();
+
+        let t_start = Instant::now();
+        room.toggle_ready("alice").await.unwrap();
+        room.toggle_ready("bob").await.unwrap();
+
+        // Alice submits at 400ms; Bob's original 1s timer must NOT be reset.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        room.apply_player_action("alice", json!({"type": "pick", "choice": 1}))
+            .await
+            .unwrap();
+
+        wait_for_event(&mut alice_rx, Duration::from_secs(2), |ev, d| {
+            ev == "game.state" && d["view"]["round"] == json!(2)
+        })
+        .await;
+        let elapsed = t_start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1350),
+            "Bob's 1s timer appears to have been reset by Alice's move (elapsed={elapsed:?})"
+        );
+        assert_eq!(*timeouts.lock().unwrap(), vec!["bob".to_string()]);
+        room.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn simultaneous_delegate_auto_off_cancels_only_self_bot() {
+        let timeouts = Arc::new(StdMutex::new(Vec::new()));
+        let factory = Arc::new(SimultaneousPickFactory {
+            rounds_total: 2,
+            timeouts_log: timeouts,
+        });
+        let compute = ComputePool::new(2).unwrap();
+        let room = Room::new(3, factory, compute, Some(0));
+
+        let (alice_h, mut alice_rx) = mock_human(1);
+        room.add_spectator("alice".to_string(), alice_h).await.unwrap();
+        room.select_seat("alice", Some(1), false).await.unwrap();
+
+        let slow_calls = Arc::new(AtomicUsize::new(0));
+        let slow_bot: Arc<dyn BotAgent> = Arc::new(DelayedBot {
+            label: "slow".to_string(),
+            delay: Duration::from_millis(150),
+            calls: slow_calls.clone(),
+        });
+        room.add_bot("alice", 1, mock_bot_entry("slow"), slow_bot).await.unwrap();
+        room.toggle_ready("alice").await.unwrap();
+
+        // Alice enables slow delegation then disables it before it fires.
+        let alice_auto_calls = Arc::new(AtomicUsize::new(0));
+        let alice_bot: Arc<dyn BotAgent> = Arc::new(DelayedBot {
+            label: "alice_auto".to_string(),
+            delay: Duration::from_millis(300),
+            calls: alice_auto_calls,
+        });
+        room.set_delegate("alice", Some(("alice_auto".to_string(), alice_bot)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        room.set_delegate("alice", None).await.unwrap();
+
+        // SlowBot must still commit undisturbed, leaving only Alice pending in Round 1.
+        let after_bot = wait_for_event(&mut alice_rx, Duration::from_secs(2), |ev, d| {
+            ev == "game.state"
+                && d["view"]["round"] == json!(1)
+                && d["current_actors"] == json!(["alice"])
+        })
+        .await;
+        assert_eq!(after_bot["current_actors"], json!(["alice"]));
+        assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
+
+        // Wait past Alice's aborted delegate window to confirm Alice never auto-acted.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(room.apply_player_action("alice", json!({"type": "pick", "choice": 1})).await.is_ok());
+        room.shutdown().await;
     }
 }
 

@@ -29,6 +29,7 @@ class _MCPGameBridge:
         self.current_room_id: Optional[int] = None
         self.active_game: Optional[str] = None
         self.latest_view: Optional[Dict[str, Any]] = None
+        self.latest_actors: List[str] = []
         self.pending_logs: List[str] = []
         self.match_ended_summary: Optional[str] = None
         self._state_changed = asyncio.Event()
@@ -36,6 +37,7 @@ class _MCPGameBridge:
     def _reset_session(self) -> None:
         self.username = self.current_room_id = self.active_game = None
         self.latest_view = self.match_ended_summary = None
+        self.latest_actors = []
         self.pending_logs.clear()
 
     async def _on_event(self, event: str, data: Dict[str, Any]) -> None:
@@ -50,12 +52,19 @@ class _MCPGameBridge:
             if isinstance(view, dict):
                 self.latest_view = view
                 self.active_game = self.active_game or str(data.get("game") or view.get("game") or "Splendor")
+                raw_actors = data.get("current_actors")
+                if isinstance(raw_actors, list):
+                    self.latest_actors = [str(a) for a in raw_actors]
+                else:
+                    curr = view.get("current_player")
+                    self.latest_actors = [str(curr)] if curr else []
             for ev in data.get("events") or []:
                 if isinstance(ev, dict) and ev.get("message"):
                     self.pending_logs.append(f"* {ev['message']}")
         elif event == "game.ended":
             summary = str((data.get("result") or {}).get("summary", "Match ended."))
             self.match_ended_summary = summary
+            self.latest_actors = []
             self.pending_logs.append(f"[Match Ended] {summary}")
         elif event == "chat.message":
             self.pending_logs.append(f"[{data.get('scope', 'chat')}] {data.get('from', '?')}: {data.get('message', '')}")
@@ -79,14 +88,21 @@ class _MCPGameBridge:
         game_name = self.active_game or str(self.latest_view.get("game", "Splendor"))
         return strip_ansi(RENDERER_REGISTRY.get(game_name).render_board(self.latest_view, self.username))
 
+    def _is_my_turn(self) -> bool:
+        if not self.username or not self.latest_view or self.latest_view.get("is_over"):
+            return False
+        if self.latest_actors:
+            return self.username in self.latest_actors
+        return self.latest_view.get("current_player") == self.username
+
     def _turn_hint(self) -> str:
         if not self.latest_view:
             return "Waiting for match to start."
         if self.latest_view.get("is_over"):
             return self.match_ended_summary or "Match is over."
-        curr = self.latest_view.get("current_player")
-        if curr != self.username:
-            return f"Waiting for {curr}'s turn."
+        if not self._is_my_turn():
+            waiting = ", ".join(self.latest_actors) if self.latest_actors else str(self.latest_view.get("current_player") or "-")
+            return f"Waiting for {waiting}'s turn."
         phase = self.latest_view.get("phase", "MAIN")
         if phase == "DISCARD_GEMS":
             return f"YOUR TURN (DISCARD_GEMS): discard {self.latest_view.get('excess_gems', 1)} token(s), e.g. submit_move('discard r')"
@@ -150,6 +166,7 @@ class _MCPGameBridge:
         room = (await net.request(action, payload))["room"]
         self.current_room_id = int(room["room_id"])
         self.latest_view = self.match_ended_summary = None
+        self.latest_actors = []
 
         if ready:
             room = (await net.request("room.ready"))["room"]
@@ -202,7 +219,7 @@ class _MCPGameBridge:
 
         while self.match_ended_summary is None:
             if self.latest_view is not None and (
-                self.latest_view.get("is_over") or self.latest_view.get("current_player") == self.username
+                self.latest_view.get("is_over") or self._is_my_turn()
             ):
                 break
             remaining = deadline - loop.time()

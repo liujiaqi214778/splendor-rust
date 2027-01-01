@@ -19,6 +19,7 @@ Shared contract between `crates/server`, `crates/client-rs`, and `client-py/`.
 
 ### Key Payloads
 - **Spectators & Seats**: `room.join` / `room.create` enter the spectator area by default (optional `"seat": 1..4 | "auto"`); `room.seat` (`{"seat": 1..4 | null}`) sits, switches seats, or returns to spectators.
+- **Game State**: `game.state` -> `{"room_id", "game", "view", "current_actors": ["<name>", ...], "events": [...], "turn_timeout_sec"}` *(supports both sequential and simultaneous-action games; `view.current_player` remains populated for single-actor compatibility)*.
 - **Bots & Delegation**:
   - `bot.list` -> `{"bots": [{"id": 0, "name": "heuristic", "description": "..."}, ...]}` *(backend infrastructure stays hidden)*
   - `room.bot_add` (`{"target": "<id|name>"}`) · `room.bot_remove` (`{"name": "<optional>"}`)

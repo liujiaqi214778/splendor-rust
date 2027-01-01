@@ -98,6 +98,7 @@ class BoardGameCLI:
         self.active_game: Optional[str] = None
         self.renderer: Optional[GameRenderer] = None
         self.current_view: Optional[Dict[str, Any]] = None
+        self.current_actors: List[str] = []
 
         self._input_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
         self._running = False
@@ -106,15 +107,20 @@ class BoardGameCLI:
     @property
     def prompt(self) -> str:
         if self.active_game and self.current_view is not None:
-            turn = self.current_view.get("current_player")
+            actors = self.current_actors or (
+                [str(self.current_view["current_player"])]
+                if self.current_view.get("current_player")
+                else []
+            )
+            turn_label = ", ".join(actors) if actors else "-"
             is_seated = any(p.get("name") == self.username for p in (self.current_view.get("players") or []))
             if not is_seated:
-                return f"[{self.active_game} | \033[36;1mSPECTATING\033[0m | turn: {turn}] > "
-            if turn == self.username and not self.current_view.get("is_over"):
+                return f"[{self.active_game} | \033[36;1mSPECTATING\033[0m | turn: {turn_label}] > "
+            if self.username in actors and not self.current_view.get("is_over"):
                 phase = self.current_view.get("phase", "MAIN")
                 suffix = f" ({phase})" if phase != "MAIN" else ""
                 return f"[{self.active_game} | \033[32;1mYOUR TURN{suffix}\033[0m] > "
-            return f"[{self.active_game} | turn: {turn}] > "
+            return f"[{self.active_game} | turn: {turn_label}] > "
         if self.current_room is not None:
             rid = self.current_room["room_id"]
             if self.seat is not None:
@@ -435,6 +441,12 @@ class BoardGameCLI:
                 self.active_game = str(data.get("game") or view.get("game") or "Splendor")
                 self.renderer = RENDERER_REGISTRY.get(self.active_game)
             self.current_view = view
+            raw_actors = data.get("current_actors")
+            if isinstance(raw_actors, list):
+                self.current_actors = [str(a) for a in raw_actors]
+            else:
+                curr = view.get("current_player")
+                self.current_actors = [str(curr)] if curr else []
             out = [f"  * {ev['message']}" for ev in (data.get("events") or []) if isinstance(ev, dict) and ev.get("message")]
             out.append(self.renderer.render_board(view, self.username))
             self._emit("\n".join(out))
@@ -443,6 +455,7 @@ class BoardGameCLI:
         elif event == "game.ended":
             summary = (data.get("result") or {}).get("summary", "Match ended.")
             self.active_game = self.renderer = self.current_view = None
+            self.current_actors = []
             self.ready = False
             self._emit(f"\033[33;1m[Match Ended] {summary}\033[0m")
         elif event == "chat.message":
@@ -469,4 +482,5 @@ class BoardGameCLI:
 
     def _clear_room_and_game(self) -> None:
         self.current_room = self.seat = self.active_game = self.renderer = self.current_view = None
+        self.current_actors = []
         self.ready = False

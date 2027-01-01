@@ -80,28 +80,38 @@ struct CliState {
     delegated_model: Option<String>,
     active_game: Option<String>,
     current_view: Option<Value>,
+    current_actors: Vec<String>,
 }
 
 impl CliState {
     fn prompt(&self) -> String {
         if let (Some(game), Some(view)) = (&self.active_game, &self.current_view) {
-            let turn = view["current_player"].as_str().unwrap_or("-");
+            let turn_label = if !self.current_actors.is_empty() {
+                self.current_actors.join(", ")
+            } else {
+                view["current_player"].as_str().unwrap_or("-").to_string()
+            };
+            let is_my_turn = if !self.current_actors.is_empty() {
+                self.current_actors.iter().any(|a| a == &self.username)
+            } else {
+                view["current_player"].as_str() == Some(self.username.as_str())
+            };
             let is_over = view["is_over"].as_bool().unwrap_or(false);
             let is_seated = has_member(&view["players"], &self.username);
             if !is_seated {
-                return format!("[{game} | \x1b[36;1mSPECTATING\x1b[0m | turn: {turn}] > ");
+                return format!("[{game} | \x1b[36;1mSPECTATING\x1b[0m | turn: {turn_label}] > ");
             }
             if !is_over
                 && let Some(model) = &self.delegated_model
             {
-                return format!("[{game} | \x1b[36;1mAUTO: {model}\x1b[0m | turn: {turn}] > ");
+                return format!("[{game} | \x1b[36;1mAUTO: {model}\x1b[0m | turn: {turn_label}] > ");
             }
-            if turn == self.username && !is_over {
+            if is_my_turn && !is_over {
                 let phase = view["phase"].as_str().unwrap_or("MAIN");
                 let suffix = if phase != "MAIN" { format!(" ({phase})") } else { String::new() };
                 return format!("[{game} | \x1b[32;1mYOUR TURN{suffix}\x1b[0m] > ");
             }
-            return format!("[{game} | turn: {turn}] > ");
+            return format!("[{game} | turn: {turn_label}] > ");
         }
         if let Some(room) = &self.current_room {
             let rid = room["room_id"].as_u64().unwrap_or(0);
@@ -139,6 +149,7 @@ impl CliState {
         self.delegated_model = None;
         self.active_game = None;
         self.current_view = None;
+        self.current_actors.clear();
     }
 
     fn emit_async(&self, text: &str, redraw_prompt: bool) {
@@ -306,6 +317,19 @@ fn handle_server_event(state: &mut CliState, event: &str, data: Value) -> bool {
                 state.active_game = Some(g.to_string());
             }
             state.current_view = Some(view.clone());
+            state.current_actors = data["current_actors"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    view["current_player"]
+                        .as_str()
+                        .map(|s| vec![s.to_string()])
+                        .unwrap_or_default()
+                });
 
             let mut out: Vec<String> = data["events"]
                 .as_array()
@@ -331,6 +355,7 @@ fn handle_server_event(state: &mut CliState, event: &str, data: Value) -> bool {
             let summary = data["result"]["summary"].as_str().unwrap_or("Match ended.");
             state.active_game = None;
             state.current_view = None;
+            state.current_actors.clear();
             state.ready = false;
             state.delegated_model = None;
             state.emit_async(&format!("\x1b[33;1m[Match Ended] {summary}\x1b[0m"), true);

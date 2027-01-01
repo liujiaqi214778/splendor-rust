@@ -67,7 +67,7 @@ flowchart TD
 | **Bounded Outbound Queue** | `crates/server/session.rs` | Each TCP connection splits into reader/writer tasks backed by a bounded `mpsc::Sender` (`256` frames) with non-blocking `try_send` and immediate slow-consumer eviction via `Notify`. |
 | **Synchronous Rule Engine** | `crates/engine/base.rs` | `GameMatch::apply_action` is pure and synchronous (µs-level), so room locks are never held across `.await`. |
 | **Bounded `ComputePool`** | `crates/server/compute.rs` | Heavy CPU work (ONNX load + MCTS) runs via `compute.spawn_cpu(...)` with `Semaphore(num_threads)` admission control and cancellation-aware queueing. |
-| **Generation-Guarded Tasks** | `crates/server/room.rs` | Turn timers (`timer_gen`) and bot tasks (`bot_gen`) validate generation numbers on completion, preventing stale actions after timeouts, leaves, or `auto off`. |
+| **Per-Actor Generation-Guarded Tasks** | `crates/server/room.rs` | Independent per-actor turn timers (`timer_tasks`) and bot tasks (`bot_tasks`) validate unique generation IDs on completion, supporting both sequential and simultaneous-action games without cancelling other pending actors or leaking stale moves. |
 
 ---
 
