@@ -365,7 +365,9 @@ fn sequential_halving_phase_visits(
 }
 
 /// Rank surviving root candidates by descending Gumbel + logit + `sigma(completed_q)` score
-/// and prune the bottom half (`next_k = max(len / 2, 1)`).
+/// and prune the bottom half (`next_k = 1` if `len <= 2`, else `ceil(len / 2)`), matching
+/// `sequential_halving_future_min_visits` and `ceil(log2(m))` so non-power-of-two `m` (e.g. `6 -> 3 -> 2 -> 1`)
+/// never drops the final showdown phase.
 fn prune_sequential_halving(
     active: &mut Vec<usize>,
     logits: &[f32],
@@ -378,7 +380,11 @@ fn prune_sequential_halving(
         let sb = gumbel[b] + logits[b] + scale * rescaled_q[b];
         sb.total_cmp(&sa)
     });
-    let next_k = (active.len() / 2).max(1);
+    let next_k = if active.len() <= 2 {
+        1
+    } else {
+        active.len().div_ceil(2)
+    };
     active.truncate(next_k);
 }
 
@@ -1546,5 +1552,65 @@ mod tests {
 
         assert_eq!(a_single, 1, "single-world Gumbel must pick higher-Q action 1");
         assert_eq!(a_multi, 1, "multi-world pooled Gumbel must rescale Q and pick action 1");
+    }
+
+    #[derive(Clone)]
+    struct WideNonTerminalGame {
+        depth: u32,
+    }
+
+    impl NeuralState for WideNonTerminalGame {
+        fn game_name(&self) -> &'static str { "WideNonTerminalGame" }
+        fn obs_dim(&self) -> usize { 1 }
+        fn action_dim(&self) -> usize { 8 }
+        fn num_players(&self) -> usize { 2 }
+        fn current_player_idx(&self) -> usize { (self.depth % 2) as usize }
+        fn is_over(&self) -> bool { self.depth >= 12 }
+        fn encode_obs(&self) -> Vec<f32> { vec![self.depth as f32] }
+        fn legal_mask(&self) -> Vec<bool> { vec![!self.is_over(); 8] }
+        fn step_action(&mut self, _action_id: usize) -> Result<(), RuleError> {
+            self.depth += 1;
+            Ok(())
+        }
+        fn terminal_values(&self) -> Vec<f32> { vec![0.0, 0.0] }
+        fn action_to_json(&self, action_id: usize) -> serde_json::Value {
+            serde_json::json!({ "id": action_id })
+        }
+        fn determinize(&self, _viewer_idx: usize, _rng: &mut dyn rand::RngCore) -> Box<dyn NeuralState> {
+            Box::new(self.clone())
+        }
+        fn clone_state(&self) -> Box<dyn NeuralState> { Box::new(self.clone()) }
+    }
+
+    #[test]
+    fn sequential_halving_non_power_of_two_uses_full_sim_budget() {
+        // Verify `6 -> 3 -> 2 -> 1` halving spends 100% of `num_sims` instead of stopping
+        // prematurely at `3 / 2 = 1` (which previously wasted 17/32 sims per world).
+        let state = WideNonTerminalGame { depth: 0 };
+        let cfg = GumbelConfig {
+            num_sims: 64,
+            max_considered: 6,
+            c_visit: 50.0,
+            c_scale: 0.1,
+            add_gumbel: false,
+            ..GumbelConfig::default()
+        };
+        let mut total_rows = 0usize;
+        let mut rng = StdRng::seed_from_u64(99);
+        let _ = run_determinized_gumbel_mcts(&state, cfg, 2, &mut rng, |_obs, bsz| {
+            total_rows += bsz;
+            (vec![0.0; bsz * 8], vec![0.0; bsz * MAX_SEATS])
+        });
+        // 1 shared root eval + 2 worlds * 32 leaf evals = 65 exact rows.
+        assert_eq!(total_rows, 65, "m=6 with 64 sims across 2 worlds must evaluate all 65 rows");
+
+        // Also check odd `m = 5` (`5 -> 3 -> 2 -> 1`) single-world 24 sims -> 1 + 24 = 25 rows.
+        let cfg5 = GumbelConfig { num_sims: 24, max_considered: 5, ..cfg };
+        let mut rows5 = 0usize;
+        let _ = run_determinized_gumbel_mcts(&state, cfg5, 1, &mut rng, |_obs, bsz| {
+            rows5 += bsz;
+            (vec![0.0; bsz * 8], vec![0.0; bsz * MAX_SEATS])
+        });
+        assert_eq!(rows5, 25, "m=5 with 24 sims must evaluate all 25 rows");
     }
 }
