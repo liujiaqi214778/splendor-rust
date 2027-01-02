@@ -18,6 +18,6 @@
     "vs_strong_avg_rounds": 25.63
   },
   "download_url": "https://huggingface.co/liujiaqi0724/splendor-models/resolve/main/splendor_ppo_4.onnx",
-  "sha256": "5b4e8c3fa344c6ea6158da77f44ee301eac68b597dafa3dcf25a015c1ed37ad7",
-  "size_bytes": 3309668
+  "sha256": "d3cc5fee2b6b12575d61f300f8477c8067ebfeb3b41b4f0184cdba215c0657db",
+  "size_bytes": 3310217
 }

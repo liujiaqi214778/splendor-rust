@@ -26,6 +26,6 @@
     "vs_hmcts_16sim_win_rate": 0.9844
   },
   "download_url": "https://huggingface.co/liujiaqi0724/splendor-models/resolve/main/splendor_az_p2_8m_3h.onnx",
-  "sha256": "43d534ce7371283785931c37fe408a616950d1e8855b45e48ae9f105deaefb13",
-  "size_bytes": 32953496
+  "sha256": "601fd534199179b74c9e6469c4535b066a07f00bd6120e582924152d6307e9a1",
+  "size_bytes": 32954855
 }
