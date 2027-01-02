@@ -21,6 +21,7 @@ futures.workspace = true
 rand.workspace = true
 rayon.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true

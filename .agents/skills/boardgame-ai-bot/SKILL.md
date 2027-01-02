@@ -28,8 +28,8 @@ Follow these principles when developing server bots (`crates/server/bot.rs`), se
 
 ## 3. `OnnxMctsBot` Serving Modes & Model Zoo
 
-- Pure-Rust `tract-onnx` loads `models/<game>/*.onnx` (gitignored locally; downloaded & SHA-256 verified via `python3 models/download.py` from Hugging Face `liujiaqi0724/splendor-models`).
-- **Metadata Convention**: Track sibling metadata alongside weights in `models/<game>/<stem>.meta.json` (includes `game`, `obs_dim`, `description`, `sha256`, `size_bytes`, optional `download_url`, `inference_mode`, `temperature`). `BotCatalog` resolves a model's game from `meta.game` or its parent `<game>` directory via `GameRegistry`.
+- Pure-Rust `tract-onnx` loads ONNX models from `$BOARDGAME_MODELS_DIR` / `~/.cache/boardgame-server/models` (or `--models-dir`). Built-in `models/<game>/*.meta.json` manifests are embedded via `crates/server/build.rs` (`include_str!`, badged `(built-in)`), verified/auto-downloaded at startup unless `--no-auto-models` is set (quarantining corrupt files as `*.corrupt.<ts>` before re-downloading), and managed exclusively by admin commands (`model status|pull|add|rm`, `refresh`). Client `bot.list` is strictly read-only against the in-memory registry.
+- **Metadata Convention**: Track sibling metadata alongside weights in `models/<game>/<stem>.meta.json` (includes `game`, `obs_dim`, `parameters`, `description`, `sha256`, `size_bytes`, optional `download_url`, `inference_mode`, `temperature`). Admin `model add <game> <path|url>` auto-inspects file size, exact initializer parameter count, and I/O dims via `tract-onnx`.
 - **Two Inference Modes** (controlled by `meta.json`):
   1. **Default — 2022 Gumbel AlphaZero MCTS** (`crates/engine/gumbel_mcts.rs::run_determinized_gumbel_mcts`):
      - Used for low-hidden-info / tactical planning games (e.g., Splendor).

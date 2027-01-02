@@ -1,9 +1,10 @@
 //! Game-agnostic Login, Lobby, and Waiting Room views (all `UiScale`-adaptive).
 
 use iced::widget::{
-    Column, Row, Space, button, column, container, horizontal_rule, row, scrollable, text, text_input,
+    Column, Row, Space, button, column, container, horizontal_rule, row, scrollable, stack, text,
+    text_input,
 };
-use iced::{Alignment, Element, Length, Theme};
+use iced::{Alignment, Element, Length, Padding, Theme};
 use serde_json::Value;
 
 use crate::render::format_room_config;
@@ -12,11 +13,12 @@ use super::plugin::LobbyButtonAccent;
 use super::theme::{
     CYAN, CYAN_BG, DANGER, DANGER_BG, GOLD, GOLD_BRIGHT, GOLD_DARK, TEXT_MUTED, TEXT_PRIMARY,
     UiScale, danger_button_style, dark_input_style, emerald_button_style, gold_button_style,
-    header_style, panel_style, pill_style, player_card_style, secondary_button_style,
+    header_style, panel_style, pill_style, player_card_style, popover_card_style,
+    secondary_button_style,
 };
 use super::widgets::{
     font_scale_controls, format_spectators, json_slice, pill, status_pill, view_chat_panel,
-    view_page_shell,
+    view_overlay_backdrop, view_page_shell,
 };
 use super::{App, Message};
 
@@ -293,6 +295,13 @@ impl App {
                             .style(secondary_button_style)
                             .on_press(Message::SelectSeat(None)),
                     );
+                } else if is_bot {
+                    s_row = s_row.push(
+                        button(text("Remove").size(s.font(11.0)))
+                            .padding(s.pad(4.0, 9.0))
+                            .style(danger_button_style)
+                            .on_press(Message::RemoveBotByName(pname.to_string())),
+                    );
                 }
                 container(s_row)
                     .padding(s.pad(8.0, 12.0))
@@ -360,64 +369,9 @@ impl App {
         .width(Length::Fill)
         .style(panel_style);
 
-        let mut bots_col = Column::new().spacing(s.sp(6.0));
-        if self.available_bots.is_empty() {
-            bots_col = bots_col.push(
-                text("Click 'Refresh Bots' to view available server bots.")
-                    .size(s.font(11.5))
-                    .color(TEXT_MUTED),
-            );
-        } else {
-            for b in &self.available_bots {
-                let bid = b["id"].as_u64().unwrap_or(0);
-                let bname = b["name"].as_str().unwrap_or("?");
-                let bdesc = b["description"].as_str().unwrap_or("");
-                bots_col = bots_col.push(
-                    container(
-                        row![
-                            text(format!("#{bid}")).size(s.font(11.5)).color(GOLD),
-                            text(bname).size(s.font(12.5)).color(TEXT_PRIMARY),
-                            text(bdesc).size(s.font(11.5)).color(TEXT_MUTED),
-                            Space::with_width(Length::Fill),
-                            button(text("+ Add").size(s.font(11.5)))
-                                .padding(s.pad(5.0, 11.0))
-                                .style(emerald_button_style)
-                                .on_press_maybe((pcnt < maxp).then(|| Message::AddBot(bid.to_string()))),
-                        ]
-                        .spacing(s.sp(9.0))
-                        .align_y(Alignment::Center),
-                    )
-                    .padding(s.pad(6.0, 11.0))
-                    .width(Length::Fill)
-                    .style(player_card_style(false, false)),
-                );
-            }
-        }
-
-        let bots_box = container(
-            column![
-                row![
-                    text("SERVER BOTS").size(s.font(12.0)).color(TEXT_MUTED),
-                    Space::with_width(Length::Fill),
-                    button(text("Refresh Bots").size(s.font(11.5)))
-                        .padding(s.pad(5.0, 10.0))
-                        .style(secondary_button_style)
-                        .on_press(Message::FetchBots),
-                    button(text("- Remove Bot").size(s.font(11.5)))
-                        .padding(s.pad(5.0, 10.0))
-                        .style(danger_button_style)
-                        .on_press(Message::RemoveBot),
-                ]
-                .spacing(s.sp(8.0))
-                .align_y(Alignment::Center),
-                scrollable(bots_col).height(Length::Fixed(s.px(130.0).min(190.0))),
-            ]
-            .spacing(s.sp(7.0)),
-        )
-        .padding(s.sp(12.0))
-        .width(Length::Fill)
-        .style(panel_style);
-
+        let has_any_bot = players_arr
+            .iter()
+            .any(|p| p["is_bot"].as_bool().unwrap_or(false));
         let all_bots = !players_arr.is_empty()
             && players_arr.iter().all(|p| p["is_bot"].as_bool().unwrap_or(false));
         type BtnStyle = fn(&Theme, button::Status) -> button::Style;
@@ -446,24 +400,38 @@ impl App {
         .style(btn_style)
         .on_press_maybe(btn_msg);
 
+        let seats_header = row![
+            text(format!("ROOM SEATS 1-{maxp} (Click 'Sit Here' to join a seat)"))
+                .size(s.font(12.0))
+                .color(TEXT_MUTED),
+            Space::with_width(Length::Fill),
+            button(text("+ Add Bot").size(s.font(11.5)))
+                .padding(s.pad(5.0, 12.0))
+                .style(emerald_button_style)
+                .on_press_maybe((pcnt < maxp).then_some(Message::OpenAddBotModal)),
+            button(text("- Remove Bot").size(s.font(11.5)))
+                .padding(s.pad(5.0, 10.0))
+                .style(danger_button_style)
+                .on_press_maybe(has_any_bot.then_some(Message::RemoveBot)),
+        ]
+        .spacing(s.sp(8.0))
+        .align_y(Alignment::Center);
+
         let left_main = column![
             container(
                 column![
-                    text(format!("ROOM SEATS 1-{maxp} (Click 'Sit Here' to join a seat)"))
-                        .size(s.font(12.0))
-                        .color(TEXT_MUTED),
+                    seats_header,
                     scrollable(seat_col).height(Length::Fill),
                     horizontal_rule(1),
                     spectators_row,
                 ]
-                .spacing(s.sp(7.0)),
+                .spacing(s.sp(8.0)),
             )
             .padding(s.sp(12.0))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(panel_style),
             settings_box,
-            bots_box,
             ready_btn,
         ]
         .spacing(s.sp(10.0))
@@ -473,13 +441,109 @@ impl App {
         let right_col = column![view_chat_panel(&self.feed, &self.chat_input, s)]
             .width(Length::FillPortion(3))
             .height(Length::Fill);
-        view_page_shell(
+        let base = view_page_shell(
             header.into(),
             self.status_error.as_deref(),
             row![left_main, right_col].spacing(s.sp(12.0)).height(Length::Fill).into(),
             12.0,
             s,
+        );
+        if self.show_add_bot_modal {
+            stack![
+                base,
+                view_overlay_backdrop(
+                    self.view_add_bot_modal(pcnt, maxp),
+                    Alignment::Center,
+                    Alignment::Center,
+                    Padding::from(24.0),
+                    Message::CloseAddBotModal,
+                ),
+            ]
+            .into()
+        } else {
+            base
+        }
+    }
+
+    fn view_add_bot_modal(&self, pcnt: u64, maxp: u64) -> Element<'_, Message> {
+        let s = self.ui_scale;
+        let header = row![
+            text("ADD SERVER BOT").size(s.font(13.5)).color(GOLD_BRIGHT),
+            Space::with_width(s.sp(10.0)),
+            text(format!("{pcnt}/{maxp} Seats")).size(s.font(12.0)).color(TEXT_MUTED),
+            Space::with_width(Length::Fill),
+            button(text("Refresh").size(s.font(11.5)))
+                .padding(s.pad(4.0, 10.0))
+                .style(secondary_button_style)
+                .on_press(Message::FetchBots),
+            button(text("Close").size(s.font(11.5)))
+                .padding(s.pad(4.0, 10.0))
+                .style(secondary_button_style)
+                .on_press(Message::CloseAddBotModal),
+        ]
+        .spacing(s.sp(8.0))
+        .align_y(Alignment::Center);
+
+        let mut list = Column::new().spacing(s.sp(7.0));
+        if self.loading_bots && self.available_bots.is_empty() {
+            list = list.push(
+                text("Loading server bots...")
+                    .size(s.font(12.5))
+                    .color(TEXT_MUTED),
+            );
+        } else if self.available_bots.is_empty() {
+            list = list.push(
+                text("No bots registered on this server.")
+                    .size(s.font(12.5))
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            for b in &self.available_bots {
+                let bid = b["id"].as_u64().unwrap_or(0);
+                let bname = b["name"].as_str().unwrap_or("?");
+                let bdesc = b["description"].as_str().unwrap_or("");
+                list = list.push(
+                    container(
+                        row![
+                            column![
+                                row![
+                                    text(format!("#{bid}")).size(s.font(11.5)).color(GOLD),
+                                    text(bname).size(s.font(13.0)).color(TEXT_PRIMARY),
+                                ]
+                                .spacing(s.sp(8.0))
+                                .align_y(Alignment::Center),
+                                text(bdesc).size(s.font(11.5)).color(TEXT_MUTED),
+                            ]
+                            .spacing(s.sp(3.0))
+                            .width(Length::Fill),
+                            button(text("+ Add").size(s.font(11.5)))
+                                .padding(s.pad(6.0, 13.0))
+                                .style(emerald_button_style)
+                                .on_press_maybe((pcnt < maxp).then(|| Message::AddBot(bid.to_string()))),
+                        ]
+                        .spacing(s.sp(10.0))
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(s.pad(8.0, 12.0))
+                    .width(Length::Fill)
+                    .style(player_card_style(false, false)),
+                );
+            }
+        }
+
+        container(
+            column![
+                header,
+                horizontal_rule(1),
+                scrollable(list).height(Length::Fill),
+            ]
+            .spacing(s.sp(10.0)),
         )
+        .padding(s.sp(14.0))
+        .width(Length::Fixed(s.px(560.0).min(780.0)))
+        .height(Length::Fixed(s.px(380.0).min(560.0)))
+        .style(popover_card_style)
+        .into()
     }
 }
 

@@ -9,6 +9,7 @@ use std::time::Duration;
 use boardgame_protocol::DEFAULT_PORT;
 use boardgame_server::bot::BotCatalog;
 use boardgame_server::lobby::{DEFAULT_RECONNECT_GRACE_SEC, LobbyManager};
+use boardgame_server::model_zoo::default_models_cache_dir;
 use boardgame_server::tls::load_tls_acceptor;
 use boardgame_server::{
     ComputePool, GameServer, ServerSecurityConfig, default_thread_partition,
@@ -57,13 +58,19 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     ollama_timeout: u64,
 
-    /// Directory containing local dedicated `.onnx` neural bot models
-    #[arg(long, default_value = "models")]
-    models_dir: String,
+    /// Cache directory for built-in and custom `.onnx` neural bot models
+    /// (defaults to $BOARDGAME_MODELS_DIR or ~/.cache/boardgame-server/models)
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
 
     /// Determinized MCTS simulations per move for local ONNX bots (0 = pure neural policy)
     #[arg(long, default_value_t = 64)]
     mcts_sims: usize,
+
+    /// Disable automatic startup loading/downloading of built-in ONNX models and startup Ollama probing
+    /// (manage models strictly via admin `model` / `ollama` / `refresh` commands)
+    #[arg(long, alias = "no-auto-load-model", default_value_t = false)]
+    no_auto_models: bool,
 
     /// Path to PEM certificate chain to enable TLS (requires --tls-key)
     #[arg(long)]
@@ -125,9 +132,10 @@ async fn async_main(
     info!(
         "Thread partition ({total_cpus} logical cores): {io_threads} Tokio IO worker(s) + {cpu_threads} Rayon CPU worker(s)"
     );
+    let models_dir = args.models_dir.unwrap_or_else(default_models_cache_dir);
     let compute = ComputePool::new(cpu_threads)?;
     let bot_catalog = BotCatalog::new(args.ollama_url, Duration::from_secs(args.ollama_timeout))
-        .with_models_dir(args.models_dir, args.mcts_sims);
+        .with_models_dir(models_dir, args.mcts_sims);
     let splendor_rooms = args.rooms.div_ceil(2);
     let holdem_rooms = args.rooms - splendor_rooms;
     let lobby = LobbyManager::new_with_initial_rooms(
@@ -161,10 +169,12 @@ async fn async_main(
     }
     let server = Arc::new(game_server);
 
-    // Warm bot discovery cache once on startup (off-thread, non-blocking to TCP bind)
-    let warm_catalog = server.lobby.bot_catalog().clone();
+    // Background startup model sync (non-blocking to TCP bind):
+    // verifies/downloads embedded built-in ONNX cache + probes Ollama once unless `--no-auto-models` is set.
+    let auto_models = !args.no_auto_models;
+    let startup_catalog = server.lobby.bot_catalog().clone();
     tokio::spawn(async move {
-        let _ = warm_catalog.list_available().await;
+        startup_catalog.sync_startup(auto_models).await;
     });
 
     let addr = format!("{}:{}", args.host, args.port);

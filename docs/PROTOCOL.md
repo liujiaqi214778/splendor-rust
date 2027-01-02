@@ -5,7 +5,7 @@ Shared contract between `crates/server` and `crates/client-rs` (CLI, `iced` GUI,
 ![Wire Protocol v2.0 Frame](assets/protocol_frame.svg)
 
 ## 1. Transport & Framing
-- **Transport**: Plaintext TCP (default port `26104`) or optional **TLS 1.2/1.3** (`tokio-rustls`, enabled via `--tls-cert` / `--tls-key` on server and `--tls` / `--tls-ca` on client).
+- **Transport**: Plaintext TCP (default port `26104`) or optional **TLS 1.2/1.3** (`tokio-rustls`, enabled via `--tls-cert` / `--tls-key` on server and `--tls` / `--tls-ca` on client; see **[TLS.md](TLS.md)**).
 - **Frame**: `[4-byte big-endian u32 length (!I)] + [UTF-8 JSON payload]`, max `1 MiB`.
 - **Connection Guard**:
   - Global connection cap & unauthenticated connection cap (`Semaphore`).

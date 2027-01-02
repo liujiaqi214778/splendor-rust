@@ -87,7 +87,7 @@ The engine exposes three small traits:
 
 ![Bot Pipeline](assets/bot_pipeline.svg)
 
-- **`BotCatalog`** warms up once on startup (offloaded directory scan + Ollama `GET /api/tags`) and refreshes explicitly via admin commands (`refresh [force]`, `report b`, or post-`ollama pull/rm`). ONNX weights load once per file via single-flight `OnceCell` on `ComputePool` and are shared across all rooms via `Arc<OnnxMctsBot>`, with file-fingerprint invalidation on refresh. Client-facing `bot.list` returns only `{id, name, description}` — backend status is admin-only (`report b`).
+- **`BotCatalog` & Embedded Model Zoo (`crates/server/bot.rs`, `model_zoo.rs`, `build.rs`)**: All tracked `models/<game>/*.meta.json` manifests are embedded at compile time via `include_str!` (badged `(built-in)`). Unless `--no-auto-models` is set, startup asynchronously verifies cached built-in `.onnx` weights in `$BOARDGAME_MODELS_DIR` / `~/.cache/boardgame-server/models` (quarantining hash-mismatched files to `*.corrupt.<ts>` and re-downloading atomically via `HF_ENDPOINT`), loads persisted custom models, and probes Ollama once. Client `bot.list` calls are strictly **read-only memory snapshots** (zero disk/network I/O); only the server admin can add (`model add`), pull (`model pull`), remove (`model rm`), or refresh models. ONNX weights load once per file via single-flight `OnceCell` on `ComputePool` and are shared across all rooms via `Arc<OnnxMctsBot>`.
 - **`HeuristicBot`**: Uses `GameMatch::heuristic_pick`. Serves as `id=0` (zero-IO fast path) and universal error fallback.
 - **`OnnxMctsBot`**: Dynamically reads `[1, obs_dim]` / `[1, action_dim]` from the ONNX graph via pure-Rust `tract-onnx`, checks `NeuralState` compatibility, and runs either `gumbel_mcts::run_determinized_gumbel_mcts` (default, e.g. Splendor) or direct temperature-softmax `"policy_sample"` (e.g. Hold'em R-NaD) on `ComputePool`.
 - **`OllamaBot`**: Sends compact `board_summary`, last 6 events, numbered `legal_actions`, and a 1-sentence rolling `last_plan` memo with JSON Schema `format` (`{thought, plan, choice, chat}`). Retries once on out-of-range `choice`, then falls back to `HeuristicBot`.
@@ -108,7 +108,8 @@ The engine exposes three small traits:
 ## 6. Admin Console (`crates/server/lib.rs`)
 
 Available interactively on the server TTY:
-- `report [-h | p | b | r | a]` — players, bots (live ONNX + Ollama status), rooms, or full summary (including `ComputePool` active/queued jobs)
-- `refresh [force]` — re-scan `models/<game>/*.onnx` (evicting changed/deleted weights, or all cached plans with `force`) and re-probe Ollama `/api/tags`
-- `ollama <args...>` — forwards non-interactive CLI commands (`list`, `ps`, `pull`, `rm`, `show`) with `OLLAMA_HOST` bound to `--ollama-url` (auto-refreshes catalog after `pull`/`rm`)
+- `report [-h | p | b | r | a]` — players, bots (active list + ONNX cache status/warnings + Ollama status), rooms, or full summary (including `ComputePool` active/queued jobs)
+- `model <status | pull [all|<name>] [--force] | add --meta <path> | add <game> <path|url> [opts] [desc] | rm <name>>` — inspect, download, register (auto-detecting params/size/dims), or remove ONNX models
+- `refresh [force]` — re-verify cached ONNX files (evicting changed/corrupt entries, or all cached plans with `force`) and re-probe Ollama `/api/tags`
+- `ollama <args...>` — forwards non-interactive CLI commands (`list`, `ps`, `pull`, `rm`, `show`) with `OLLAMA_HOST` bound to `--ollama-url` (auto-refreshes Ollama list after `pull`/`rm`)
 - `lock` / `unlock` / `kick <user...>` / `kickall` / `quit`

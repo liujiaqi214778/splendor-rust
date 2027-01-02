@@ -66,6 +66,8 @@ struct App {
     delegated_model: Option<String>,
     config_inputs: BTreeMap<String, String>,
     available_bots: Vec<Value>,
+    show_add_bot_modal: bool,
+    loading_bots: bool,
     // Active Game (dynamically instantiated via GameGuiRegistry)
     registry: GameGuiRegistry,
     active_game: Option<String>,
@@ -109,10 +111,13 @@ enum Message {
     ApplyRoomConfig,
     ConfigUpdated(Result<Value, String>),
     FetchBots,
+    OpenAddBotModal,
+    CloseAddBotModal,
     BotsLoaded(Result<Value, String>),
     AddBot(String),
     BotAdded(Result<Value, String>),
     RemoveBot,
+    RemoveBotByName(String),
     BotRemoved(Result<Value, String>),
     // Game plugin dispatch (100% game-agnostic)
     GameUi(GameUiMsg),
@@ -160,6 +165,8 @@ impl App {
             delegated_model: None,
             config_inputs: BTreeMap::new(),
             available_bots: Vec::new(),
+            show_add_bot_modal: false,
+            loading_bots: false,
             registry: default_registry(),
             active_game: None,
             active_gui: None,
@@ -228,6 +235,8 @@ impl App {
         self.ready = false;
         self.delegated_model = None;
         self.available_bots.clear();
+        self.show_add_bot_modal = false;
+        self.loading_bots = false;
         self.feed.clear_room();
         self.reset_game_state();
     }
@@ -428,6 +437,8 @@ impl App {
                     let maxp = room_val["max_players"].as_u64().unwrap_or(4);
                     self.sync_room_state(room_val);
                     self.available_bots.clear();
+                    self.show_add_bot_modal = false;
+                    self.loading_bots = false;
                     self.game_over_summary = None;
                     self.status_error = None;
                     if is_playing {
@@ -444,7 +455,7 @@ impl App {
                             format!("Entered Room #{rid} (spectating — pick an empty seat 1-{maxp} to play)."),
                         );
                     }
-                    self.rpc("bot.list", json!({}), Message::BotsLoaded)
+                    Task::none()
                 }
                 Err(e) => {
                     self.status_error = Some(e);
@@ -496,8 +507,21 @@ impl App {
             Message::ConfigUpdated(res) => self.apply_room_result(res, false, |app, _| {
                 app.feed.push(FeedKind::System, "Updated room settings.");
             }),
-            Message::FetchBots => self.rpc("bot.list", json!({}), Message::BotsLoaded),
+            Message::FetchBots => {
+                self.loading_bots = true;
+                self.rpc("bot.list", json!({}), Message::BotsLoaded)
+            }
+            Message::OpenAddBotModal => {
+                self.show_add_bot_modal = true;
+                self.loading_bots = true;
+                self.rpc("bot.list", json!({}), Message::BotsLoaded)
+            }
+            Message::CloseAddBotModal => {
+                self.show_add_bot_modal = false;
+                Task::none()
+            }
             Message::BotsLoaded(res) => {
+                self.loading_bots = false;
                 match res {
                     Ok(data) => self.available_bots = json_slice(&data["bots"]).to_vec(),
                     Err(e) => self.status_error = Some(e),
@@ -516,6 +540,9 @@ impl App {
                 );
             }),
             Message::RemoveBot => self.rpc("room.bot_remove", json!({}), Message::BotRemoved),
+            Message::RemoveBotByName(name) => {
+                self.rpc("room.bot_remove", json!({ "name": name }), Message::BotRemoved)
+            }
             Message::BotRemoved(res) => self.apply_room_result(res, false, |app, data| {
                 app.feed.push(
                     FeedKind::System,
@@ -636,6 +663,7 @@ impl App {
             "game.started" => {
                 let gname = data["game"].as_str().unwrap_or("Game").to_string();
                 self.turn_timeout_sec = data["turn_timeout_sec"].as_u64().unwrap_or(0);
+                self.show_add_bot_modal = false;
                 self.game_over_summary = None;
                 self.delegated_model = None;
                 self.feed.clear_actions();

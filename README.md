@@ -26,7 +26,7 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 | **[Texas Hold'em Guide](crates/games/holdem/README.md)** ([中文](crates/games/holdem/README.zh-CN.md)) | 2–10P No-Limit Texas Hold'em rules, side pots, and in-game commands |
 | **[Splendor AI (Gumbel AZ)](training/splendor/README.md)** · **[Hold'em AI (R-NaD)](training/holdem/README.md)** | From-scratch Gumbel AlphaZero (`1m`/`3m`/`8m`) & DeepMind R-NaD, ONNX export & benchmarks |
 | **[ADDING_A_GAME.md](docs/ADDING_A_GAME.md)** | Minimal checklist to plug in a new board game (rules + optional ONNX/MCTS) |
-| **[PROTOCOL.md](docs/PROTOCOL.md)** · **[cli-cmd.md](docs/cli-cmd.md)** | Wire protocol v2.0, server flags, admin console, and CLI commands |
+| **[PROTOCOL.md](docs/PROTOCOL.md)** · **[TLS.md](docs/TLS.md)** · **[cli-cmd.md](docs/cli-cmd.md)** | Wire protocol v2.0, TLS certificate setup, server flags, admin console, and CLI commands |
 | **[Ollama Guide](LLM/Ollama/README.md)** · **[MCP Guide](docs/MCP.md)** | Local LLM bots via Ollama and game-agnostic desktop AI agents (`boardgame-client --mcp`) |
 
 ---
@@ -36,15 +36,18 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 ### 1. Start the Server
 
 ```bash
-# Plaintext TCP (local dev)
+# Plaintext TCP (local dev; auto-verifies/caches built-in ONNX models into ~/.cache/boardgame-server/models)
 cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104
 
-# Optional TLS + custom reconnect grace window
+# Skip startup ONNX downloads & Ollama probing (manage models strictly via admin `model` / `ollama` commands)
+cargo run --release -p boardgame-server -- --no-auto-models
+
+# Optional TLS + custom reconnect grace window (see docs/TLS.md)
 cargo run --release -p boardgame-server -- --host 0.0.0.0 --port 26104 \
   --tls-cert cert.pem --tls-key key.pem --reconnect-grace 60
 ```
 
-Auto-discovers built-in `heuristic`, local `models/<game>/*.onnx` neural bots (`splendor_ppo_2`, `splendor_ppo_4`, `splendor_az_*`), and any running local Ollama models.
+Built-in `.meta.json` manifests are embedded directly into `boardgame-server` at compile time. Unless `--no-auto-models` is passed, the server verifies cached built-in ONNX models on startup (quarantining corrupt files and re-downloading missing/corrupt weights, respecting `HF_ENDPOINT` and `--models-dir` / `BOARDGAME_MODELS_DIR`) and probes local Ollama once. Clients' `bot.list` calls are strictly read-only against the in-memory registry; only the server admin can add, pull, refresh, or remove models.
 
 ### 2. Connect a Client (CLI / GUI / MCP)
 
@@ -85,10 +88,9 @@ Pre-trained Splendor ONNX weights are hosted on Hugging Face: **[liujiaqi0724/sp
 | `splendor_ppo_2` / `splendor_ppo_4` | Splendor 2P / 4P · Legacy PPO | 0.82M | 3.2 MB | 73.5% / 72.5% |
 
 ```bash
-# Download & verify all pre-trained models into models/<game>/ (zero extra deps, Python stdlib only):
-python3 models/download.py
-
-# Or list / verify checksums / download specific models or games (set HF_ENDPOINT=https://hf-mirror.com if needed):
+# Built-in models auto-sync into ~/.cache/boardgame-server/models on server startup
+# (set HF_ENDPOINT=https://hf-mirror.com if needed, or manage via admin `model status|pull|add|rm`).
+# You can also pre-download into ./models/<game>/ with the standalone stdlib script:
 python3 models/download.py --list
 python3 models/download.py --verify
 python3 models/download.py splendor_az_p2_8m_3h

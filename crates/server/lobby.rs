@@ -931,8 +931,7 @@ impl LobbyManager {
         };
         let filter = explicit_game.or(room_game);
         self.bot_catalog
-            .list_available_for_game(filter)
-            .await
+            .snapshot_for_game(filter)
             .to_client_json()
     }
 
@@ -1222,15 +1221,16 @@ impl LobbyManager {
         }
 
         if mode == "bot" || mode == "all" {
-            let bot_snap = self.bot_catalog.list_available_fresh().await;
+            let bot_snap = self.bot_catalog.snapshot_for_game(None);
             let mut lines = vec![
                 format!("ONNX Models: {}", bot_snap.format_onnx_admin_status()),
                 format!("Ollama: {}", bot_snap.format_admin_status()),
-                "Available Bots:".to_string(),
+                "Active Server Bots:".to_string(),
             ];
             for b in &bot_snap.bots {
                 lines.push(format!("  {:>2}: {:<22} {}", b.id, b.name, b.description));
             }
+            lines.push(self.bot_catalog.format_model_status());
             sections.push(lines.join("\n"));
         }
 

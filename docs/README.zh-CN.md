@@ -26,7 +26,7 @@
 | **[德州扑克指南](../crates/games/holdem/README.zh-CN.md)**（[English](../crates/games/holdem/README.md)） | 2–10 人无限注德州扑克规则、边池机制与对局命令 |
 | **[璀璨宝石 AI（Gumbel AZ）](../training/splendor/README.md)** · **[德州扑克 AI（R-NaD）](../training/holdem/README.md)** | 从零自博弈 Gumbel AlphaZero 与 DeepMind R-NaD 训练、ONNX 导出与基准测试 |
 | **[ADDING_A_GAME.md](ADDING_A_GAME.md)** | 接入新游戏的极简清单（规则 + 可选 ONNX/MCTS） |
-| **[PROTOCOL.md](PROTOCOL.md)** · **[cli-cmd.md](cli-cmd.md)** | v2.0 通信协议、服务端参数、管理员控制台与客户端命令 |
+| **[PROTOCOL.md](PROTOCOL.md)** · **[TLS.md](TLS.md)** · **[cli-cmd.md](cli-cmd.md)** | v2.0 通信协议、TLS 证书配置、服务端参数、管理员控制台与客户端命令 |
 | **[Ollama 指南](../LLM/Ollama/README.md)** · **[MCP 指南](MCP.md)** | 本地 Ollama 大模型 Bot 与游戏无关的 Rust MCP 服务（`boardgame-client --mcp`） |
 
 ---
@@ -44,10 +44,9 @@
 | `splendor_ppo_2` / `splendor_ppo_4` | 璀璨宝石 2P / 4P · 旧版 PPO | 0.82M | 3.2 MB | 73.5% / 72.5% |
 
 ```bash
-# 一键下载全部模型到 models/（纯 Python 标准库，零额外依赖）：
-python3 models/download.py
-
-# 查看清单或只下载指定模型（国内可加 HF_ENDPOINT=https://hf-mirror.com 加速）：
+# 服务端启动时会自动校验/下载内置 ONNX 模型到 ~/.cache/boardgame-server/models
+# （国内可设 HF_ENDPOINT=https://hf-mirror.com，也可用服务端管理员命令 `model status|pull|add|rm` 管理）。
+# 如需在源码目录单独预下载到 ./models/<game>/，仍可使用零依赖脚本：
 python3 models/download.py --list
 python3 models/download.py splendor_az_p2_8m_3h
 ```
@@ -59,15 +58,18 @@ python3 models/download.py splendor_az_p2_8m_3h
 ### 1. 启动服务端
 
 ```bash
-# 明文 TCP（本地开发）
+# 明文 TCP（本地开发；启动时自动校验/下载内置 ONNX 到 ~/.cache/boardgame-server/models 并探测一次 Ollama）
 cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104
 
-# 可选 TLS 加密 + 自定义断线重连宽限（秒）
+# 禁用启动自动拉取/探测（纯由管理员通过 `model` / `ollama` / `refresh` 命令管理）
+cargo run --release -p boardgame-server -- --no-auto-models
+
+# 可选 TLS 加密 + 自定义断线重连宽限（详见 docs/TLS.md）
 cargo run --release -p boardgame-server -- --host 0.0.0.0 --port 26104 \
   --tls-cert cert.pem --tls-key key.pem --reconnect-grace 60
 ```
 
-启动时自动发现内置 `heuristic`、`models/<game>/*.onnx` 本地神经网络模型（`splendor_ppo_2`、`splendor_ppo_4`、`splendor_az_*`）及运行中的本地 Ollama 模型。
+所有官方 `models/<game>/*.meta.json` 已在编译期静态嵌入服务端二进制并标记 `(built-in)`；启动时后台检查缓存 SHA-256（损坏自动改名隔离并重下，失败记入管理员告警）。客户端 `bot.list` 严格只读内存列表，不触发磁盘扫描或 Ollama 探测。
 
 ### 2. 启动客户端（CLI / GUI / MCP）
 

@@ -3,6 +3,7 @@
 pub mod bot;
 pub mod compute;
 pub mod lobby;
+pub mod model_zoo;
 pub mod room;
 pub mod session;
 pub mod tls;
@@ -239,19 +240,20 @@ impl GameServer {
     }
 
     pub async fn execute_admin_command(&self, raw_line: &str) -> String {
-        let parts: Vec<&str> = raw_line.split_whitespace().collect();
-        if parts.is_empty() {
+        let owned = split_admin_args(raw_line);
+        if owned.is_empty() {
             return String::new();
         }
-        let cmd = parts[0].to_lowercase();
-        let args = &parts[1..];
+        let cmd = owned[0].to_lowercase();
+        let args: Vec<&str> = owned[1..].iter().map(String::as_str).collect();
 
         match cmd.as_str() {
             "help" => {
-                "Admin commands: report [-h|p|b|r|a] | refresh [force] | ollama <args...> | lock | unlock | kick <user...> | kickall | quit"
+                "Admin commands: report [-h|p|b|r|a] | model <status|pull|add|rm> | refresh [force] | ollama <args...> | lock | unlock | kick <user...> | kickall | quit"
                     .to_string()
             }
             "report" => self.lobby.format_report(args.first().copied()).await,
+            "model" | "models" => self.run_admin_model(&args).await,
             "refresh" | "reload" => {
                 let force = args
                     .first()
@@ -264,7 +266,7 @@ impl GameServer {
                     snap.format_admin_status()
                 )
             }
-            "ollama" => self.run_admin_ollama(args).await,
+            "ollama" => self.run_admin_ollama(&args).await,
             "lock" => {
                 self.lobby.set_locked(true).await;
                 "Server locked (new logins rejected).".to_string()
@@ -303,6 +305,121 @@ impl GameServer {
         }
     }
 
+    async fn run_admin_model(&self, args: &[&str]) -> String {
+        const MODEL_HELP: &str = "Usage: model <subcommand>\n  \
+            model status | list                                      Show built-in & custom ONNX model status, checksums, and warnings\n  \
+            model pull [all|<name>] [--force]                        Download/verify built-in ONNX model(s) into cache\n  \
+            model add --meta <path/to/foo.meta.json>                 Add ONNX model from a .meta.json manifest\n  \
+            model add <game> <onnx_path_or_url> [--name <n>] [--mode mcts|policy_sample] [--temp <t>] [description...]\n                                                                     Add ONNX model directly (auto-detects size, params & dims)\n  \
+            model rm <name>                                          Remove an ONNX model from active server bots";
+
+        let Some(sub) = args.first().map(|s| s.to_lowercase()) else {
+            return MODEL_HELP.to_string();
+        };
+        let rest = &args[1..];
+        let catalog = self.lobby.bot_catalog();
+
+        match sub.as_str() {
+            "-h" | "--help" | "help" => MODEL_HELP.to_string(),
+            "status" | "list" | "ls" => catalog.format_model_status(),
+            "pull" | "download" => {
+                let mut target: Option<&str> = None;
+                let mut force = false;
+                for &tok in rest {
+                    if matches!(tok, "--force" | "-f") {
+                        force = true;
+                    } else if target.is_none() {
+                        target = Some(tok);
+                    }
+                }
+                match catalog.pull_builtin_models(target, force).await {
+                    Ok(out) => out,
+                    Err(err) => format!("Error: {err}"),
+                }
+            }
+            "add" => {
+                if rest.is_empty() || matches!(rest[0], "-h" | "--help") {
+                    return MODEL_HELP.to_string();
+                }
+                if matches!(rest[0], "--meta" | "-m") {
+                    let Some(&meta_path) = rest.get(1) else {
+                        return "Usage: model add --meta <path/to/foo.meta.json>".to_string();
+                    };
+                    return match catalog.add_onnx_from_meta(std::path::Path::new(meta_path)).await {
+                        Ok(out) => out,
+                        Err(err) => format!("Error: {err}"),
+                    };
+                }
+                if rest.len() == 1 && rest[0].ends_with(".meta.json") {
+                    return match catalog.add_onnx_from_meta(std::path::Path::new(rest[0])).await {
+                        Ok(out) => out,
+                        Err(err) => format!("Error: {err}"),
+                    };
+                }
+                if rest.len() < 2 {
+                    return "Usage: model add <game> <onnx_path_or_url> [--name <n>] [--mode mcts|policy_sample] [--temp <t>] [description...]".to_string();
+                }
+                let game = rest[0];
+                let source = rest[1];
+                let mut custom_name: Option<&str> = None;
+                let mut mode: Option<&str> = None;
+                let mut temp: Option<f32> = None;
+                let mut desc_parts: Vec<&str> = Vec::new();
+                let mut i = 2usize;
+                while i < rest.len() {
+                    match rest[i] {
+                        "--name" | "-n" => {
+                            let Some(&val) = rest.get(i + 1) else {
+                                return "Error: --name requires a value".to_string();
+                            };
+                            custom_name = Some(val);
+                            i += 2;
+                        }
+                        "--mode" => {
+                            let Some(&val) = rest.get(i + 1) else {
+                                return "Error: --mode requires a value (mcts | policy_sample)".to_string();
+                            };
+                            mode = Some(val);
+                            i += 2;
+                        }
+                        "--temp" | "--temperature" => {
+                            let Some(&val) = rest.get(i + 1) else {
+                                return "Error: --temp requires a float value".to_string();
+                            };
+                            match val.parse::<f32>() {
+                                Ok(t) => temp = Some(t),
+                                Err(_) => return format!("Error: invalid --temp '{val}'"),
+                            }
+                            i += 2;
+                        }
+                        other => {
+                            desc_parts.push(other);
+                            i += 1;
+                        }
+                    }
+                }
+                let desc = (!desc_parts.is_empty()).then(|| desc_parts.join(" "));
+                match catalog
+                    .add_onnx_direct(game, source, custom_name, mode, temp, desc.as_deref())
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(err) => format!("Error: {err}"),
+                }
+            }
+            "rm" | "remove" | "del" => {
+                let Some(&target) = rest.first() else {
+                    return "Usage: model rm <model_name>".to_string();
+                };
+                match catalog.remove_onnx(target) {
+                    Ok(out) => out,
+                    Err(err) => format!("Error: {err}"),
+                }
+            }
+            _ => format!("Unknown model subcommand '{sub}'.\n{MODEL_HELP}"),
+        }
+    }
+
     async fn run_admin_ollama(&self, args: &[&str]) -> String {
         if args.is_empty() {
             return "Usage: ollama <list|ps|show <model>|pull <model>|rm <model>|--version>".to_string();
@@ -323,7 +440,7 @@ impl GameServer {
         if matches!(sub.as_str(), "pull" | "rm" | "cp" | "create")
             && output.as_ref().is_ok_and(|o| o.status.success())
         {
-            let _ = self.lobby.bot_catalog().refresh(false).await;
+            let _ = self.lobby.bot_catalog().refresh_ollama().await;
         }
 
         match output {
@@ -505,4 +622,32 @@ async fn handle_connection_stream<S>(
     {
         writer_task.abort();
     }
+}
+
+/// Split an admin console line respecting single and double quotes (e.g. `model add Splendor /a.onnx "My bot"`).
+fn split_admin_args(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }

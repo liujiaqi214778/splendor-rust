@@ -209,6 +209,7 @@ async fn test_bot_catalog_mock_ollama_retry_plan_memo_and_cleanup() {
     )
     .with_models_dir("__nonexistent_test_models_dir__", 0);
     let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+    let _ = lobby.bot_catalog().refresh(false).await;
     let server = Arc::new(GameServer::new(lobby.clone()));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -482,6 +483,7 @@ async fn test_onnx_mcts_bot_discovery_and_live_match() {
     )
     .with_models_dir(&models_dir, 16);
     let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+    let _ = lobby.bot_catalog().refresh(false).await;
     let server = Arc::new(GameServer::new(lobby.clone()));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -502,7 +504,7 @@ async fn test_onnx_mcts_bot_discovery_and_live_match() {
         .unwrap();
     let _ = alice.recv().await.unwrap().unwrap();
 
-    // 1. bot.list discovers local ONNX model alongside heuristic
+    // 1. bot.list returns server-registered built-in ONNX model with `(built-in)` marker
     alice
         .send(&Envelope::request_with_id("bl", "bot.list", json!({})))
         .await
@@ -510,7 +512,17 @@ async fn test_onnx_mcts_bot_discovery_and_live_match() {
     if let Envelope::Response { ok, data, .. } = alice.recv().await.unwrap().unwrap() {
         assert!(ok);
         let bots = data["bots"].as_array().unwrap();
-        assert!(bots.iter().any(|b| b["name"] == json!(target_model)));
+        let entry = bots
+            .iter()
+            .find(|b| b["name"] == json!(target_model))
+            .expect("built-in ONNX model should be listed");
+        assert!(
+            entry["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("(built-in)"),
+            "built-in model description must contain '(built-in)': {entry}"
+        );
     } else {
         panic!("Expected bot.list response");
     }
@@ -925,6 +937,7 @@ async fn test_holdem_room_create_alias_and_six_bot_exhibition() {
         compute,
         catalog,
     );
+    let _ = lobby.bot_catalog().refresh(false).await;
     let snap0 = lobby.lobby_snapshot().await;
     assert_eq!(snap0["rooms"][0]["game"], json!("Splendor"));
     assert_eq!(snap0["rooms"][1]["game"], json!("Splendor"));
@@ -1213,12 +1226,9 @@ async fn test_bot_catalog_init_once_refresh_and_onnx_reload() {
         .with_models_dir(&models_dir, 16)
         .with_compute_pool(pool);
 
-    // 1. Heuristic fast-path avoids hitting Ollama /api/tags completely
+    // 1. Heuristic fast-path and read-only list_available NEVER hit Ollama /api/tags
     let (h_entry, _) = catalog.create_bot_for_game("0", Some("Splendor")).await.unwrap();
     assert_eq!(h_entry.name, "heuristic");
-    assert_eq!(tag_hits.load(Ordering::SeqCst), 0);
-
-    // 2. 8 concurrent list_available calls coalesce into 1 single init probe, and subsequent calls reuse cache
     let futs: Vec<_> = (0..8)
         .map(|_| {
             let c = catalog.clone();
@@ -1227,13 +1237,26 @@ async fn test_bot_catalog_init_once_refresh_and_onnx_reload() {
         .collect();
     for f in futs {
         let snap = f.await.unwrap();
-        assert!(snap.ollama_online);
-        assert_eq!(snap.ollama_model_count, 1);
+        assert_eq!(snap.ollama_model_count, 0);
     }
-    let _ = catalog.list_available_for_game(Some("Splendor")).await;
+    assert_eq!(
+        tag_hits.load(Ordering::SeqCst),
+        0,
+        "client bot.list must be strictly read-only and never probe Ollama"
+    );
+
+    // 2. Explicit admin refresh probes Ollama once and verifies ONNX cache; subsequent reads stay zero-IO
+    let snap_after = catalog.refresh(false).await;
+    assert!(snap_after.ollama_online);
+    assert_eq!(snap_after.ollama_model_count, 1);
     assert_eq!(tag_hits.load(Ordering::SeqCst), 1);
 
-    // 3. Explicit admin refresh re-probes Ollama and re-scans ONNX dir
+    let cached_snap = catalog.list_available_for_game(Some("Splendor")).await;
+    assert!(cached_snap.ollama_online);
+    assert_eq!(cached_snap.ollama_model_count, 1);
+    assert_eq!(tag_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Another explicit admin refresh re-probes Ollama and re-verifies ONNX cache
     let fresh = catalog.refresh(false).await;
     assert!(fresh.ollama_online);
     assert_eq!(tag_hits.load(Ordering::SeqCst), 2);
@@ -1718,4 +1741,141 @@ async fn test_server_tls_handshake_and_encrypted_gameplay() {
 
     server.shutdown_handle().notify_waiters();
     srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_builtin_corrupt_quarantine_no_auto_models_and_admin_model_add_rm() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp_cache = std::env::temp_dir().join(format!(
+        "boardgame-cache-admin-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_cache);
+    let sp_cache = tmp_cache.join("splendor");
+    std::fs::create_dir_all(&sp_cache).unwrap();
+
+    // Plant a corrupted built-in ONNX file in cache.
+    let corrupt_path = sp_cache.join("splendor_ppo_2.onnx");
+    std::fs::write(&corrupt_path, b"corrupted-not-valid-onnx").unwrap();
+
+    let pool = ComputePool::new(2).unwrap();
+    let catalog = boardgame_server::bot::BotCatalog::new(
+        "http://127.0.0.1:1",
+        Duration::from_millis(50),
+    )
+    .with_models_dir(&tmp_cache, 16);
+    let lobby = LobbyManager::new(10, 10, 1, "Splendor", None, pool, catalog);
+    let server = Arc::new(GameServer::new(lobby.clone()));
+
+    // 1. `--no-auto-models` (`sync_startup(false)`) does NOT load or quarantine anything.
+    lobby.bot_catalog().sync_startup(false).await;
+    assert_eq!(lobby.bot_catalog().snapshot_for_game(None).onnx_model_count, 0);
+    assert!(corrupt_path.is_file());
+
+    // 2. Admin `refresh` verifies cache -> detects hash mismatch, renames corrupt file, logs warning!
+    let _ = server.execute_admin_command("refresh").await;
+    assert!(
+        !corrupt_path.exists(),
+        "corrupt cached ONNX must be renamed away on hash mismatch"
+    );
+    let quarantined = std::fs::read_dir(&sp_cache)
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("splendor_ppo_2.onnx.corrupt."))
+        });
+    assert!(quarantined, "renamed .corrupt.<ts> file must exist in cache");
+
+    let status_out = server.execute_admin_command("model status").await;
+    assert!(status_out.contains("splendor_ppo_2"), "{status_out}");
+    assert!(status_out.contains("ERROR:"), "{status_out}");
+    assert!(status_out.contains("Recent Model Events & Warnings"), "{status_out}");
+
+    // 3. Admin `model add` (direct local path + HTTP URL + `--meta`) & `model rm` when local ONNX is available.
+    let repo_onnx = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models/splendor/splendor_ppo_2.onnx");
+    if repo_onnx.is_file() {
+        // 3a. Direct local path with optional quoted description -> auto-detects params & file size.
+        let add_cmd = format!(
+            "model add Splendor \"{}\" --name local_custom \"Custom local bot\"",
+            repo_onnx.display()
+        );
+        let add_out = server.execute_admin_command(&add_cmd).await;
+        assert!(add_out.contains("Added ONNX model 'local_custom'"), "{add_out}");
+        assert!(add_out.contains("params"), "{add_out}");
+        assert!(add_out.contains("MB"), "{add_out}");
+        assert!(add_out.contains("obs=541 -> act=72"), "{add_out}");
+
+        let snap = lobby.bot_catalog().snapshot_for_game(Some("Splendor"));
+        assert!(snap.bots.iter().any(|b| b.name == "local_custom"));
+        // Filtered out of TexasHoldem rooms!
+        let hd_snap = lobby.bot_catalog().snapshot_for_game(Some("TexasHoldem"));
+        assert!(!hd_snap.bots.iter().any(|b| b.name == "local_custom"));
+
+        // 3b. Direct HTTP URL download + auto-inspection + `--meta` manifest with SHA-256.
+        let onnx_bytes = Arc::new(std::fs::read(&repo_onnx).unwrap());
+        let onnx_sha = boardgame_server::model_zoo::compute_sha256_hex(&repo_onnx).unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let bytes_c = onnx_bytes.clone();
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let body = bytes_c.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut req_buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let url_cmd = format!("model add Splendor http://{http_addr}/remote_sp.onnx");
+        let url_out = server.execute_admin_command(&url_cmd).await;
+        assert!(url_out.contains("Added ONNX model 'remote_sp'"), "{url_out}");
+        assert!(sp_cache.join("remote_sp.onnx").is_file());
+
+        let meta_path = tmp_cache.join("meta_sp.meta.json");
+        std::fs::write(
+            &meta_path,
+            serde_json::to_string_pretty(&json!({
+                "game": "Splendor",
+                "description": "Manifest test bot",
+                "download_url": format!("http://{http_addr}/meta_sp.onnx"),
+                "sha256": onnx_sha,
+                "size_bytes": onnx_bytes.len(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let meta_cmd = format!("model add --meta \"{}\"", meta_path.display());
+        let meta_out = server.execute_admin_command(&meta_cmd).await;
+        assert!(meta_out.contains("Added ONNX model 'meta_sp'"), "{meta_out}");
+
+        // 3c. Admin `model rm` unregisters cleanly.
+        let rm_out = server.execute_admin_command("model rm local_custom").await;
+        assert!(rm_out.contains("Removed ONNX model 'local_custom'"), "{rm_out}");
+        assert!(
+            !lobby
+                .bot_catalog()
+                .snapshot_for_game(Some("Splendor"))
+                .bots
+                .iter()
+                .any(|b| b.name == "local_custom")
+        );
+
+        http_task.abort();
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_cache);
 }

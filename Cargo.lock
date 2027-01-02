@@ -564,6 +564,7 @@ dependencies = [
  "rayon",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

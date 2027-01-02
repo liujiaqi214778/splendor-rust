@@ -18,8 +18,10 @@ training/*/checkpoints/
 dist/
 build/
 
-# Trained ONNX models (hosted externally; keep local models/ untracked)
+# Trained ONNX models & local TLS certificates/keys
 *.onnx
+*.pem
+*.key
 
 # OS / IDE metadata
 .DS_Store
