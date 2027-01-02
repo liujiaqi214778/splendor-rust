@@ -339,7 +339,7 @@ pub(super) fn view_overlay_backdrop<'a>(
 
 pub(super) fn view_auto_play_strip<'a>(
     delegated_model: Option<&'a str>,
-    available_bots: &'a [Value],
+    bot_count: usize,
     scale: UiScale,
 ) -> Element<'a, Message> {
     let mut auto_row = Row::new().spacing(scale.sp(8.0)).align_y(Alignment::Center);
@@ -352,29 +352,32 @@ pub(super) fn view_auto_play_strip<'a>(
             )
             .push(Space::with_width(Length::Fill))
             .push(
-                button(text("Stop Auto-Play").size(scale.font(11.5)))
+                button(text("Switch Bot").size(scale.font(11.0)))
+                    .padding(scale.pad(5.0, 11.0))
+                    .style(secondary_button_style)
+                    .on_press(Message::OpenAutoPlayModal),
+            )
+            .push(
+                button(text("Stop Auto-Play").size(scale.font(11.0)))
                     .padding(scale.pad(5.0, 12.0))
                     .style(danger_button_style)
                     .on_press(Message::StopDelegate),
             );
     } else {
-        auto_row = auto_row.push(text("Auto-Play (Delegate):").size(scale.font(11.5)).color(TEXT_MUTED));
-        for b in available_bots {
-            let bid = b["id"].as_u64().unwrap_or(0);
-            let bname = b["name"].as_str().unwrap_or("bot");
-            auto_row = auto_row.push(
-                button(text(format!("#{bid} {bname}")).size(scale.font(10.5)))
-                    .padding(scale.pad(4.0, 9.0))
+        let pick_label = if bot_count > 0 {
+            format!("Auto-Play ({bot_count} bots) ▾")
+        } else {
+            "Auto-Play (Choose Bot) ▾".to_string()
+        };
+        auto_row = auto_row
+            .push(text("Auto-Play (Delegate):").size(scale.font(11.5)).color(TEXT_MUTED))
+            .push(
+                button(text(pick_label).size(scale.font(11.0)))
+                    .padding(scale.pad(4.0, 11.0))
                     .style(secondary_button_style)
-                    .on_press(Message::DelegateTo(bid.to_string())),
-            );
-        }
-        auto_row = auto_row.push(Space::with_width(Length::Fill)).push(
-            button(text("Refresh Bots").size(scale.font(10.5)))
-                .padding(scale.pad(4.0, 9.0))
-                .style(secondary_button_style)
-                .on_press(Message::FetchBots),
-        );
+                    .on_press(Message::OpenAutoPlayModal),
+            )
+            .push(Space::with_width(Length::Fill));
     }
     container(auto_row)
         .padding(scale.pad(6.0, 12.0))

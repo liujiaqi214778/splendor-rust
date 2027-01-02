@@ -15,15 +15,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::SinkExt;
-use iced::widget::{container, text};
-use iced::{Element, Length, Size, Subscription, Task, Theme};
+use iced::widget::{container, stack, text};
+use iced::{Alignment, Element, Length, Padding, Size, Subscription, Task, Theme};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::net::{NetworkClient, TlsOptions};
 use plugin::{GameGui, GameGuiRegistry, GameUiEffect, GameUiMsg, GameViewCtx, default_registry};
 use theme::{BG_OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY, UiScale, app_theme};
-use widgets::{FeedKind, FeedStore, json_slice};
+use widgets::{FeedKind, FeedStore, json_slice, view_overlay_backdrop};
 
 type EventRx = Arc<Mutex<Option<mpsc::UnboundedReceiver<(String, Value)>>>>;
 
@@ -67,6 +67,7 @@ struct App {
     config_inputs: BTreeMap<String, String>,
     available_bots: Vec<Value>,
     show_add_bot_modal: bool,
+    show_autoplay_modal: bool,
     loading_bots: bool,
     // Active Game (dynamically instantiated via GameGuiRegistry)
     registry: GameGuiRegistry,
@@ -124,6 +125,8 @@ enum Message {
     ActionResult(Result<Value, String>),
     DelegateTo(String),
     StopDelegate,
+    OpenAutoPlayModal,
+    CloseAutoPlayModal,
     DelegateUpdated(Result<Value, String>),
     ReturnToRoomAfterGame,
     // Chat
@@ -166,6 +169,7 @@ impl App {
             config_inputs: BTreeMap::new(),
             available_bots: Vec::new(),
             show_add_bot_modal: false,
+            show_autoplay_modal: false,
             loading_bots: false,
             registry: default_registry(),
             active_game: None,
@@ -226,6 +230,7 @@ impl App {
         self.active_gui = None;
         self.game_view = None;
         self.game_over_summary = None;
+        self.show_autoplay_modal = false;
         self.feed.clear_actions();
     }
 
@@ -561,12 +566,25 @@ impl App {
                 Task::none()
             }
             Message::DelegateTo(target) => {
+                self.show_autoplay_modal = false;
                 if let Some(gui) = &mut self.active_gui {
                     gui.on_delegate_started();
                 }
                 self.rpc("game.delegate", json!({ "target": target }), Message::DelegateUpdated)
             }
-            Message::StopDelegate => self.rpc("game.delegate", json!({ "off": true }), Message::DelegateUpdated),
+            Message::StopDelegate => {
+                self.show_autoplay_modal = false;
+                self.rpc("game.delegate", json!({ "off": true }), Message::DelegateUpdated)
+            }
+            Message::OpenAutoPlayModal => {
+                self.show_autoplay_modal = true;
+                self.loading_bots = true;
+                self.rpc("bot.list", json!({}), Message::BotsLoaded)
+            }
+            Message::CloseAutoPlayModal => {
+                self.show_autoplay_modal = false;
+                Task::none()
+            }
             Message::DelegateUpdated(res) => self.apply_room_result(res, true, |_, _| {}),
             Message::ReturnToRoomAfterGame => {
                 self.reset_game_state();
@@ -664,6 +682,7 @@ impl App {
                 let gname = data["game"].as_str().unwrap_or("Game").to_string();
                 self.turn_timeout_sec = data["turn_timeout_sec"].as_u64().unwrap_or(0);
                 self.show_add_bot_modal = false;
+                self.show_autoplay_modal = false;
                 self.game_over_summary = None;
                 self.delegated_model = None;
                 self.feed.clear_actions();
@@ -717,6 +736,7 @@ impl App {
                 self.game_over_summary = Some(summary);
                 self.ready = false;
                 self.delegated_model = None;
+                self.show_autoplay_modal = false;
             }
             "chat.message" => {
                 let scope = data["scope"].as_str().unwrap_or("chat");
@@ -775,7 +795,22 @@ impl App {
             .into();
         };
         let ctx = self.build_game_ctx(view);
-        gui.view(ctx)
+        let base = gui.view(ctx);
+        if self.show_autoplay_modal && self.game_over_summary.is_none() {
+            stack![
+                base,
+                view_overlay_backdrop(
+                    self.view_autoplay_modal(),
+                    Alignment::Center,
+                    Alignment::Center,
+                    Padding::from(24.0),
+                    Message::CloseAutoPlayModal,
+                ),
+            ]
+            .into()
+        } else {
+            base
+        }
     }
 }
 

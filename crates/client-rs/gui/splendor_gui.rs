@@ -172,7 +172,7 @@ impl GameGui for SplendorGui {
         if !ctx.is_over && !ctx.is_spectator {
             board_col = board_col.push(view_auto_play_strip(
                 shell.delegated_model,
-                shell.available_bots,
+                shell.available_bots.len(),
                 s,
             ));
         }
@@ -761,8 +761,9 @@ impl SplendorGui {
         .style(status_zone_button_style(is_inspected))
         .on_press(game_msg(SplendorMsg::ToggleInspectPlayer(pname.to_string())));
 
-        let display_name = player_display_name(ctx.shell.room, ctx.shell.username, pname, false);
-        let mut p_col = column![
+        let (display_name, delegate_model) =
+            player_display_name(ctx.shell.room, ctx.shell.username, pname, false);
+        let mut header_col = Column::new().spacing(2).push(
             row![
                 text(display_name).size(s.font(12.0)).color(name_color(is_turn, is_me)),
                 Space::with_width(Length::Fill),
@@ -772,9 +773,13 @@ impl SplendorGui {
                     .color(if tokens >= 10 { DANGER } else { TEXT_MUTED }),
             ]
             .align_y(Alignment::Center),
-            status_zone,
-        ]
-        .spacing(s.sp(5.0));
+        );
+        if let Some(dm) = delegate_model {
+            header_col = header_col.push(
+                text(format!("AUTO: {dm}")).size(s.font(9.5)).color(CYAN),
+            );
+        }
+        let mut p_col = column![header_col, status_zone].spacing(s.sp(5.0));
 
         if main_my_turn && !rsv.is_empty() {
             let mut redeem_row = Row::new().spacing(s.sp(5.0));
@@ -817,19 +822,26 @@ impl SplendorGui {
         let tokens = p["total_tokens"].as_u64().unwrap_or(0);
         let gold = p["gold"].as_u64().unwrap_or(0);
         let rsv = json_slice(&p["reserved"]);
-        let title_name = player_display_name(ctx.shell.room, ctx.shell.username, pname, true);
+        let (title_name, delegate_model) =
+            player_display_name(ctx.shell.room, ctx.shell.username, pname, true);
+
+        let mut title_col = Column::new()
+            .spacing(2)
+            .push(text(title_name).size(s.font(14.0)).color(name_color(is_turn, is_me)));
+        if let Some(dm) = delegate_model {
+            title_col = title_col.push(text(format!("AUTO: {dm}")).size(s.font(10.0)).color(CYAN));
+        }
+        title_col = title_col.push(
+            text(format!(
+                "{score} pt  ·  {pcards} purchased  ·  {tokens}/10 tokens  ·  {}/3 reserved",
+                rsv.len()
+            ))
+            .size(s.font(10.5))
+            .color(TEXT_MUTED),
+        );
 
         let header = row![
-            column![
-                text(title_name).size(s.font(14.0)).color(name_color(is_turn, is_me)),
-                text(format!(
-                    "{score} pt  ·  {pcards} purchased  ·  {tokens}/10 tokens  ·  {}/3 reserved",
-                    rsv.len()
-                ))
-                .size(s.font(10.5))
-                .color(TEXT_MUTED),
-            ]
-            .spacing(2),
+            title_col,
             Space::with_width(Length::Fill),
             button(text("Close").size(s.font(10.5)))
                 .padding(s.pad(4.0, 9.0))
@@ -891,7 +903,7 @@ impl SplendorGui {
         let owned = json_slice(&p["purchased"]);
         let owned_total = if owned.is_empty() { pcards as usize } else { owned.len() };
         let mut owned_sec = Column::new()
-            .spacing(s.sp(5.0))
+            .spacing(s.sp(4.0))
             .push(text(format!("OWNED CARDS ({owned_total})")).size(s.font(10.5)).color(TEXT_MUTED));
         if owned.is_empty() {
             owned_sec = owned_sec.push(
@@ -900,31 +912,31 @@ impl SplendorGui {
                     .color(TEXT_MUTED),
             );
         } else {
-            for pair in owned.chunks(2) {
-                let mut pair_row = Row::new().spacing(s.sp(7.0)).width(Length::Fill);
-                for card in pair {
+            for chunk in owned.chunks(4) {
+                let mut cards_row = Row::new().spacing(s.sp(5.0)).width(Length::Fill);
+                for card in chunk {
                     let bonus = (card["bonus"].as_u64().unwrap_or(0) as usize).min(4);
                     let pts = card["points"].as_u64().unwrap_or(0);
-                    pair_row = pair_row.push(
+                    cards_row = cards_row.push(
                         container(
                             column![
-                                card_top_row(pts, bonus, 16.0, 10.5, 2.0, 6.0, s),
+                                card_top_row(pts, bonus, 12.0, 8.5, 1.0, 4.5, s),
                                 Space::with_height(Length::Fill),
-                                cost_pills(&card["cost"], false, true, 10.0, None, s),
+                                cost_pills(&card["cost"], false, true, 8.5, Some(s.px(14.0)), s),
                             ]
-                            .spacing(s.sp(5.0))
+                            .spacing(s.sp(2.0))
                             .height(Length::Fill),
                         )
-                        .padding(s.pad(6.0, 8.0))
+                        .padding(s.pad(3.5, 5.5))
                         .width(Length::Fill)
-                        .height(Length::Fixed(s.px(74.0)))
+                        .height(Length::Fixed(s.px(44.0)))
                         .style(dev_card_style(bonus, false)),
                     );
                 }
-                if pair.len() == 1 {
-                    pair_row = pair_row.push(Space::with_width(Length::Fill));
+                for _ in chunk.len()..4 {
+                    cards_row = cards_row.push(Space::with_width(Length::Fill));
                 }
-                owned_sec = owned_sec.push(pair_row);
+                owned_sec = owned_sec.push(cards_row);
             }
         }
 
@@ -934,28 +946,37 @@ impl SplendorGui {
         if rsv.is_empty() {
             rsv_sec = rsv_sec.push(text("No reserved cards.").size(s.font(10.5)).color(TEXT_MUTED));
         } else {
-            for (r_idx, rc) in rsv.iter().enumerate() {
+            let rsv_card_h = s.px(if is_me { 84.0 } else { 58.0 });
+            let mut rsv_row = Row::new().spacing(s.sp(6.0)).width(Length::Fill);
+            for (r_idx, rc) in rsv.iter().take(3).enumerate() {
                 let r_num = (r_idx + 1) as u64;
                 if rc["hidden"].as_bool().unwrap_or(false) {
                     let t = rc["tier"].as_u64().unwrap_or(1);
-                    let mw = s.px(21.0);
-                    let mh = s.px(23.0);
-                    rsv_sec = rsv_sec.push(
+                    let mw = s.px(17.0);
+                    let mh = s.px(19.0);
+                    rsv_row = rsv_row.push(
                         container(
-                            row![
-                                container(text("?").size(s.font(10.5)).color(GOLD_BRIGHT))
-                                    .width(Length::Fixed(mw))
-                                    .height(Length::Fixed(mh))
-                                    .center_x(Length::Fixed(mw))
-                                    .center_y(Length::Fixed(mh))
-                                    .style(reserved_mini_card_style(None, false)),
-                                text(format!("R{r_num} · Blind Tier {t} (hidden)")).size(s.font(11.5)).color(TEXT_MUTED),
+                            column![
+                                row![
+                                    text(format!("R{r_num}·T{t}")).size(s.font(9.5)).color(TEXT_MUTED),
+                                    Space::with_width(Length::Fill),
+                                    container(text("?").size(s.font(9.5)).color(GOLD_BRIGHT))
+                                        .width(Length::Fixed(mw))
+                                        .height(Length::Fixed(mh))
+                                        .center_x(Length::Fixed(mw))
+                                        .center_y(Length::Fixed(mh))
+                                        .style(reserved_mini_card_style(None, false)),
+                                ]
+                                .align_y(Alignment::Center),
+                                Space::with_height(Length::Fill),
+                                text("Blind (hidden)").size(s.font(9.5)).color(TEXT_MUTED),
                             ]
-                            .spacing(s.sp(7.0))
-                            .align_y(Alignment::Center),
+                            .spacing(s.sp(3.0))
+                            .height(Length::Fill),
                         )
-                        .padding(s.pad(6.0, 9.0))
+                        .padding(s.pad(5.0, 6.5))
                         .width(Length::Fill)
+                        .height(Length::Fixed(rsv_card_h))
                         .style(reserved_mini_card_style(None, false)),
                     );
                 } else {
@@ -967,40 +988,51 @@ impl SplendorGui {
                         && ctx.phase == "MAIN"
                         && ctx.me.is_some_and(|m| can_afford_card(m, rc));
 
-                    let mut card_row = row![
-                        bonus_badge(b, GEM_CODES[b].to_string(), s.px(21.0), s.px(25.0), s.font(10.0), false),
-                        column![
-                            row![
-                                text(format!("R{r_num} · T{t}")).size(s.font(10.5)).color(TEXT_MUTED),
-                                text(format!("  {pts} pt")).size(s.font(11.5)).color(GOLD_BRIGHT),
-                            ]
-                            .align_y(Alignment::Center),
-                            cost_pills(&rc["cost"], false, true, 10.0, Some(s.px(18.0)), s),
+                    let mut card_col = column![
+                        row![
+                            text(format!("R{r_num}·T{t}")).size(s.font(9.5)).color(TEXT_MUTED),
+                            Space::with_width(s.sp(4.0)),
+                            text(format!("{pts}pt"))
+                                .size(s.font(11.0))
+                                .color(if pts > 0 { GOLD_BRIGHT } else { TEXT_MUTED }),
+                            Space::with_width(Length::Fill),
+                            bonus_badge(b, GEM_CODES[b].to_string(), s.px(16.0), s.px(18.0), s.font(9.0), false),
                         ]
-                        .spacing(3),
-                        Space::with_width(Length::Fill),
+                        .align_y(Alignment::Center),
+                        cost_pills(&rc["cost"], false, true, 9.0, Some(s.px(15.5)), s),
                     ]
-                    .spacing(s.sp(7.0))
-                    .align_y(Alignment::Center);
+                    .spacing(s.sp(4.0))
+                    .height(Length::Fill);
 
                     if is_me {
-                        card_row = card_row.push(
-                            button(text("Redeem").size(s.font(10.5)))
-                                .padding(s.pad(4.0, 9.0))
-                                .style(if can_redeem { emerald_button_style } else { secondary_button_style })
-                                .on_press_maybe(
-                                    can_redeem.then_some(game_msg(SplendorMsg::RedeemReserved(r_num))),
-                                ),
+                        card_col = card_col.push(Space::with_height(Length::Fill)).push(
+                            button(
+                                text("Redeem")
+                                    .size(s.font(9.5))
+                                    .align_x(Horizontal::Center)
+                                    .width(Length::Fill),
+                            )
+                            .padding(s.pad(3.0, 6.0))
+                            .width(Length::Fill)
+                            .style(if can_redeem { emerald_button_style } else { secondary_button_style })
+                            .on_press_maybe(
+                                can_redeem.then_some(game_msg(SplendorMsg::RedeemReserved(r_num))),
+                            ),
                         );
                     }
-                    rsv_sec = rsv_sec.push(
-                        container(card_row)
-                            .padding(s.pad(6.0, 9.0))
+                    rsv_row = rsv_row.push(
+                        container(card_col)
+                            .padding(s.pad(5.0, 6.5))
                             .width(Length::Fill)
+                            .height(Length::Fixed(rsv_card_h))
                             .style(dev_card_style(b, can_redeem)),
                     );
                 }
             }
+            for _ in rsv.len().min(3)..3 {
+                rsv_row = rsv_row.push(Space::with_width(Length::Fill));
+            }
+            rsv_sec = rsv_sec.push(rsv_row);
         }
 
         let scroll_body = scrollable(
@@ -1022,7 +1054,7 @@ impl SplendorGui {
             .spacing(s.sp(9.0)),
         )
         .padding(s.sp(12.0))
-        .width(Length::Fixed(s.px(390.0).min(540.0)))
+        .width(Length::Fixed(s.px(440.0).min(580.0)))
         .style(popover_card_style)
         .into()
     }
@@ -1157,32 +1189,36 @@ fn name_color(is_turn: bool, is_me: bool) -> Color {
     if is_turn { GOLD_BRIGHT } else if is_me { CYAN } else { TEXT_PRIMARY }
 }
 
-fn player_display_name(room: Option<&Value>, viewer: &str, pname: &str, dot_sep: bool) -> String {
+fn player_display_name<'a>(
+    room: Option<&'a Value>,
+    viewer: &str,
+    pname: &str,
+    dot_sep: bool,
+) -> (String, Option<&'a str>) {
     let seat = room
         .map(|r| json_slice(&r["players"]))
         .unwrap_or(&[])
         .iter()
         .find(|s| s["name"].as_str() == Some(pname));
     let is_bot = seat.and_then(|s| s["is_bot"].as_bool()).unwrap_or(false);
-    let del = seat.and_then(|s| s["delegate_model"].as_str());
+    let del = (!is_bot)
+        .then(|| seat.and_then(|s| s["delegate_model"].as_str()))
+        .flatten();
     let is_me = pname == viewer;
-    if dot_sep {
-        match (is_me, is_bot, del) {
-            (true, _, Some(dm)) => format!("{pname} (YOU) · AUTO: {dm}"),
-            (true, _, None) => format!("{pname} (YOU)"),
-            (false, true, _) => format!("{pname} · BOT"),
-            (false, false, Some(dm)) => format!("{pname} · AUTO: {dm}"),
-            (false, false, None) => pname.to_string(),
+    let label = if dot_sep {
+        match (is_me, is_bot) {
+            (true, _) => format!("{pname} (YOU)"),
+            (false, true) => format!("{pname} · BOT"),
+            (false, false) => pname.to_string(),
         }
     } else {
-        match (is_me, is_bot, del) {
-            (true, _, Some(dm)) => format!("{pname} (YOU) [AUTO: {dm}]"),
-            (true, _, None) => format!("{pname} (YOU)"),
-            (false, true, _) => format!("{pname} [BOT]"),
-            (false, false, Some(dm)) => format!("{pname} [AUTO: {dm}]"),
-            (false, false, None) => pname.to_string(),
+        match (is_me, is_bot) {
+            (true, _) => format!("{pname} (YOU)"),
+            (false, true) => format!("{pname} [BOT]"),
+            (false, false) => pname.to_string(),
         }
-    }
+    };
+    (label, del)
 }
 
 fn gem_chip<'a>(c: usize, label: String, size: f32, text_size: f32, dimmed: bool) -> Element<'a, Message> {

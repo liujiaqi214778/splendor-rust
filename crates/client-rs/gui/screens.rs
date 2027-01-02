@@ -545,6 +545,102 @@ impl App {
         .style(popover_card_style)
         .into()
     }
+
+    pub(super) fn view_autoplay_modal(&self) -> Element<'_, Message> {
+        let s = self.ui_scale;
+        let mut header = row![
+            text("AUTO-PLAY (DELEGATE)").size(s.font(13.5)).color(GOLD_BRIGHT),
+            Space::with_width(Length::Fill),
+        ]
+        .spacing(s.sp(8.0))
+        .align_y(Alignment::Center);
+
+        if let Some(active) = self.delegated_model.as_deref() {
+            header = header
+                .push(text(format!("Active: {active}")).size(s.font(11.5)).color(CYAN))
+                .push(
+                    button(text("Stop").size(s.font(11.5)))
+                        .padding(s.pad(4.0, 10.0))
+                        .style(danger_button_style)
+                        .on_press(Message::StopDelegate),
+                );
+        }
+        header = header
+            .push(
+                button(text("Refresh").size(s.font(11.5)))
+                    .padding(s.pad(4.0, 10.0))
+                    .style(secondary_button_style)
+                    .on_press(Message::FetchBots),
+            )
+            .push(
+                button(text("Close").size(s.font(11.5)))
+                    .padding(s.pad(4.0, 10.0))
+                    .style(secondary_button_style)
+                    .on_press(Message::CloseAutoPlayModal),
+            );
+
+        let mut list = Column::new().spacing(s.sp(7.0));
+        if self.loading_bots && self.available_bots.is_empty() {
+            list = list.push(
+                text("Loading server bots...")
+                    .size(s.font(12.5))
+                    .color(TEXT_MUTED),
+            );
+        } else if self.available_bots.is_empty() {
+            list = list.push(
+                text("No bots registered on this server.")
+                    .size(s.font(12.5))
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            for b in &self.available_bots {
+                let bid = b["id"].as_u64().unwrap_or(0);
+                let bname = b["name"].as_str().unwrap_or("?");
+                let bdesc = b["description"].as_str().unwrap_or("");
+                let is_active = self.delegated_model.as_deref() == Some(bname);
+                list = list.push(
+                    container(
+                        row![
+                            column![
+                                row![
+                                    text(format!("#{bid}")).size(s.font(11.5)).color(GOLD),
+                                    text(bname).size(s.font(13.0)).color(if is_active { CYAN } else { TEXT_PRIMARY }),
+                                ]
+                                .spacing(s.sp(8.0))
+                                .align_y(Alignment::Center),
+                                text(bdesc).size(s.font(11.5)).color(TEXT_MUTED),
+                            ]
+                            .spacing(s.sp(3.0))
+                            .width(Length::Fill),
+                            button(text(if is_active { "Active" } else { "Delegate" }).size(s.font(11.5)))
+                                .padding(s.pad(6.0, 13.0))
+                                .style(if is_active { secondary_button_style } else { emerald_button_style })
+                                .on_press_maybe((!is_active).then(|| Message::DelegateTo(bid.to_string()))),
+                        ]
+                        .spacing(s.sp(10.0))
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(s.pad(8.0, 12.0))
+                    .width(Length::Fill)
+                    .style(player_card_style(is_active, false)),
+                );
+            }
+        }
+
+        container(
+            column![
+                header,
+                horizontal_rule(1),
+                scrollable(list).height(Length::Fill),
+            ]
+            .spacing(s.sp(10.0)),
+        )
+        .padding(s.sp(14.0))
+        .width(Length::Fixed(s.px(560.0).min(780.0)))
+        .height(Length::Fixed(s.px(380.0).min(560.0)))
+        .style(popover_card_style)
+        .into()
+    }
 }
 
 fn view_lobby_room_card<'a>(r: &'a Value, s: UiScale) -> Element<'a, Message> {
