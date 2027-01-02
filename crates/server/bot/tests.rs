@@ -254,4 +254,113 @@ mod onnx_tests {
         );
         assert!(m.state.is_over);
     }
+
+    #[test]
+    fn test_static_batch_plan_parity_and_bench() {
+        let model_path = if let Ok(raw) = std::env::var("TEST_ONNX_MODEL") {
+            PathBuf::from(raw)
+        } else {
+            let cache_dir = crate::model_zoo::default_models_cache_dir().join("splendor");
+            let candidate = cache_dir.join("splendor_az_p2_3m.onnx");
+            if !candidate.is_file() {
+                return;
+            }
+            candidate
+        };
+        if !model_path.is_file() {
+            return;
+        }
+        let mcts_sims: usize = std::env::var("TEST_MCTS_SIMS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let stem = model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("splendor");
+        let bot = OnnxMctsBot::load(stem, &model_path, mcts_sims)
+            .expect("load ONNX model for static batch plan test");
+        let k = bot.num_determinizations;
+        if k <= 1 {
+            assert!(bot.batch_plan.is_none());
+            return;
+        }
+
+        let players = vec!["A".to_string(), "B".to_string()];
+        let mut obs_flat = Vec::with_capacity(k * bot.obs_dim);
+        for seed in 0..k {
+            let m = SplendorMatch::setup(&players, Some(1000 + seed as u64), &BTreeMap::new()).unwrap();
+            obs_flat.extend_from_slice(&encode_observation(&m.state, m.state.current_idx));
+        }
+
+        let (l_seq, v_seq) =
+            OnnxMctsBot::eval_batch_mode(&bot.plan, None, &obs_flat, k, bot.obs_dim, bot.action_dim, 2, false)
+                .unwrap();
+        let (l_par, v_par) =
+            OnnxMctsBot::eval_batch_mode(&bot.plan, None, &obs_flat, k, bot.obs_dim, bot.action_dim, 2, true)
+                .unwrap();
+        assert_eq!(l_seq, l_par);
+        assert_eq!(v_seq, v_par);
+
+        let Some((cached_k, bp)) = bot.batch_plan.as_ref() else {
+            println!(
+                "[BatchPlan Bench] model={stem} sims={mcts_sims} K={k} (legacy static batch=1 ONNX; graceful fallback to batch=1 plan verified)"
+            );
+            return;
+        };
+        assert_eq!(*cached_k, k);
+
+        let (l_bp, v_bp) = OnnxMctsBot::eval_batch_mode(
+            &bot.plan,
+            Some((k, bp.as_ref())),
+            &obs_flat,
+            k,
+            bot.obs_dim,
+            bot.action_dim,
+            2,
+            false,
+        )
+        .unwrap();
+
+        let max_l_diff = l_seq
+            .iter()
+            .zip(&l_bp)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_v_diff = v_seq
+            .iter()
+            .zip(&v_bp)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_l_diff < 1e-3, "batch_plan logits diverged: max_diff={max_l_diff}");
+        assert!(max_v_diff < 1e-3, "batch_plan values diverged: max_diff={max_v_diff}");
+
+        let iters: usize = std::env::var("BENCH_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5);
+        for _ in 0..2 {
+            let _ = OnnxMctsBot::eval_batch_mode(&bot.plan, Some((k, bp.as_ref())), &obs_flat, k, bot.obs_dim, bot.action_dim, 2, false);
+        }
+        let t_seq = Instant::now();
+        for _ in 0..iters {
+            let _ = OnnxMctsBot::eval_batch_mode(&bot.plan, None, &obs_flat, k, bot.obs_dim, bot.action_dim, 2, false).unwrap();
+        }
+        let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t_par = Instant::now();
+        for _ in 0..iters {
+            let _ = OnnxMctsBot::eval_batch_mode(&bot.plan, None, &obs_flat, k, bot.obs_dim, bot.action_dim, 2, true).unwrap();
+        }
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t_bp = Instant::now();
+        for _ in 0..iters {
+            let _ = OnnxMctsBot::eval_batch_mode(&bot.plan, Some((k, bp.as_ref())), &obs_flat, k, bot.obs_dim, bot.action_dim, 2, false).unwrap();
+        }
+        let bp_ms = t_bp.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        println!(
+            "[BatchPlan Bench] model={stem} sims={mcts_sims} K={k} (max_diff={max_l_diff:.2e}/{max_v_diff:.2e}) | seq(b=1): {seq_ms:.3}ms | par(b=1): {par_ms:.3}ms | static(b={k}): {bp_ms:.3}ms | vs_seq={:.2}x vs_par={:.2}x",
+            seq_ms / bp_ms,
+            par_ms / bp_ms,
+        );
+    }
 }
