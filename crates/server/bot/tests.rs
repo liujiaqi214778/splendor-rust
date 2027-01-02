@@ -1,0 +1,257 @@
+//! Unit and optional ONNX benchmark tests for `bot`.
+
+use std::time::Duration;
+
+use super::{BotAgent, OllamaBot};
+
+#[test]
+fn test_ollama_bot_reset_match_state_clears_last_plan() {
+    let bot = OllamaBot::new(
+        reqwest::Client::new(),
+        "http://127.0.0.1:1".to_string(),
+        "qwen3:8b".to_string(),
+        Duration::from_secs(1),
+    );
+    *bot.last_plan.lock().unwrap() = Some("Focus on blue/white engine".to_string());
+    assert!(bot.last_plan.lock().unwrap().is_some());
+
+    bot.reset_match_state();
+    assert!(bot.last_plan.lock().unwrap().is_none());
+}
+
+#[cfg(feature = "builtin-games")]
+mod onnx_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use boardgame_engine::LeafValue;
+    use boardgame_splendor::SplendorMatch;
+    use boardgame_splendor::ai::{
+        ACTION_DIM, apply_action_id, encode_observation, heuristic_action_id,
+        heuristic_mcts_action_id, legal_action_mask, strong_heuristic_action_id, terminal_values,
+    };
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use serde_json::json;
+
+    use super::super::OnnxMctsBot;
+
+    #[test]
+    fn test_onnx_mcts_bot_loads_and_plays_legal_moves() {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let model_path = if let Ok(raw) = std::env::var("TEST_ONNX_MODEL") {
+            let direct = PathBuf::from(&raw);
+            let resolved = if direct.is_file() { direct } else { workspace_root.join(&raw) };
+            assert!(resolved.is_file(), "TEST_ONNX_MODEL='{raw}' not found");
+            resolved
+        } else {
+            let models_dir = workspace_root.join("models").join("splendor");
+            let mut found = None;
+            if let Ok(entries) = std::fs::read_dir(&models_dir) {
+                let mut onnx_files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+                    })
+                    .collect();
+                onnx_files.sort();
+                found = onnx_files
+                    .iter()
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|s| s.starts_with("splendor_az_p2"))
+                    })
+                    .cloned()
+                    .or_else(|| onnx_files.into_iter().next());
+            }
+            match found {
+                Some(p) => p,
+                None => return,
+            }
+        };
+        if !model_path.is_file() {
+            return;
+        }
+
+        let mcts_sims: usize = std::env::var("TEST_MCTS_SIMS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let model_stem = model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("splendor_ppo");
+        let bot = OnnxMctsBot::load(model_stem, &model_path, mcts_sims)
+            .expect("tract-onnx must load exported Splendor ONNX model cleanly");
+
+        let players = vec!["Neural".to_string(), "Heuristic".to_string()];
+        let mut m = SplendorMatch::setup(&players, Some(2026), &BTreeMap::new()).unwrap();
+
+        let obs = encode_observation(&m.state, m.state.current_idx);
+        let t0 = Instant::now();
+        let (logits, leaf_val) = OnnxMctsBot::eval_single(&bot.plan, &obs, ACTION_DIM).unwrap();
+        let single_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(logits.iter().all(|v| v.is_finite()));
+        match leaf_val {
+            LeafValue::Scalar(v) => assert!(v.is_finite() && (-1.0..=1.0).contains(&v)),
+            LeafValue::PerSeat(vs) => assert!(vs.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))),
+        }
+
+        let mut steps = 0usize;
+        let t_move = Instant::now();
+        let mut neural_moves = 0usize;
+        while !m.state.is_over && steps < 340 {
+            let cur = m.current_player_id().unwrap().to_string();
+            let mask = legal_action_mask(&m.state, m.state.current_idx);
+            let act = if cur == "Neural" {
+                neural_moves += 1;
+                bot.pick_action_id(&m.state)
+            } else {
+                heuristic_action_id(&m.state)
+            };
+            assert!(mask[act], "Chosen action {act} must be legal");
+            apply_action_id(&mut m.state, act).unwrap();
+            steps += 1;
+        }
+        let avg_move_ms = t_move.elapsed().as_secs_f64() * 1000.0 / (neural_moves.max(1) as f64);
+        println!(
+            "[ONNX Test] model={model_stem} (det={}) | single_fwd={single_ms:.3}ms | avg_gumbel({mcts_sims})_move={avg_move_ms:.2}ms | finished in {} rounds (over={})",
+            bot.num_determinizations, m.state.round_num, m.state.is_over
+        );
+        assert!(m.state.is_over);
+
+        if let Ok(bench_str) = std::env::var("BENCH_GAMES")
+            && let Ok(num_games) = bench_str.parse::<usize>()
+        {
+            use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+            let opp = std::env::var("BENCH_OPP").unwrap_or_else(|_| "strong".to_string());
+            let bench_players: usize = std::env::var("BENCH_PLAYERS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2)
+                .clamp(2, 4);
+            let opp_onnx_bot: Option<OnnxMctsBot> = if opp.ends_with(".onnx") {
+                let p = PathBuf::from(&opp);
+                let resolved = if p.is_file() { p } else { workspace_root.join(&opp) };
+                assert!(resolved.is_file(), "BENCH_OPP ONNX '{opp}' not found");
+                let stem = resolved.file_stem().and_then(|s| s.to_str()).unwrap_or("opp_onnx");
+                Some(OnnxMctsBot::load(stem, &resolved, mcts_sims).expect("load BENCH_OPP ONNX"))
+            } else {
+                None
+            };
+
+            let (wins, draws, tot_rounds, win_rounds, next_game) = (
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicUsize::new(0),
+            );
+            let bt0 = Instant::now();
+            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(10);
+
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| loop {
+                        let g = next_game.fetch_add(1, Ordering::Relaxed);
+                        if g >= num_games {
+                            break;
+                        }
+                        // Duplicate Deal: same deal seed across all seat rotations
+                        let deal_seed = 70000 + (g / bench_players) as u64;
+                        let g_players: Vec<String> = (0..bench_players)
+                            .map(|seat| {
+                                if seat == (g % bench_players) {
+                                    "Neural".into()
+                                } else {
+                                    format!("Opp{seat}")
+                                }
+                            })
+                            .collect();
+                        let mut gm = SplendorMatch::setup(&g_players, Some(deal_seed), &BTreeMap::new()).unwrap();
+                        let mut rng = StdRng::seed_from_u64(90000 + g as u64);
+                        let mut gsteps = 0usize;
+                        while !gm.state.is_over && gsteps < 360 {
+                            let cur = gm.current_player_id().unwrap();
+                            let act = if cur == "Neural" {
+                                bot.pick_action_id(&gm.state)
+                            } else if let Some(opp_bot) = &opp_onnx_bot {
+                                opp_bot.pick_action_id(&gm.state)
+                            } else if opp == "heuristic_mcts" {
+                                heuristic_mcts_action_id(&gm.state, 128, &mut rng)
+                            } else if opp == "strong" {
+                                strong_heuristic_action_id(&gm.state)
+                            } else {
+                                heuristic_action_id(&gm.state)
+                            };
+                            apply_action_id(&mut gm.state, act).unwrap();
+                            gsteps += 1;
+                        }
+                        let tv = terminal_values(&gm.state);
+                        let n_idx = gm.player_idx("Neural").unwrap();
+                        if tv[n_idx] > 0.99 {
+                            wins.fetch_add(1, Ordering::Relaxed);
+                            win_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);
+                        } else if tv[n_idx] >= 0.0 {
+                            draws.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tot_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);
+                    });
+                }
+            });
+            let secs = bt0.elapsed().as_secs_f64();
+            let (w, d, r, wr) = (
+                wins.load(Ordering::Relaxed),
+                draws.load(Ordering::Relaxed),
+                tot_rounds.load(Ordering::Relaxed),
+                win_rounds.load(Ordering::Relaxed),
+            );
+            let avg_win_r = if w > 0 { wr as f64 / w as f64 } else { 0.0 };
+            println!(
+                "[Rust ONNX Bench] {bench_players}P ({model_stem} MCTS:{mcts_sims} vs {}x {opp}, {num_games} dup-deal games in {secs:.1}s): win={:.1}% ({w}) | tie_1st={:.1}% ({d}) | avg_rnd={:.1} (win_rnd={avg_win_r:.1}) | equal={:.1}%",
+                bench_players - 1,
+                w as f64 * 100.0 / num_games as f64,
+                d as f64 * 100.0 / num_games as f64,
+                r as f64 / num_games as f64,
+                100.0 / bench_players as f64
+            );
+        }
+    }
+
+    #[test]
+    fn test_holdem_policy_sample_onnx_bot() {
+        let Ok(raw) = std::env::var("TEST_HOLDEM_ONNX_MODEL") else {
+            return;
+        };
+        let path = PathBuf::from(&raw);
+        assert!(path.is_file(), "TEST_HOLDEM_ONNX_MODEL='{raw}' not found");
+        let bot = OnnxMctsBot::load("holdem_test", &path, 64)
+            .expect("tract-onnx must load Hold'em R-NaD ONNX cleanly");
+        assert!(bot.policy_sample, "Hold'em meta.json must trigger policy_sample mode");
+
+        use boardgame_holdem::{
+            HoldemMatch,
+            encoding::{apply_action_id, legal_action_mask},
+        };
+        let players: Vec<String> = (1..=6).map(|i| format!("Seat{i}")).collect();
+        let cfg = BTreeMap::from([("max_hands".to_string(), json!(2))]);
+        let mut m = HoldemMatch::setup(&players, Some(2026), &cfg).unwrap();
+
+        let t0 = Instant::now();
+        let mut decisions = 0usize;
+        while !m.state.is_over && decisions < 300 {
+            let mask = legal_action_mask(&m.state, m.state.current_idx);
+            let act = bot.pick_action_id(&m.state);
+            assert!(mask[act], "Sampled Hold'em action {act} must be legal");
+            apply_action_id(&mut m.state, act).unwrap();
+            decisions += 1;
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (decisions.max(1) as f64);
+        println!(
+            "[Hold'em ONNX Test] 6P policy_sample: {decisions} decisions, avg={avg_ms:.3}ms/move (over={})",
+            m.state.is_over
+        );
+        assert!(m.state.is_over);
+    }
+}

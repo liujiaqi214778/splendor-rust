@@ -17,7 +17,6 @@ Environment overrides:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import math
 import os
@@ -32,14 +31,12 @@ import torch.nn.functional as F
 
 from common.utils import (
     REPO_ROOT,
-    atomic_torch_save,
     atomic_write_text,
     build_rust_engine,
     compute_step_cosine_lr,
     env_float as _env_float,
     env_int as _env_int,
     env_resume as _env_resume,
-    infer_autocast as _infer_autocast,
     train_autocast as _train_autocast,
 )
 from export_onnx import export_to_onnx
@@ -47,12 +44,13 @@ from model import (
     SplendorTransformer,
     default_onnx_filename,
     detect_hardware_profile,
-    get_splendor_spec,
     load_checkpoint,
     resolve_run_dir,
     save_checkpoint,
     select_device,
 )
+from replay_buffer import ReplayBuffer
+from self_play import SelfPlayRunner, SelfPlayStats, mark_cudagraph_step as _mark_cudagraph_step
 
 TRAIN_DIR = Path(__file__).resolve().parent
 DEFAULT_SAVE_EVERY_SEC = 300.0
@@ -131,292 +129,6 @@ TRAIN_PROFILES: dict[str, TrainProfile] = {
 }
 
 
-class ReplayBuffer:
-    """Memory-efficient circular replay buffer with automatic CUDA VRAM residency.
-
-    Storage strategy:
-    - **CUDA with sufficient VRAM** (e.g., 16 GB RTX 5070 Ti; 1.5M samples with `obs` in fp16
-      takes ~2.1 GiB): resides directly in GPU VRAM for zero-H2D on-device sampling.
-    - **Low-VRAM CUDA fallback**: stores `obs` as fp16 in host RAM and gathers into a ping-pong
-      pair of CUDA pinned staging buffers synchronized via `cuda.Event` for true async DMA H2D.
-    - **MPS / CPU**: stores compact host arrays (`obs` in fp16 on MPS, fp32 on CPU) and gathers
-      into reusable staging buffers without per-step temporary allocations.
-
-    Override VRAM residency via env var `REPLAY_ON_GPU=1|0|auto`.
-    """
-
-    _VRAM_HEADROOM_BYTES = int(2.5 * (1024**3))
-
-    def __init__(self, capacity: int, device: torch.device | None = None, spec=None) -> None:
-        spec = spec if spec is not None else get_splendor_spec()
-        self.obs_dim = spec.obs_dim
-        self.action_dim = spec.action_dim
-        self.value_dim = spec.value_dim
-        self.aux_dim = spec.aux_dim
-
-        self.capacity = capacity
-        self.device = device if device is not None else torch.device("cpu")
-        self.ptr = 0
-        self.size = 0
-
-        # Per-sample bytes when `obs` is fp16 (obs_dim*2 + action_dim*1 + (action_dim + value_dim + aux_dim)*4)
-        bytes_per_sample = (
-            self.obs_dim * 2 + self.action_dim * 1 + (self.action_dim + self.value_dim + self.aux_dim) * 4
-        )
-        est_bytes = capacity * bytes_per_sample
-        self.on_device = self._should_reside_on_device(est_bytes)
-
-        if self.on_device:
-            self.obs_t = torch.empty((capacity, self.obs_dim), dtype=torch.float16, device=self.device)
-            self.mask_t = torch.empty((capacity, self.action_dim), dtype=torch.bool, device=self.device)
-            self.pi_t = torch.empty((capacity, self.action_dim), dtype=torch.float32, device=self.device)
-            self.val_t = torch.empty((capacity, self.value_dim), dtype=torch.float32, device=self.device)
-            self.aux_t = torch.empty((capacity, self.aux_dim), dtype=torch.float32, device=self.device)
-            self.storage_tag = f"vram-fp16, {est_bytes / (1024**3):.2f}GB"
-        else:
-            use_fp16_obs = self.device.type != "cpu"
-            self._obs_np_dtype = np.float16 if use_fp16_obs else np.float32
-            self._obs_torch_dtype = torch.float16 if use_fp16_obs else torch.float32
-            self.obs = np.empty((capacity, self.obs_dim), dtype=self._obs_np_dtype)
-            self.mask = np.empty((capacity, self.action_dim), dtype=np.bool_)
-            self.pi = np.empty((capacity, self.action_dim), dtype=np.float32)
-            self.val = np.empty((capacity, self.value_dim), dtype=np.float32)
-            self.aux = np.empty((capacity, self.aux_dim), dtype=np.float32)
-
-            self._use_pinned = self.device.type == "cuda"
-            self._stage_batch_size = 0
-            self._stage_slots: list[dict] = []
-            self._stage_events: list[torch.cuda.Event] | None = None
-            self._stage_cursor = 0
-            if self._use_pinned:
-                self.storage_tag = "host-fp16+pinned"
-            elif use_fp16_obs:
-                self.storage_tag = "host-fp16"
-            else:
-                self.storage_tag = "host-fp32"
-
-    def _should_reside_on_device(self, est_bytes: int) -> bool:
-        if self.device.type != "cuda":
-            return False
-        override = os.environ.get("REPLAY_ON_GPU", "auto").strip().lower()
-        if override in ("0", "false", "no", "off"):
-            return False
-        if override in ("1", "true", "yes", "on"):
-            return True
-        try:
-            free_vram, _total_vram = torch.cuda.mem_get_info(self.device)
-            return free_vram >= est_bytes + self._VRAM_HEADROOM_BYTES
-        except Exception:
-            return False
-
-    def _ensure_host_staging(self, batch_size: int) -> None:
-        if self._stage_batch_size == batch_size and self._stage_slots:
-            return
-        num_slots = 2 if self._use_pinned else 1
-        self._stage_slots = []
-        for _ in range(num_slots):
-            obs_t = torch.empty((batch_size, self.obs_dim), dtype=self._obs_torch_dtype, pin_memory=self._use_pinned)
-            mask_t = torch.empty((batch_size, self.action_dim), dtype=torch.bool, pin_memory=self._use_pinned)
-            pi_t = torch.empty((batch_size, self.action_dim), dtype=torch.float32, pin_memory=self._use_pinned)
-            val_t = torch.empty((batch_size, self.value_dim), dtype=torch.float32, pin_memory=self._use_pinned)
-            aux_t = torch.empty((batch_size, self.aux_dim), dtype=torch.float32, pin_memory=self._use_pinned)
-            self._stage_slots.append({
-                "obs_t": obs_t, "obs_np": obs_t.numpy(),
-                "mask_t": mask_t, "mask_np": mask_t.numpy(),
-                "pi_t": pi_t, "pi_np": pi_t.numpy(),
-                "val_t": val_t, "val_np": val_t.numpy(),
-                "aux_t": aux_t, "aux_np": aux_t.numpy(),
-            })
-        self._stage_events = [torch.cuda.Event() for _ in range(num_slots)] if self._use_pinned else None
-        self._stage_batch_size = batch_size
-        self._stage_cursor = 0
-
-    def push(
-        self,
-        obs: np.ndarray,
-        mask: np.ndarray,
-        pi: np.ndarray,
-        val: np.ndarray,
-        aux: np.ndarray,
-    ) -> None:
-        n = len(obs)
-        if n == 0:
-            return
-        if n >= self.capacity:
-            obs, mask, pi, val, aux = (
-                obs[-self.capacity :],
-                mask[-self.capacity :],
-                pi[-self.capacity :],
-                val[-self.capacity :],
-                aux[-self.capacity :],
-            )
-            n = self.capacity
-
-        end = self.ptr + n
-        if self.on_device:
-            obs_g = torch.from_numpy(obs).half().to(self.device)
-            mask_g = torch.from_numpy(mask).to(self.device)
-            pi_g = torch.from_numpy(pi).to(self.device)
-            val_g = torch.from_numpy(val).to(self.device)
-            aux_g = torch.from_numpy(aux).to(self.device)
-            if end <= self.capacity:
-                sl = slice(self.ptr, end)
-                self.obs_t[sl].copy_(obs_g)
-                self.mask_t[sl].copy_(mask_g)
-                self.pi_t[sl].copy_(pi_g)
-                self.val_t[sl].copy_(val_g)
-                self.aux_t[sl].copy_(aux_g)
-            else:
-                first = self.capacity - self.ptr
-                second = n - first
-                self.obs_t[self.ptr :].copy_(obs_g[:first])
-                self.mask_t[self.ptr :].copy_(mask_g[:first])
-                self.pi_t[self.ptr :].copy_(pi_g[:first])
-                self.val_t[self.ptr :].copy_(val_g[:first])
-                self.aux_t[self.ptr :].copy_(aux_g[:first])
-                self.obs_t[:second].copy_(obs_g[first:])
-                self.mask_t[:second].copy_(mask_g[first:])
-                self.pi_t[:second].copy_(pi_g[first:])
-                self.val_t[:second].copy_(val_g[first:])
-                self.aux_t[:second].copy_(aux_g[first:])
-        else:
-            if end <= self.capacity:
-                sl = slice(self.ptr, end)
-                self.obs[sl] = obs
-                self.mask[sl] = mask
-                self.pi[sl] = pi
-                self.val[sl] = val
-                self.aux[sl] = aux
-            else:
-                first = self.capacity - self.ptr
-                second = n - first
-                self.obs[self.ptr :] = obs[:first]
-                self.mask[self.ptr :] = mask[:first]
-                self.pi[self.ptr :] = pi[:first]
-                self.val[self.ptr :] = val[:first]
-                self.aux[self.ptr :] = aux[:first]
-                self.obs[:second] = obs[first:]
-                self.mask[:second] = mask[first:]
-                self.pi[:second] = pi[first:]
-                self.val[:second] = val[first:]
-                self.aux[:second] = aux[first:]
-
-        self.ptr = (self.ptr + n) % self.capacity
-        self.size = min(self.capacity, self.size + n)
-
-    def sample(
-        self, batch_size: int, rng: np.random.Generator, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self.on_device:
-            idx = torch.randint(0, self.size, (batch_size,), device=self.device)
-            return (
-                self.obs_t[idx].float(),
-                self.mask_t[idx],
-                self.pi_t[idx],
-                self.val_t[idx],
-                self.aux_t[idx],
-            )
-
-        self._ensure_host_staging(batch_size)
-        slot_i = self._stage_cursor
-        if self._stage_events is not None:
-            self._stage_events[slot_i].synchronize()
-        slot = self._stage_slots[slot_i]
-
-        idx = rng.integers(0, self.size, size=batch_size)
-        np.take(self.obs, idx, axis=0, out=slot["obs_np"])
-        np.take(self.mask, idx, axis=0, out=slot["mask_np"])
-        np.take(self.pi, idx, axis=0, out=slot["pi_np"])
-        np.take(self.val, idx, axis=0, out=slot["val_np"])
-        np.take(self.aux, idx, axis=0, out=slot["aux_np"])
-
-        if device.type == "cpu":
-            return (
-                slot["obs_t"].float(),
-                slot["mask_t"],
-                slot["pi_t"],
-                slot["val_t"],
-                slot["aux_t"],
-            )
-
-        nb = self._use_pinned
-        b_obs = slot["obs_t"].to(device, non_blocking=nb).float()
-        b_mask = slot["mask_t"].to(device, non_blocking=nb)
-        b_pi = slot["pi_t"].to(device, non_blocking=nb)
-        b_val = slot["val_t"].to(device, non_blocking=nb)
-        b_aux = slot["aux_t"].to(device, non_blocking=nb)
-        if self._stage_events is not None:
-            self._stage_events[slot_i].record()
-            self._stage_cursor ^= 1
-        return b_obs, b_mask, b_pi, b_val, b_aux
-
-    def _extract_recent_cpu(self, src, count: int, is_torch: bool) -> torch.Tensor:
-        start = (self.ptr - count) % self.capacity
-        if start < self.ptr:
-            chunk = src[start : self.ptr]
-            return chunk.detach().cpu().clone() if is_torch else torch.from_numpy(chunk.copy())
-        if is_torch:
-            parts = [src[start:].detach().cpu()]
-            if self.ptr > 0:
-                parts.append(src[: self.ptr].detach().cpu())
-            return torch.cat(parts, dim=0) if len(parts) > 1 else parts[0].clone()
-        parts = [src[start:]]
-        if self.ptr > 0:
-            parts.append(src[: self.ptr])
-        return torch.from_numpy(np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0].copy())
-
-    def save_snapshot(self, path: str | Path, max_samples: int = 262_144) -> int:
-        """Atomically persist up to `max_samples` most recent transitions in chronological order."""
-        count = min(self.size, max_samples)
-        if count <= 0:
-            return 0
-        if self.on_device:
-            obs_c = self._extract_recent_cpu(self.obs_t, count, is_torch=True).half()
-            mask_c = self._extract_recent_cpu(self.mask_t, count, is_torch=True)
-            pi_c = self._extract_recent_cpu(self.pi_t, count, is_torch=True)
-            val_c = self._extract_recent_cpu(self.val_t, count, is_torch=True)
-            aux_c = self._extract_recent_cpu(self.aux_t, count, is_torch=True)
-        else:
-            obs_c = self._extract_recent_cpu(self.obs, count, is_torch=False).half()
-            mask_c = self._extract_recent_cpu(self.mask, count, is_torch=False)
-            pi_c = self._extract_recent_cpu(self.pi, count, is_torch=False)
-            val_c = self._extract_recent_cpu(self.val, count, is_torch=False)
-            aux_c = self._extract_recent_cpu(self.aux, count, is_torch=False)
-
-        payload = {
-            "dims": (self.obs_dim, self.action_dim, self.value_dim, self.aux_dim),
-            "obs": obs_c,
-            "mask": mask_c,
-            "pi": pi_c,
-            "val": val_c,
-            "aux": aux_c,
-        }
-        atomic_torch_save(payload, path)
-        return count
-
-    def load_snapshot(self, path: str | Path) -> int:
-        """Restore transitions from a saved replay snapshot; returns restored count (0 if incompatible)."""
-        snap_path = Path(path)
-        if not snap_path.is_file():
-            return 0
-        payload = torch.load(snap_path, map_location="cpu", weights_only=True)
-        expected_dims = (self.obs_dim, self.action_dim, self.value_dim, self.aux_dim)
-        if tuple(payload.get("dims", ())) != expected_dims:
-            return 0
-        obs_t = payload["obs"]
-        n = int(obs_t.shape[0])
-        if n <= 0:
-            return 0
-        self.push(
-            obs_t.numpy(),
-            payload["mask"].numpy(),
-            payload["pi"].numpy(),
-            payload["val"].numpy(),
-            payload["aux"].numpy(),
-        )
-        return min(n, self.capacity)
-
-
 def _elo_delta_from_score(score: float, num_players: int) -> float:
     baseline = 1.0 / max(num_players, 2)
     if score >= baseline:
@@ -450,31 +162,12 @@ class TrainState:
 
 
 @dataclass(frozen=True)
-class SelfPlayStats:
-    collected: int
-    games: int
-    rounds: int
-    nn_evals: int
-    oos_val_mse: float
-    elapsed_sec: float
-
-
-@dataclass(frozen=True)
 class TrainStepStats:
     actual_steps: int
     pi_loss: float
     val_loss: float
     aux_loss: float
     entropy: float
-
-
-def _mark_cudagraph_step(use_cuda_compile: bool) -> None:
-    if (
-        use_cuda_compile
-        and hasattr(torch, "compiler")
-        and hasattr(torch.compiler, "cudagraph_mark_step_begin")
-    ):
-        torch.compiler.cudagraph_mark_step_begin()
 
 
 def _update_lr(
@@ -584,230 +277,6 @@ def _compile_models(
                 f"({exc}); using eager mode."
             )
     return model, model, False, "off"
-
-
-class SelfPlayRunner:
-    """Double-buffered Gumbel MCTS self-play runner with zero-copy pinned H2D & fused D2H."""
-
-    def __init__(
-        self,
-        engine_mod,
-        *,
-        num_envs: int,
-        num_players: int,
-        num_sims: int,
-        max_considered: int,
-        seed: int,
-        device: torch.device,
-        spec=None,
-        gumbel_decay_round: int | None = 12,
-        gumbel_late_scale: float = 0.25,
-    ) -> None:
-        spec = spec if spec is not None else engine_mod.SPLENDOR_SPEC
-        self.obs_dim = spec.obs_dim
-        self.action_dim = spec.action_dim
-        self.value_dim = spec.value_dim
-
-        self.num_players = num_players
-        self.device = device
-        self.use_pinned = device.type == "cuda"
-        self.use_dev_buf = device.type != "cpu"
-
-        use_double_buf = num_envs >= 2
-        if use_double_buf:
-            self.pool_envs = max(1, num_envs // 2)
-            total_envs = self.pool_envs * 2
-            self.sp_pools = [
-                engine_mod.GumbelSelfPlayPool(
-                    num_envs=self.pool_envs,
-                    num_players=num_players,
-                    num_sims=num_sims,
-                    max_considered=max_considered,
-                    c_visit=50.0,
-                    c_scale=0.1,
-                    color_augment=True,
-                    seed=seed + p_idx * 100_003,
-                    gumbel_decay_round=gumbel_decay_round,
-                    gumbel_late_scale=gumbel_late_scale,
-                )
-                for p_idx in range(2)
-            ]
-            self.envs_tag = f"{total_envs} (2x{self.pool_envs} double-buf)"
-        else:
-            self.pool_envs = num_envs
-            self.sp_pools = [
-                engine_mod.GumbelSelfPlayPool(
-                    num_envs=num_envs,
-                    num_players=num_players,
-                    num_sims=num_sims,
-                    max_considered=max_considered,
-                    c_visit=50.0,
-                    c_scale=0.1,
-                    color_augment=True,
-                    seed=seed,
-                    gumbel_decay_round=gumbel_decay_round,
-                    gumbel_late_scale=gumbel_late_scale,
-                )
-            ]
-            self.envs_tag = f"{num_envs}"
-
-        # Pre-allocated ping-pong host staging buffers (CUDA pinned RAM; contiguous CPU RAM on MPS/CPU).
-        # Rust writes next-step observations directly into `obs_np_views[i]` (zero extra host copies),
-        # and GPU writes fused `[logits | values]` into `eval_host[i]` in a single D2H transfer.
-        eval_cols = self.action_dim + self.value_dim
-        self.obs_host = [
-            torch.empty((self.pool_envs, self.obs_dim), dtype=torch.float32, pin_memory=self.use_pinned)
-            for _ in self.sp_pools
-        ]
-        self.obs_np_views = [t.numpy() for t in self.obs_host]
-        self.eval_host = [
-            torch.empty((self.pool_envs, eval_cols), dtype=torch.float32, pin_memory=self.use_pinned)
-            for _ in self.sp_pools
-        ]
-        self.eval_np_views = [t.numpy() for t in self.eval_host]
-        self.obs_dev = (
-            torch.empty((self.pool_envs, self.obs_dim), dtype=torch.float32, device=device)
-            if self.use_dev_buf
-            else None
-        )
-        self.eval_dev = (
-            torch.empty((self.pool_envs, eval_cols), dtype=torch.float32, device=device)
-            if self.use_dev_buf
-            else None
-        )
-        self.d2h_events = [torch.cuda.Event() for _ in self.sp_pools] if self.use_pinned else None
-
-        for p_idx, pool in enumerate(self.sp_pools):
-            pool.write_current_obs_into(self.obs_np_views[p_idx])
-
-        self._executor = ThreadPoolExecutor(max_workers=1) if use_double_buf else None
-
-    def __enter__(self) -> "SelfPlayRunner":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def close(self) -> None:
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
-
-    def _step_pool_in_place(self, pool_idx: int):
-        return self.sp_pools[pool_idx].step_packed_into(
-            self.eval_np_views[pool_idx], self.obs_np_views[pool_idx]
-        )
-
-    def _launch_nn_forward_batch(
-        self,
-        pool_idx: int,
-        infer_model: nn.Module,
-        use_cuda_compile: bool,
-    ) -> None:
-        """Zero-copy H2D from pinned `obs_host[pool_idx]` -> GPU forward -> fused single D2H."""
-        if self.obs_dev is not None:
-            self.obs_dev.copy_(self.obs_host[pool_idx], non_blocking=self.use_pinned)
-            obs_t = self.obs_dev
-        else:
-            obs_t = self.obs_host[pool_idx]
-
-        _mark_cudagraph_step(use_cuda_compile)
-        with _infer_autocast(self.device):
-            logits_t, val_t, _ = infer_model(obs_t)
-
-        if self.eval_dev is not None:
-            self.eval_dev[:, : self.action_dim].copy_(logits_t)
-            self.eval_dev[:, self.action_dim :].copy_(val_t)
-            self.eval_host[pool_idx].copy_(self.eval_dev, non_blocking=self.use_pinned)
-            if self.d2h_events is not None:
-                self.d2h_events[pool_idx].record()
-        else:
-            self.eval_host[pool_idx][:, : self.action_dim].copy_(logits_t)
-            self.eval_host[pool_idx][:, self.action_dim :].copy_(val_t)
-
-    def _compute_oos_val_mse(
-        self,
-        model: SplendorTransformer,
-        oos_obs_chunks: list[np.ndarray],
-        oos_val_chunks: list[np.ndarray],
-    ) -> float:
-        if not oos_obs_chunks:
-            return 0.0
-        o_x = torch.from_numpy(np.concatenate(oos_obs_chunks)[:2048]).to(self.device)
-        o_y = torch.from_numpy(np.concatenate(oos_val_chunks)[:2048]).to(self.device)
-        with _infer_autocast(self.device):
-            _, o_pv, _ = model(o_x)
-        return F.mse_loss(o_pv.float()[:, : self.num_players], o_y[:, : self.num_players]).item()
-
-    def collect_iteration(
-        self,
-        model: SplendorTransformer,
-        infer_model: nn.Module,
-        use_cuda_compile: bool,
-        buf: ReplayBuffer,
-        target_samples: int,
-    ) -> SelfPlayStats:
-        """Run batched Gumbel MCTS self-play until at least `target_samples` are pushed to `buf`."""
-        t0 = time.perf_counter()
-        model.eval()
-        collected = 0
-        iter_games = 0
-        iter_rounds = 0
-        iter_nn_evals = 0
-        oos_obs_chunks: list[np.ndarray] = []
-        oos_val_chunks: list[np.ndarray] = []
-        oos_count = 0
-
-        def _ingest(step_res) -> None:
-            nonlocal collected, iter_games, iter_rounds, oos_count
-            s_obs, s_mask, s_pi, s_val, s_aux, dg, dr = step_res
-            if len(s_obs) > 0:
-                if oos_count < 2048:
-                    oos_obs_chunks.append(s_obs)
-                    oos_val_chunks.append(s_val)
-                    oos_count += len(s_obs)
-                buf.push(s_obs, s_mask, s_pi, s_val, s_aux)
-                collected += len(s_obs)
-            iter_games += dg
-            iter_rounds += dr
-
-        with torch.no_grad():
-            if self._executor is not None:
-                cur = 0
-                in_flight: Future | None = None
-                while collected < target_samples:
-                    # 1. Enqueue GPU H2D + forward + fused async D2H for pool[cur]
-                    self._launch_nn_forward_batch(cur, infer_model, use_cuda_compile)
-                    iter_nn_evals += self.pool_envs
-                    # 2. While GPU executes pool[cur], collect Rust step + ingest ReplayBuffer for pool[1 - cur]
-                    if in_flight is not None:
-                        _ingest(in_flight.result())
-                    # 3. Single synchronization point before Rust reads `eval_host[cur]`
-                    if self.d2h_events is not None:
-                        self.d2h_events[cur].synchronize()
-                    # 4. Step pool[cur] in Rust on background thread, writing next obs directly into `obs_host[cur]`
-                    in_flight = self._executor.submit(self._step_pool_in_place, cur)
-                    cur = 1 - cur
-                if in_flight is not None:
-                    _ingest(in_flight.result())
-            else:
-                while collected < target_samples:
-                    self._launch_nn_forward_batch(0, infer_model, use_cuda_compile)
-                    iter_nn_evals += self.pool_envs
-                    if self.d2h_events is not None:
-                        self.d2h_events[0].synchronize()
-                    _ingest(self._step_pool_in_place(0))
-
-            oos_v_mse = self._compute_oos_val_mse(model, oos_obs_chunks, oos_val_chunks)
-
-        return SelfPlayStats(
-            collected=collected,
-            games=iter_games,
-            rounds=iter_rounds,
-            nn_evals=iter_nn_evals,
-            oos_val_mse=oos_v_mse,
-            elapsed_sec=time.perf_counter() - t0,
-        )
 
 
 def _run_supervised_epoch(

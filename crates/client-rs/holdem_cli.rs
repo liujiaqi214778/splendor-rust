@@ -59,7 +59,7 @@ pub fn render_board(view: &Value, viewer: &str) -> String {
 
     // Community board & pot
     let board = json_slice(&view["board"]);
-    let mut board_slots: Vec<String> = (0..5)
+    let board_slots: Vec<String> = (0..5)
         .map(|i| {
             board
                 .get(i)
@@ -67,7 +67,7 @@ pub fn render_board(view: &Value, viewer: &str) -> String {
                 .unwrap_or_else(|| "\x1b[90m[  ]\x1b[0m".to_string())
         })
         .collect();
-    let board_str = board_slots.drain(..).collect::<Vec<_>>().join(" ");
+    let board_str = board_slots.join(" ");
     lines.push(box_line(
         &format!("Board:  {board_str}    \x1b[1;33mPOT: {pot}\x1b[0m  (Bet: {cur_bet})"),
         w,

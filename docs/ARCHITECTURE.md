@@ -10,8 +10,8 @@ The codebase enforces a strict crate separation:
 - **`crates/protocol`**: 4-byte length-prefixed UTF-8 JSON framing (`req` / `res` / `evt`), transport-generic over `AsyncRead`/`AsyncWrite` (plaintext TCP or TLS).
 - **`crates/engine`**: Pure synchronous, zero-`tokio` game-agnostic traits (`GameMatch` / `GameFactory` / `NeuralState` / `SearchState` / `TrainingGame` / `RnadGame`), 2022 Gumbel AlphaZero MCTS (`gumbel_mcts.rs`, `training.rs`), DeepMind R-NaD (`rnad.rs`), and shared MCTS math utilities (`mcts.rs`).
 - **`crates/games/<game>`**: Standalone game rule & AI crates (e.g., `crates/games/splendor` with compile-time static `cards.rs`, `crates/games/holdem`).
-- **`crates/server`**: Game-agnostic Tokio async server (`GameServer`, optional `tokio-rustls` TLS, connection hardening, `LobbyManager` with session tokens & reconnect grace period, per-room `Room`, `ClientHandle`, `BotCatalog`, `BotAgent`, isolated Rayon `ComputePool` in `compute.rs`), registering built-in game factories in `lobby.rs`.
-- **`crates/client-rs`**: Single unified Rust client binary (`boardgame-client`) supporting three modes over the same async `NetworkClient` (plaintext TCP / TLS + 25s active `ping` heartbeat + session token reconnect): interactive CLI (default), native desktop GUI (`iced`, `--features gui`), and a game-agnostic stdio MCP server (`rmcp`, `--mcp`).
+- **`crates/server`**: Game-agnostic Tokio async server library (`GameServer`, optional `tokio-rustls` TLS, connection hardening, `lobby/` with injected `GameRegistry`, session tokens & reconnect grace period, per-room `room/`, `ClientHandle`, `bot/` with `BotCatalog`/`BotAgent`, isolated Rayon `ComputePool` in `compute.rs`). Concrete built-in games are wired only in the feature-gated composition root (`crates/server/games.rs`, Cargo feature `builtin-games`, enabled by default for the `boardgame-server` binary).
+- **`crates/client-rs`**: Single unified Rust client binary (`boardgame-client`) supporting three modes over the same async `NetworkClient` (plaintext TCP / TLS + 25s active `ping` heartbeat + session token reconnect): interactive CLI with pluggable `GameCliRegistry` (`cli_plugin.rs`), native desktop GUI (`iced`, `--features gui`, pluggable `gui/plugin.rs`), and a game-agnostic stdio MCP server (`rmcp`, `--mcp`).
 
 ![System Architecture](assets/architecture.svg)
 
@@ -37,8 +37,8 @@ flowchart TD
 
     server --> proto
     server --> engine
-    server --> splendor
-    server --> holdem
+    server -.->|builtin-games| splendor
+    server -.->|builtin-games| holdem
 
     client_rs --> proto
 
@@ -59,14 +59,14 @@ flowchart TD
 | Mechanism | File | Why |
 |---|---|---|
 | **Connection Hardening & Optional TLS** | `crates/server/lib.rs`, `crates/server/tls.rs` | Enforces global & unauthenticated connection `Semaphore` caps, `login_timeout` (10s), `idle_timeout` (90s, paired with client 25s `ping`), per-connection `TokenBucket` rate limits (`ERR_RATE_LIMIT`), and optional `tokio-rustls` TLS (`--tls-cert` / `--tls-key`). |
-| **Session Token & Reconnect Grace** | `crates/server/lobby.rs`, `crates/server/room.rs` | `auth.login` issues a 256-bit random `session_token`. Unexpected mid-match TCP drops hold the seat for `--reconnect-grace` seconds (default 60s) without forfeiting; reconnecting with the valid token cancels the grace timer, reattaches the socket, and replays `game.state` (impostors are rejected with `AUTH_FAILED`). |
+| **Session Token & Reconnect Grace** | `crates/server/lobby/`, `crates/server/room/` | `auth.login` issues a 256-bit random `session_token`. Unexpected mid-match TCP drops hold the seat for `--reconnect-grace` seconds (default 60s) without forfeiting; reconnecting with the valid token cancels the grace timer, reattaches the socket, and replays `game.state` (impostors are rejected with `AUTH_FAILED`). |
 | **Partitioned IO/CPU Threads** | `crates/server/main.rs`, `crates/server/compute.rs` | Physical cores are split via `default_thread_partition` (`io + cpu == N`) so Tokio IO workers and Rayon compute threads never oversubscribe $2\times N$. |
-| **Per-Room `Mutex` + Cached Summary** | `crates/server/room.rs` | Each `Room` owns an isolated `tokio::sync::Mutex` and publishes an immutable `Arc<RoomSummary>` cache; lobby listings read cached summaries without contending with active matches. |
-| **Read-Concurrent `LobbyManager`** | `crates/server/lobby.rs` | Uses a short-lived synchronous `RwLock<LobbyInner>` (never held across `.await`), enforced default pagination, and empty dynamic-room GC. |
+| **Per-Room `Mutex` + Cached Summary** | `crates/server/room/` | Each `Room` owns an isolated `tokio::sync::Mutex` and publishes an immutable `Arc<RoomSummary>` cache; lobby listings read cached summaries without contending with active matches. |
+| **Read-Concurrent `LobbyManager`** | `crates/server/lobby/` | Uses a short-lived synchronous `RwLock<LobbyInner>` (never held across `.await`), enforced default pagination, and empty dynamic-room GC. |
 | **Bounded Outbound Queue** | `crates/server/session.rs` | Each TCP connection splits into reader/writer tasks backed by a bounded `mpsc::Sender` (`256` frames) with non-blocking `try_send` and immediate slow-consumer eviction via `Notify`. |
 | **Synchronous Rule Engine** | `crates/engine/base.rs` | `GameMatch::apply_action` is pure and synchronous (µs-level), so room locks are never held across `.await`. |
 | **Bounded `ComputePool`** | `crates/server/compute.rs` | Heavy CPU work (ONNX load + MCTS) runs via `compute.spawn_cpu(...)` with `Semaphore(num_threads)` admission control and cancellation-aware queueing. |
-| **Per-Actor Generation-Guarded Tasks** | `crates/server/room.rs` | Independent per-actor turn timers (`timer_tasks`) and bot tasks (`bot_tasks`) validate unique generation IDs on completion, supporting both sequential and simultaneous-action games without cancelling other pending actors or leaking stale moves. |
+| **Per-Actor Generation-Guarded Tasks** | `crates/server/room/` | Independent per-actor turn timers (`timer_tasks`) and bot tasks (`bot_tasks`) validate unique generation IDs on completion, supporting both sequential and simultaneous-action games without cancelling other pending actors or leaking stale moves. |
 
 ---
 
@@ -83,11 +83,11 @@ The engine exposes three small traits:
 
 ---
 
-## 4. Game-Agnostic Bot Pipeline (`crates/server/bot.rs`)
+## 4. Game-Agnostic Bot Pipeline (`crates/server/bot/`)
 
 ![Bot Pipeline](assets/bot_pipeline.svg)
 
-- **`BotCatalog` & Embedded Model Zoo (`crates/server/bot.rs`, `model_zoo.rs`, `build.rs`)**: All tracked `models/<game>/*.meta.json` manifests are embedded at compile time via `include_str!` (badged `(built-in)`). Unless `--no-auto-models` is set, startup asynchronously verifies cached built-in `.onnx` weights in `$BOARDGAME_MODELS_DIR` / `~/.cache/boardgame-server/models` (quarantining hash-mismatched files to `*.corrupt.<ts>` and re-downloading atomically via `HF_ENDPOINT`), loads persisted custom models, and probes Ollama once. Client `bot.list` calls are strictly **read-only memory snapshots** (zero disk/network I/O); only the server admin can add (`model add`), pull (`model pull`), remove (`model rm`), or refresh models. ONNX weights load once per file via single-flight `OnceCell` on `ComputePool` and are shared across all rooms via `Arc<OnnxMctsBot>`.
+- **`BotCatalog` & Embedded Model Zoo (`crates/server/bot/`, `model_zoo.rs`, `build.rs`)**: All tracked `models/<game>/*.meta.json` manifests are embedded at compile time via `include_str!` (badged `(built-in)`). Unless `--no-auto-models` is set, startup asynchronously verifies cached built-in `.onnx` weights in `$BOARDGAME_MODELS_DIR` / `~/.cache/boardgame-server/models` (quarantining hash-mismatched files to `*.corrupt.<ts>` and re-downloading atomically via `HF_ENDPOINT`), loads persisted custom models, and probes Ollama once. Client `bot.list` calls are strictly **read-only memory snapshots** (zero disk/network I/O); only the server admin can add (`model add`), pull (`model pull`), remove (`model rm`), or refresh models. ONNX weights load once per file via single-flight `OnceCell` on `ComputePool` and are shared across all rooms via `Arc<OnnxMctsBot>`.
 - **`HeuristicBot`**: Uses `GameMatch::heuristic_pick`. Serves as `id=0` (zero-IO fast path) and universal error fallback.
 - **`OnnxMctsBot`**: Dynamically reads `[1, obs_dim]` / `[1, action_dim]` from the ONNX graph via pure-Rust `tract-onnx`, checks `NeuralState` compatibility, and runs either `gumbel_mcts::run_determinized_gumbel_mcts` (default, e.g. Splendor) or direct temperature-softmax `"policy_sample"` (e.g. Hold'em R-NaD) on `ComputePool`.
 - **`OllamaBot`**: Sends compact `board_summary`, last 6 events, numbered `legal_actions`, and a 1-sentence rolling `last_plan` memo with JSON Schema `format` (`{thought, plan, choice, chat}`). Retries once on out-of-range `choice`, then falls back to `HeuristicBot`.

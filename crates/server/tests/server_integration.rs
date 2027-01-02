@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use boardgame_protocol::{Envelope, JsonStream, PROTOCOL_VERSION};
-use boardgame_server::{ComputePool, GameServer};
+use boardgame_server::{ComputePool, GameServer, builtin_game_registry};
 use boardgame_server::lobby::LobbyManager;
 use boardgame_server::session::{ClientHandle, OUTBOUND_QUEUE_CAPACITY};
 use serde_json::json;
@@ -19,7 +19,16 @@ async fn test_server_room_config_blind_view_and_timeout() {
         "http://127.0.0.1:1",
         std::time::Duration::from_secs(2),
     );
-    let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+    let lobby = LobbyManager::new(
+        builtin_game_registry(),
+        10,
+        10,
+        2,
+        "Splendor",
+        None,
+        pool,
+        catalog,
+    );
     let server = Arc::new(GameServer::new(lobby.clone()));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -208,7 +217,16 @@ async fn test_bot_catalog_mock_ollama_retry_plan_memo_and_cleanup() {
         std::time::Duration::from_secs(5),
     )
     .with_models_dir("__nonexistent_test_models_dir__", 0);
-    let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+    let lobby = LobbyManager::new(
+        builtin_game_registry(),
+        10,
+        10,
+        2,
+        "Splendor",
+        None,
+        pool,
+        catalog,
+    );
     let _ = lobby.bot_catalog().refresh(false).await;
     let server = Arc::new(GameServer::new(lobby.clone()));
 
@@ -482,7 +500,16 @@ async fn test_onnx_mcts_bot_discovery_and_live_match() {
         std::time::Duration::from_secs(2),
     )
     .with_models_dir(&models_dir, 16);
-    let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+    let lobby = LobbyManager::new(
+        builtin_game_registry(),
+        10,
+        10,
+        2,
+        "Splendor",
+        None,
+        pool,
+        catalog,
+    );
     let _ = lobby.bot_catalog().refresh(false).await;
     let server = Arc::new(GameServer::new(lobby.clone()));
 
@@ -621,7 +648,16 @@ async fn test_spectator_mode_seat_selection_live_watch_and_bot_exhibition() {
         std::time::Duration::from_secs(2),
     )
     .with_models_dir("__nonexistent_test_models_dir__", 0);
-    let lobby = LobbyManager::new(10, 10, 2, "Splendor", None, pool, catalog);
+    let lobby = LobbyManager::new(
+        builtin_game_registry(),
+        10,
+        10,
+        2,
+        "Splendor",
+        None,
+        pool,
+        catalog,
+    );
     let server = Arc::new(GameServer::new(lobby.clone()));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -929,6 +965,7 @@ async fn test_holdem_room_create_alias_and_six_bot_exhibition() {
     let catalog = boardgame_server::bot::BotCatalog::new("http://127.0.0.1:1", std::time::Duration::from_millis(50))
         .with_models_dir(&models_dir, 16);
     let lobby = LobbyManager::new_with_initial_rooms(
+        builtin_game_registry(),
         10,
         10,
         &[("Splendor", 2), ("TexasHoldem", 2)],
@@ -1089,6 +1126,7 @@ async fn test_lobby_snapshot_pagination_budget_and_dynamic_room_gc() {
     let catalog =
         boardgame_server::bot::BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50));
     let lobby = LobbyManager::new_with_initial_rooms(
+        builtin_game_registry(),
         10,
         10,
         &[("Splendor", 2), ("TexasHoldem", 1)],
@@ -1311,7 +1349,16 @@ async fn test_connection_hardening_limits_timeouts_and_rate_limit() {
     let pool = ComputePool::new(2).unwrap();
     let catalog =
         boardgame_server::bot::BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50));
-    let lobby = LobbyManager::new(10, 10, 1, "Splendor", None, pool, catalog);
+    let lobby = LobbyManager::new(
+        builtin_game_registry(),
+        10,
+        10,
+        1,
+        "Splendor",
+        None,
+        pool,
+        catalog,
+    );
     let security = ServerSecurityConfig {
         max_connections: 10,
         max_unauth_connections: 1,
@@ -1462,7 +1509,16 @@ async fn test_session_token_reconnect_impostor_rejection_takeover_and_grace_expi
     let pool = ComputePool::new(2).unwrap();
     let catalog =
         boardgame_server::bot::BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50));
-    let lobby = LobbyManager::new(10, 10, 1, "Splendor", None, pool, catalog);
+    let lobby = LobbyManager::new(
+        builtin_game_registry(),
+        10,
+        10,
+        1,
+        "Splendor",
+        None,
+        pool,
+        catalog,
+    );
     lobby.set_reconnect_grace_sec(1);
     let server = Arc::new(GameServer::new(lobby.clone()));
 
@@ -1676,7 +1732,16 @@ async fn test_server_tls_handshake_and_encrypted_gameplay() {
     let pool = ComputePool::new(2).unwrap();
     let catalog =
         boardgame_server::bot::BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50));
-    let lobby = LobbyManager::new(10, 10, 1, "Splendor", None, pool, catalog);
+    let lobby = LobbyManager::new(
+        builtin_game_registry(),
+        10,
+        10,
+        1,
+        "Splendor",
+        None,
+        pool,
+        catalog,
+    );
     let server = Arc::new(GameServer::new(lobby.clone()).with_tls(acceptor));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1765,7 +1830,16 @@ async fn test_builtin_corrupt_quarantine_no_auto_models_and_admin_model_add_rm()
         Duration::from_millis(50),
     )
     .with_models_dir(&tmp_cache, 16);
-    let lobby = LobbyManager::new(10, 10, 1, "Splendor", None, pool, catalog);
+    let lobby = LobbyManager::new(
+        builtin_game_registry(),
+        10,
+        10,
+        1,
+        "Splendor",
+        None,
+        pool,
+        catalog,
+    );
     let server = Arc::new(GameServer::new(lobby.clone()));
 
     // 1. `--no-auto-models` (`sync_startup(false)`) does NOT load or quarantine anything.

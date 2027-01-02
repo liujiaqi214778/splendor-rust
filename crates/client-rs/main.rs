@@ -1,5 +1,6 @@
 //! Event-driven Rust board game client (`boardgame-client`: CLI, `--mcp`, and optional `--gui`).
 
+mod cli_plugin;
 #[cfg(feature = "gui")]
 mod gui;
 mod holdem_cli;
@@ -22,35 +23,19 @@ use crate::render::{
 };
 
 pub(crate) fn render_game_board(game: Option<&str>, view: &Value, viewer: &str) -> String {
-    match game.unwrap_or("").to_lowercase().as_str() {
-        "splendor" | "" => splendor_cli::render_board(view, viewer),
-        "texasholdem" | "holdem" | "poker" => holdem_cli::render_board(view, viewer),
-        _ => serde_json::to_string_pretty(view).unwrap_or_default(),
-    }
+    cli_plugin::default_registry().render_board(game, view, viewer)
 }
 
 pub(crate) fn parse_game_command(game: Option<&str>, tokens: &[&str]) -> Result<Value, String> {
-    match game.unwrap_or("").to_lowercase().as_str() {
-        "splendor" | "" => splendor_cli::parse_command(tokens),
-        "texasholdem" | "holdem" | "poker" => holdem_cli::parse_command(tokens),
-        other => Err(format!("CLI parser not implemented for game '{other}'")),
-    }
+    cli_plugin::default_registry().parse_command(game, tokens)
 }
 
 fn game_help(game: Option<&str>) -> &'static str {
-    match game.unwrap_or("").to_lowercase().as_str() {
-        "splendor" | "" => splendor_cli::help(),
-        "texasholdem" | "holdem" | "poker" => holdem_cli::help(),
-        _ => lobby_help(),
-    }
+    cli_plugin::default_registry().help(game)
 }
 
 fn resolve_command_help(game: Option<&str>, cmd: &str) -> Option<&'static str> {
-    lobby_command_help(cmd).or_else(|| match game.unwrap_or("").to_lowercase().as_str() {
-        "splendor" | "" => splendor_cli::command_help(cmd),
-        "texasholdem" | "holdem" | "poker" => holdem_cli::command_help(cmd),
-        _ => None,
-    })
+    lobby_command_help(cmd).or_else(|| cli_plugin::default_registry().command_help(game, cmd))
 }
 
 #[derive(Debug, Parser)]

@@ -1,15 +1,15 @@
 # Adding a New Board Game
 
-Lobby, rooms, spectators, turn timers, chat, `ComputePool`, and all server bots (`HeuristicBot`, `OllamaBot`, `OnnxMctsBot`) are **100% game-agnostic**. Adding a new turn-based game requires zero changes to `crates/server`.
+Lobby (`crates/server/lobby/`), rooms (`crates/server/room/`), spectators, turn timers, chat, `ComputePool`, and all server bots (`crates/server/bot/`: `HeuristicBot`, `OllamaBot`, `OnnxMctsBot`) are **100% game-agnostic** (`cargo check -p boardgame-server --lib --no-default-features` compiles with zero game crates). Adding a new built-in game only touches the composition root in `crates/server/games.rs` and `crates/server/Cargo.toml`.
 
 ---
 
 ## Checklist
 
 1. **Game Crate (`crates/games/<game>/`)**: Implement `GameMatch` and `GameFactory` (put static assets in `docs/assets/<game>/`).
-2. **Register (`crates/server/lobby.rs`)**: Add the game crate dependency and register its factory in `LobbyManager::new()`.
+2. **Register (`crates/server/games.rs`)**: Add the optional game crate dependency under the `builtin-games` feature in `crates/server/Cargo.toml` and register its factory in `builtin_game_registry()`.
 3. **Optional Neural+MCTS**: Implement `NeuralState` (and `SearchState` + `TrainingGame` for Gumbel AlphaZero) and return `Some(...)` from `GameMatch::neural_state()`.
-4. **Optional Client UI**: Add board rendering & command parsing in `crates/client-rs/<game>_cli.rs` and/or a GUI plugin in `crates/client-rs/gui/<game>_gui.rs` (`boardgame-client --mcp` works automatically via server-pushed `legal_actions`).
+4. **Optional Client UI**: Implement `GameCli` in `crates/client-rs/<game>_cli.rs` + register it in `crates/client-rs/cli_plugin.rs`, and/or add a `GameGui` plugin in `crates/client-rs/gui/<game>_gui.rs` + register it in `crates/client-rs/gui/plugin.rs` (`boardgame-client --mcp` works automatically via server-pushed `legal_actions`).
 5. **Tests**: Verify every `legal_actions()` entry succeeds, hidden info is redacted, and timeout/forfeit work cleanly.
 
 ---
@@ -80,13 +80,13 @@ impl GameFactory for MyGameFactory {
 
 ## 2. Register the Game
 
-In [crates/server/lobby.rs](../crates/server/lobby.rs):
+Add the crate as an optional dependency under `[features] builtin-games` in [crates/server/Cargo.toml](../crates/server/Cargo.toml), then register it in [crates/server/games.rs](../crates/server/games.rs) (`builtin_game_registry()`):
 
 ```rust
 registry.register(Arc::new(boardgame_my_game::MyGameFactory));
 ```
 
-Clients can immediately run `create MyGame`, `set <k> <v>`, and `bot add <id|name>`.
+Startup room distribution (`distribute_initial_rooms`) picks up newly registered games automatically. Clients can immediately run `create MyGame`, `set <k> <v>`, and `bot add <id|name>`.
 
 ---
 

@@ -12,7 +12,8 @@ use boardgame_server::lobby::{DEFAULT_RECONNECT_GRACE_SEC, LobbyManager};
 use boardgame_server::model_zoo::default_models_cache_dir;
 use boardgame_server::tls::load_tls_acceptor;
 use boardgame_server::{
-    ComputePool, GameServer, ServerSecurityConfig, default_thread_partition,
+    ComputePool, GameServer, ServerSecurityConfig, builtin_game_registry, default_builtin_game,
+    default_thread_partition, distribute_initial_rooms,
 };
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -140,14 +141,16 @@ async fn async_main(
     let compute = ComputePool::new(cpu_threads)?;
     let bot_catalog = BotCatalog::new(args.ollama_url, Duration::from_secs(args.ollama_timeout))
         .with_models_dir(models_dir, args.mcts_sims);
-    let splendor_rooms = args.rooms.div_ceil(2);
-    let holdem_rooms = args.rooms - splendor_rooms;
+    let registry = builtin_game_registry();
+    let initial_rooms = distribute_initial_rooms(&registry, args.rooms);
+    let default_game = default_builtin_game(&registry);
     let max_rooms = resolve_max_rooms(args.max_rooms, args.max_players, args.rooms);
     let lobby = LobbyManager::new_with_initial_rooms(
+        registry,
         args.max_players,
         max_rooms,
-        &[("Splendor", splendor_rooms), ("TexasHoldem", holdem_rooms)],
-        "Splendor",
+        &initial_rooms,
+        default_game,
         args.turn_timeout,
         compute,
         bot_catalog,

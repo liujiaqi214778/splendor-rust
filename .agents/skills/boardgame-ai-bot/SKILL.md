@@ -11,11 +11,11 @@ description: >-
 
 # Board Game AI Bot & RL Development (`splendor-rust`)
 
-Follow these principles when developing server bots (`crates/server/bot.rs`), search/RL engines (`crates/engine/`), or Python trainers (`training/<game>/`).
+Follow these principles when developing server bots (`crates/server/bot/`), search/RL engines (`crates/engine/`), or Python trainers (`training/<game>/`).
 
 ## 1. Strict Game-Agnostic Server & Per-Game Catalog
 
-- `crates/server/bot.rs` MUST remain **100% game-agnostic**—never import game crates into `bot.rs` (outside `#[cfg(test)]`). All game knowledge comes from `GameMatch` hooks (`legal_actions`, `bot_rules_prompt`, `bot_prompt_summary`, `heuristic_pick`, `neural_state`).
+- `crates/server/bot/` MUST remain **100% game-agnostic**—never import game crates into `crates/server/bot/` (outside `#[cfg(all(test, feature = "builtin-games"))]`). All game knowledge comes from `GameMatch` hooks (`legal_actions`, `bot_rules_prompt`, `bot_prompt_summary`, `heuristic_pick`, `neural_state`).
 - **Per-Game Filtering**: Rooms MUST query `BotCatalog::list_available_for_game(Some(game))` and `create_bot_for_game(target, Some(game))`. `heuristic` (`id=0`) and Ollama LLMs are universal; ONNX models are filtered strictly by `meta.game` (or filename prefix `splendor*` / `holdem*`) so cross-game ONNX bots never appear in the wrong room.
 - **Payload Privacy**: Never leak server infrastructure (`ollama_url`, online status, backend `kind`, local file paths) into client RPC payloads (`bot.list`, `room.bot_add`). Expose diagnostics only in admin commands.
 
@@ -45,7 +45,7 @@ Follow these principles when developing server bots (`crates/server/bot.rs`), se
   - `crates/engine/training.rs` (`TrainingGame`, `GumbelSelfPlayEngine`, `BatchedEvalEngine`) powers Gumbel AlphaZero.
   - `crates/engine/rnad.rs` (`RnadGame`, `RnadRolloutEngine`, `RnadEvalEngine`) powers DeepMind R-NaD (V-trace + NeuRD + EMA target + periodic anchor sync).
   - `crates/engine-py/` (`boardgame_engine_py`) is thin PyO3 glue only—never duplicate game or search logic there.
-- **Game Trainers (`training/<game>/`)**: Flat layout (`train.py`, `model.py`, `export_onnx.py`, `evaluate.py`, `pyproject.toml`, `README.md`).
+- **Game Trainers (`training/<game>/`)**: Flat layout (`train.py`, optional `replay_buffer.py` / `self_play.py`, `model.py`, `export_onnx.py`, `evaluate.py`, `pyproject.toml`, `README.md`).
   - Use **double-buffered self-play** (`2x` engine pools overlapping Rust CPU rollouts with GPU forward passes).
   - Enable `torch.compile(..., mode="reduce-overhead")` **only on CUDA**; keep Apple Silicon MPS eager.
   - Naming convention: `<game>_<algo>_p<N>_<params>.onnx` with integer `k`/`m`/`b` suffix (e.g., `splendor_az_p2_3m.onnx`), checkpoints in gitignored `training/<game>/checkpoints/<run_id>/`.
@@ -60,7 +60,7 @@ Follow these principles when developing server bots (`crates/server/bot.rs`), se
 ## 6. Verification & Strength-Regression Checklist
 
 - **Unit & Integration**: `cargo test -p boardgame-server` and `cargo test -p boardgame-client`.
-- **Mandatory Win-Rate Regression Check**: Whenever touching `gumbel_mcts.rs`, `bot.rs` inference, or ONNX export, legality & speed tests alone are **NOT enough**—always verify search strength does not regress (e.g., MCTS beats `TEST_MCTS_SIMS=0` and stronger models beat weaker models via duplicate-deal benchmark):
+- **Mandatory Win-Rate Regression Check**: Whenever touching `gumbel_mcts.rs`, `crates/server/bot/` inference, or ONNX export, legality & speed tests alone are **NOT enough**—always verify search strength does not regress (e.g., MCTS beats `TEST_MCTS_SIMS=0` and stronger models beat weaker models via duplicate-deal benchmark):
 
   ```bash
   TEST_ONNX_MODEL=models/splendor_az_p2_8m.onnx TEST_MCTS_SIMS=64 BENCH_GAMES=100 BENCH_OPP=models/splendor_az_p2_3m.onnx \

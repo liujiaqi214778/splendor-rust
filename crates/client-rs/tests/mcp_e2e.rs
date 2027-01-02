@@ -11,7 +11,7 @@ use std::time::Duration;
 use boardgame_server::bot::BotCatalog;
 use boardgame_server::lobby::LobbyManager;
 use boardgame_server::tls::acceptor_from_pem;
-use boardgame_server::{ComputePool, GameServer};
+use boardgame_server::{ComputePool, GameServer, builtin_game_registry};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -150,6 +150,7 @@ async fn test_rust_mcp_stdio_tls_and_game_agnostic_play() {
     let catalog = BotCatalog::new("http://127.0.0.1:1", Duration::from_millis(50))
         .with_models_dir("__nonexistent_mcp_test_models__", 0);
     let lobby = LobbyManager::new_with_initial_rooms(
+        builtin_game_registry(),
         10,
         10,
         &[("Splendor", 1), ("TexasHoldem", 1)],

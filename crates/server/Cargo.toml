@@ -4,18 +4,28 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["builtin-games"]
+builtin-games = ["dep:boardgame-splendor", "dep:boardgame-holdem"]
+
 [lib]
 path = "lib.rs"
 
 [[bin]]
 name = "boardgame-server"
 path = "main.rs"
+required-features = ["builtin-games"]
+
+[[test]]
+name = "server_integration"
+path = "tests/server_integration.rs"
+required-features = ["builtin-games"]
 
 [dependencies]
 boardgame-engine = { path = "../engine" }
-boardgame-holdem = { path = "../games/holdem" }
+boardgame-holdem = { path = "../games/holdem", optional = true }
 boardgame-protocol = { path = "../protocol" }
-boardgame-splendor = { path = "../games/splendor" }
+boardgame-splendor = { path = "../games/splendor", optional = true }
 clap.workspace = true
 futures.workspace = true
 rand.workspace = true

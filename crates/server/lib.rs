@@ -2,6 +2,8 @@
 
 pub mod bot;
 pub mod compute;
+#[cfg(feature = "builtin-games")]
+pub mod games;
 pub mod lobby;
 pub mod model_zoo;
 pub mod room;
@@ -9,6 +11,8 @@ pub mod session;
 pub mod tls;
 
 pub use compute::{ComputeError, ComputePool, default_thread_partition};
+#[cfg(feature = "builtin-games")]
+pub use games::{builtin_game_registry, default_builtin_game, distribute_initial_rooms};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
