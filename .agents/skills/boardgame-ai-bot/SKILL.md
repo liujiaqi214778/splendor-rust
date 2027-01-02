@@ -45,8 +45,8 @@ Follow these principles when developing server bots (`crates/server/bot/`), sear
   - `crates/engine/training.rs` (`TrainingGame`, `GumbelSelfPlayEngine`, `BatchedEvalEngine`) powers Gumbel AlphaZero.
   - `crates/engine/rnad.rs` (`RnadGame`, `RnadRolloutEngine`, `RnadEvalEngine`) powers DeepMind R-NaD (V-trace + NeuRD + EMA target + periodic anchor sync).
   - `crates/engine-py/` (`boardgame_engine_py`) is thin PyO3 glue only—never duplicate game or search logic there.
-- **Game Trainers (`training/<game>/`)**: Flat layout (`train.py`, optional `replay_buffer.py` / `self_play.py`, `model.py`, `export_onnx.py`, `evaluate.py`, `pyproject.toml`, `README.md`).
-  - Use **double-buffered self-play** (`2x` engine pools overlapping Rust CPU rollouts with GPU forward passes).
+- **Game Trainers (`training/<game>/`)**: Flat layout (`train.py`, optional `replay_buffer.py` / `self_play.py` / `rollout.py`, `model.py`, `export_onnx.py`, `evaluate.py`, `pyproject.toml`, `README.md`).
+  - Use **double-buffered 3-stream FP16 self-play** (`2x` engine pools overlapping Rust CPU rollouts with `h2d_stream` / default `compute_stream` / `d2h_stream`, adaptive enqueue-before-sync, zero-copy FP16 pinned transfers, and end-of-iteration batched `ReplayBuffer.push`).
   - Enable `torch.compile(..., mode="reduce-overhead")` **only on CUDA**; keep Apple Silicon MPS eager.
   - Naming convention: `<game>_<algo>_p<N>_<params>.onnx` with integer `k`/`m`/`b` suffix (e.g., `splendor_az_p2_3m.onnx`), checkpoints in gitignored `training/<game>/checkpoints/<run_id>/`.
   - `export_onnx.py` writes `.onnx` and sibling `.meta.json` (including `sha256` and `size_bytes`) into `models/<game>/`.

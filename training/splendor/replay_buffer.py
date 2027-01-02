@@ -138,54 +138,67 @@ class ReplayBuffer:
             )
             n = self.capacity
 
-        end = self.ptr + n
         if self.on_device:
-            obs_g = torch.from_numpy(obs).half().to(self.device)
-            mask_g = torch.from_numpy(mask).to(self.device)
-            pi_g = torch.from_numpy(pi).to(self.device)
-            val_g = torch.from_numpy(val).to(self.device)
-            aux_g = torch.from_numpy(aux).to(self.device)
-            if end <= self.capacity:
-                sl = slice(self.ptr, end)
-                self.obs_t[sl].copy_(obs_g)
-                self.mask_t[sl].copy_(mask_g)
-                self.pi_t[sl].copy_(pi_g)
-                self.val_t[sl].copy_(val_g)
-                self.aux_t[sl].copy_(aux_g)
-            else:
-                first = self.capacity - self.ptr
-                second = n - first
-                self.obs_t[self.ptr :].copy_(obs_g[:first])
-                self.mask_t[self.ptr :].copy_(mask_g[:first])
-                self.pi_t[self.ptr :].copy_(pi_g[:first])
-                self.val_t[self.ptr :].copy_(val_g[:first])
-                self.aux_t[self.ptr :].copy_(aux_g[:first])
-                self.obs_t[:second].copy_(obs_g[first:])
-                self.mask_t[:second].copy_(mask_g[first:])
-                self.pi_t[:second].copy_(pi_g[first:])
-                self.val_t[:second].copy_(val_g[first:])
-                self.aux_t[:second].copy_(aux_g[first:])
+            # Push in bounded chunks and cast `obs` to fp16 ON GPU (avoids slow single-threaded
+            # CPU `.half()` conversion and keeps peak temporary VRAM bounded during large restores).
+            chunk_size = 65_536
+            for start in range(0, n, chunk_size):
+                stop = min(start + chunk_size, n)
+                cnt = stop - start
+                obs_src = torch.from_numpy(obs[start:stop]).to(self.device)
+                obs_g = obs_src if obs_src.dtype == torch.float16 else obs_src.half()
+                mask_g = torch.from_numpy(mask[start:stop]).to(self.device)
+                pi_g = torch.from_numpy(pi[start:stop]).to(self.device)
+                val_g = torch.from_numpy(val[start:stop]).to(self.device)
+                aux_g = torch.from_numpy(aux[start:stop]).to(self.device)
+
+                end = self.ptr + cnt
+                if end <= self.capacity:
+                    sl = slice(self.ptr, end)
+                    self.obs_t[sl].copy_(obs_g)
+                    self.mask_t[sl].copy_(mask_g)
+                    self.pi_t[sl].copy_(pi_g)
+                    self.val_t[sl].copy_(val_g)
+                    self.aux_t[sl].copy_(aux_g)
+                else:
+                    first = self.capacity - self.ptr
+                    second = cnt - first
+                    self.obs_t[self.ptr :].copy_(obs_g[:first])
+                    self.mask_t[self.ptr :].copy_(mask_g[:first])
+                    self.pi_t[self.ptr :].copy_(pi_g[:first])
+                    self.val_t[self.ptr :].copy_(val_g[:first])
+                    self.aux_t[self.ptr :].copy_(aux_g[:first])
+                    self.obs_t[:second].copy_(obs_g[first:])
+                    self.mask_t[:second].copy_(mask_g[first:])
+                    self.pi_t[:second].copy_(pi_g[first:])
+                    self.val_t[:second].copy_(val_g[first:])
+                    self.aux_t[:second].copy_(aux_g[first:])
+
+                self.ptr = (self.ptr + cnt) % self.capacity
+                self.size = min(self.capacity, self.size + cnt)
+            return
+
+        end = self.ptr + n
+        if end <= self.capacity:
+            sl = slice(self.ptr, end)
+            self.obs[sl] = obs
+            self.mask[sl] = mask
+            self.pi[sl] = pi
+            self.val[sl] = val
+            self.aux[sl] = aux
         else:
-            if end <= self.capacity:
-                sl = slice(self.ptr, end)
-                self.obs[sl] = obs
-                self.mask[sl] = mask
-                self.pi[sl] = pi
-                self.val[sl] = val
-                self.aux[sl] = aux
-            else:
-                first = self.capacity - self.ptr
-                second = n - first
-                self.obs[self.ptr :] = obs[:first]
-                self.mask[self.ptr :] = mask[:first]
-                self.pi[self.ptr :] = pi[:first]
-                self.val[self.ptr :] = val[:first]
-                self.aux[self.ptr :] = aux[:first]
-                self.obs[:second] = obs[first:]
-                self.mask[:second] = mask[first:]
-                self.pi[:second] = pi[first:]
-                self.val[:second] = val[first:]
-                self.aux[:second] = aux[first:]
+            first = self.capacity - self.ptr
+            second = n - first
+            self.obs[self.ptr :] = obs[:first]
+            self.mask[self.ptr :] = mask[:first]
+            self.pi[self.ptr :] = pi[:first]
+            self.val[self.ptr :] = val[:first]
+            self.aux[self.ptr :] = aux[:first]
+            self.obs[:second] = obs[first:]
+            self.mask[:second] = mask[first:]
+            self.pi[:second] = pi[first:]
+            self.val[:second] = val[first:]
+            self.aux[:second] = aux[first:]
 
         self.ptr = (self.ptr + n) % self.capacity
         self.size = min(self.capacity, self.size + n)

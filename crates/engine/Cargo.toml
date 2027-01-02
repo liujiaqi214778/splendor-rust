@@ -8,6 +8,7 @@ license.workspace = true
 path = "lib.rs"
 
 [dependencies]
+half.workspace = true
 rand.workspace = true
 rayon.workspace = true
 serde.workspace = true

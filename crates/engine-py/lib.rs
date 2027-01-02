@@ -95,6 +95,26 @@ impl GumbelSelfPlayPool {
             .map_err(PyValueError::new_err)
     }
 
+    /// Write current observations encoded as IEEE-754 binary16 (`u16` bits) directly into a
+    /// caller-allocated `[N, OBS_DIM]` uint16 view of a pinned `float16` buffer.
+    fn write_current_obs_into_f16(
+        &self,
+        py: Python<'_>,
+        mut out_obs_u16: PyReadwriteArray2<'_, u16>,
+    ) -> PyResult<()> {
+        let n = self.inner.num_envs();
+        if out_obs_u16.shape() != [n, G::OBS_DIM] {
+            return Err(PyValueError::new_err(format!(
+                "expected out_obs_u16 [{n}, {}], got {:?}",
+                G::OBS_DIM,
+                out_obs_u16.shape()
+            )));
+        }
+        let dst = out_obs_u16.as_slice_mut()?;
+        py.allow_threads(|| self.inner.write_current_obs_into_f16(dst))
+            .map_err(PyValueError::new_err)
+    }
+
     /// Fused step using a single packed `[N, ACTION_DIM + MAX_SEATS]` eval array and writing
     /// the next `[N, OBS_DIM]` observations directly into `next_obs_out` (zero intermediate copies).
     fn step_packed_into<'py>(
@@ -117,6 +137,42 @@ impl GumbelSelfPlayPool {
         let obs_dst = next_obs_out.as_slice_mut()?;
         let batch = py
             .allow_threads(|| self.inner.step_packed_into(eval_slice, obs_dst))
+            .map_err(PyValueError::new_err)?;
+
+        let m = batch.num_samples;
+        Ok((
+            Array2::from_shape_vec((m, G::OBS_DIM), batch.obs).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((m, G::ACTION_DIM), batch.mask).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((m, G::ACTION_DIM), batch.pi).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((m, MAX_SEATS), batch.val).unwrap().into_pyarray(py),
+            Array2::from_shape_vec((m, G::AUX_DIM), batch.aux).unwrap().into_pyarray(py),
+            batch.completed_games,
+            batch.completed_rounds_sum,
+        ))
+    }
+
+    /// Zero-copy FP16 fused step reading packed binary16 `[N, ACTION_DIM + MAX_SEATS]` evals
+    /// (`uint16` view) and writing binary16 `[N, OBS_DIM]` next observations in parallel.
+    fn step_packed_into_f16<'py>(
+        &mut self,
+        py: Python<'py>,
+        eval_packed_u16: PyReadonlyArray2<'py, u16>,
+        mut next_obs_u16: PyReadwriteArray2<'py, u16>,
+    ) -> PyResult<SelfPlayStepTuple<'py>> {
+        let n = self.inner.num_envs();
+        let eval_cols = G::ACTION_DIM + MAX_SEATS;
+        if eval_packed_u16.shape() != [n, eval_cols] || next_obs_u16.shape() != [n, G::OBS_DIM] {
+            return Err(PyValueError::new_err(format!(
+                "expected eval_packed_u16 [{n}, {eval_cols}] and next_obs_u16 [{n}, {}], got {:?} and {:?}",
+                G::OBS_DIM,
+                eval_packed_u16.shape(),
+                next_obs_u16.shape()
+            )));
+        }
+        let eval_slice = eval_packed_u16.as_slice()?;
+        let obs_dst = next_obs_u16.as_slice_mut()?;
+        let batch = py
+            .allow_threads(|| self.inner.step_packed_into_f16(eval_slice, obs_dst))
             .map_err(PyValueError::new_err)?;
 
         let m = batch.num_samples;
@@ -219,6 +275,28 @@ impl BatchedEvalPool {
         let l_slice = logits.as_slice()?;
         let v_slice = values.as_slice()?;
         py.allow_threads(|| self.inner.apply_eval(l_slice, v_slice))
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Fused evaluation step consuming a single `[M, ACTION_DIM + MAX_SEATS]` packed array.
+    fn apply_eval_packed<'py>(
+        &mut self,
+        py: Python<'py>,
+        eval_packed: PyReadonlyArray2<'py, f32>,
+    ) -> PyResult<bool> {
+        let m = self.inner.pending_count();
+        if m == 0 {
+            return Ok(true);
+        }
+        let eval_cols = G::ACTION_DIM + MAX_SEATS;
+        if eval_packed.shape() != [m, eval_cols] {
+            return Err(PyValueError::new_err(format!(
+                "expected eval_packed [{m}, {eval_cols}], got {:?}",
+                eval_packed.shape()
+            )));
+        }
+        let slice = eval_packed.as_slice()?;
+        py.allow_threads(|| self.inner.apply_eval_packed(slice))
             .map_err(PyValueError::new_err)
     }
 

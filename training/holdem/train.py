@@ -12,7 +12,6 @@ End-to-end pipeline (build Rust PyO3 engine -> train R-NaD policy+value net -> e
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import Future, ThreadPoolExecutor
 import copy
 import json
 import os
@@ -48,6 +47,7 @@ from model import (
     save_checkpoint,
     select_device,
 )
+from rollout import RnadRolloutRunner, mark_cudagraph_step as _mark_cudagraph_step
 
 TRAIN_DIR = Path(__file__).resolve().parent
 REWARD_SCALE_BB = 10.0  # Normalize chip EV (in BB) for stable value/advantage gradients
@@ -215,8 +215,13 @@ def _neurd_policy_loss(
 
 @torch.no_grad()
 def _ema_update(target: nn.Module, online: nn.Module, tau: float) -> None:
-    for tp, op in zip(target.parameters(), online.parameters()):
-        tp.data.mul_(1.0 - tau).add_(op.data, alpha=tau)
+    target_params = [p.data for p in target.parameters()]
+    online_params = [p.data for p in online.parameters()]
+    if hasattr(torch, "_foreach_lerp_") and target_params:
+        torch._foreach_lerp_(target_params, online_params, tau)
+    else:
+        for tp, op in zip(target_params, online_params):
+            tp.mul_(1.0 - tau).add_(op, alpha=tau)
 
 
 def run_train(
@@ -288,7 +293,6 @@ def run_train(
 
     torch.manual_seed(seed)
     np.random.seed(seed)
-    rng = np.random.default_rng(seed)
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
@@ -361,42 +365,23 @@ def run_train(
         except Exception as exc:
             print(f"[RNaD-{num_players}P] Warning: torch.compile unavailable ({exc}); using eager mode.")
 
-    # Double-buffered rollout pools
-    use_double_buf = n_envs >= 2
-    if use_double_buf:
-        pool_envs = max(1, n_envs // 2)
-        n_envs = pool_envs * 2
-        pools = [
-            engine.HoldemRnadPool(
-                num_envs=pool_envs,
-                num_players=num_players,
-                seed=seed + iter_idx * 997 + p_idx * 100_003,
-            )
-            for p_idx in range(2)
-        ]
-        envs_tag = f"{n_envs} (2x{pool_envs} double-buf)"
-    else:
-        pool_envs = n_envs
-        pools = [engine.HoldemRnadPool(num_envs=n_envs, num_players=num_players, seed=seed + iter_idx * 997)]
-        envs_tag = f"{n_envs}"
-
-    pending = [p.current_obs_and_mask() for p in pools]
-    sp_executor = ThreadPoolExecutor(max_workers=1) if use_double_buf else None
-
-    def _step_and_fetch(p_idx: int, acts_np: np.ndarray, probs_np: np.ndarray):
-        res = pools[p_idx].step(acts_np, probs_np)
-        nxt = pools[p_idx].current_obs_and_mask()
-        return res, nxt
+    # Double-buffered 3-stream rollout runner (pinned FP16 obs + fused [action, prob] D2H)
+    rollout_runner = RnadRolloutRunner(
+        engine,
+        num_envs=n_envs,
+        num_players=num_players,
+        seed=seed + iter_idx * 997,
+        device=device,
+    )
 
     def _mark_cg() -> None:
-        if use_cuda_compile and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
-            torch.compiler.cudagraph_mark_step_begin()
+        _mark_cudagraph_step(use_cuda_compile)
 
     print(f"=== [2/4] Training Hold'em Policy+Value via R-NaD ({num_players}P) ===")
     print(
         f"[RNaD-{num_players}P] profile={resolved_profile} device={device} compile={compile_tag} "
         f"params={model.count_parameters():,} (d={model.d_model}, B={model.num_blocks}) | "
-        f"envs={envs_tag} eta={prof.eta_reg} sync={prof.rnad_sync_iters}it | "
+        f"envs={rollout_runner.envs_tag} eta={prof.eta_reg} sync={prof.rnad_sync_iters}it | "
         f"budget={'%d iters' % max_iters if max_iters else f'{target_hours:.2f}h'}"
     )
 
@@ -525,89 +510,27 @@ def run_train(
             iter_idx += 1
             t_iter = time.perf_counter()
 
-            # 1. Double-Buffered Self-Play Hand Collection (sampling behavior policy with 2% uniform floor)
-            model.eval()
-            c_obs: list[np.ndarray] = []
-            c_mask: list[np.ndarray] = []
-            c_act: list[np.ndarray] = []
-            c_prob: list[np.ndarray] = []
-            c_seat: list[np.ndarray] = []
-            c_ep: list[np.ndarray] = []
-            c_rew: list[np.ndarray] = []
-            collected = 0
-            iter_hands = 0
-
-            def _ingest(res) -> None:
-                nonlocal collected, iter_hands
-                s_obs, s_mask, s_act, s_prob, s_seat, s_ep, s_rew, eps = res
-                if len(s_obs) > 0:
-                    c_obs.append(s_obs)
-                    c_mask.append(s_mask)
-                    c_act.append(s_act)
-                    c_prob.append(s_prob)
-                    c_seat.append(s_seat)
-                    c_ep.append(s_ep)
-                    c_rew.append(s_rew)
-                    collected += len(s_obs)
-                iter_hands += eps
-
-            def _sample_batch(obs_np: np.ndarray, mask_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-                obs_t = torch.from_numpy(obs_np).to(device, non_blocking=True)
-                mask_t = torch.from_numpy(mask_np).to(device, non_blocking=True)
-                _mark_cg()
-                with _infer_autocast(device):
-                    logits, _ = infer_model(obs_t)
-                masked = HoldemNet.mask_logits(logits.float(), mask_t)
-                probs = F.softmax(masked, dim=-1)
-                # 2% legal-uniform exploration floor keeps V-trace importance ratios well-conditioned
-                legal_f = mask_t.float()
-                unif = legal_f / legal_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
-                behav = 0.98 * probs + 0.02 * unif
-                acts = torch.multinomial(behav, num_samples=1).squeeze(-1)
-                picked_p = behav.gather(1, acts.unsqueeze(1)).squeeze(1)
-                return acts.cpu().numpy().astype(np.int64), picked_p.cpu().numpy().astype(np.float32)
-
-            with torch.no_grad():
-                if sp_executor is not None:
-                    cur = 0
-                    in_flight: tuple[int, Future] | None = None
-                    while collected < n_steps_iter:
-                        acts_np, probs_np = _sample_batch(*pending[cur])
-                        if in_flight is not None:
-                            other, fut = in_flight
-                            res, nxt = fut.result()
-                            pending[other] = nxt
-                            _ingest(res)
-                        in_flight = (cur, sp_executor.submit(_step_and_fetch, cur, acts_np, probs_np))
-                        cur = 1 - cur
-                    if in_flight is not None:
-                        other, fut = in_flight
-                        res, nxt = fut.result()
-                        pending[other] = nxt
-                        _ingest(res)
-                else:
-                    while collected < n_steps_iter:
-                        acts_np, probs_np = _sample_batch(*pending[0])
-                        res, nxt = _step_and_fetch(0, acts_np, probs_np)
-                        pending[0] = nxt
-                        _ingest(res)
-
+            # 1. Double-Buffered 3-Stream Self-Play Hand Collection
+            rollout = rollout_runner.collect_iteration(model, infer_model, use_cuda_compile, n_steps_iter)
+            collected = rollout.collected
+            iter_hands = rollout.hands
             total_hands += iter_hands
             total_steps += collected
-            t_sp = time.perf_counter() - t_iter
+            t_sp = rollout.elapsed_sec
 
             if collected == 0:
                 continue
 
-            b_obs_np = np.concatenate(c_obs, axis=0)
-            b_mask_np = np.concatenate(c_mask, axis=0)
-            b_act_np = np.concatenate(c_act, axis=0)
-            b_prob_np = np.concatenate(c_prob, axis=0)
-            b_seat_np = np.concatenate(c_seat, axis=0)
-            b_ep_np = np.concatenate(c_ep, axis=0)
-            b_rew_norm = np.concatenate(c_rew, axis=0) / REWARD_SCALE_BB
+            b_obs_np = rollout.obs
+            b_mask_np = rollout.mask
+            b_act_np = rollout.actions
+            b_prob_np = rollout.behav_probs
+            b_seat_np = rollout.seats
+            b_ep_np = rollout.episode_ids
+            b_rew_norm = rollout.rewards / REWARD_SCALE_BB
 
             # 2. Compute R-NaD Reward-Transformed V-trace Returns & Advantages
+            # Fuse `(log_pi_a, log_reg_a, cur_vals)` into 1 D2H and `(v_tgt, adv, rho)` into 1 H2D.
             with torch.no_grad():
                 obs_all = torch.from_numpy(b_obs_np).to(device)
                 mask_all = torch.from_numpy(b_mask_np).to(device)
@@ -617,35 +540,43 @@ def run_train(
                     reg_logits, _ = reg_model(obs_all)
                 log_pi_all = F.log_softmax(HoldemNet.mask_logits(cur_logits.float(), mask_all), dim=-1)
                 log_reg_all = F.log_softmax(HoldemNet.mask_logits(reg_logits.float(), mask_all), dim=-1)
-                log_pi_a = log_pi_all.gather(1, act_all.unsqueeze(1)).squeeze(1).cpu().numpy()
-                log_reg_a = log_reg_all.gather(1, act_all.unsqueeze(1)).squeeze(1).cpu().numpy()
-                vals_np = cur_vals.float().squeeze(-1).cpu().numpy()
+                vtrace_packed = torch.stack(
+                    (
+                        log_pi_all.gather(1, act_all.unsqueeze(1)).squeeze(1),
+                        log_reg_all.gather(1, act_all.unsqueeze(1)).squeeze(1),
+                        cur_vals.float().squeeze(-1),
+                    ),
+                    dim=0,
+                ).cpu().numpy()
+                log_pi_a, log_reg_a, vals_np = vtrace_packed[0], vtrace_packed[1], vtrace_packed[2]
 
             v_tgt_np, adv_np, rho_np = _compute_rnad_vtrace_targets(
                 b_ep_np, b_seat_np, b_rew_norm, vals_np, log_pi_a, log_reg_a, b_prob_np, prof.eta_reg
             )
 
-            v_tgt_all = torch.from_numpy(v_tgt_np).to(device)
-            adv_all = torch.from_numpy(adv_np).to(device)
-            rho_all = torch.from_numpy(rho_np).to(device)
+            targets_all = torch.from_numpy(np.stack((v_tgt_np, adv_np, rho_np), axis=0)).to(device)
+            v_tgt_all, adv_all, rho_all = targets_all[0], targets_all[1], targets_all[2]
 
             # 3. NeuRD Policy + Huber Value Minibatch Updates (step-based cosine LR)
+            # Uses on-device `torch.randperm` (zero minibatch H2D) and GPU scalar accumulators
+            # (1 batched D2H at epoch end instead of 3 `.item()` sync stalls per minibatch).
             if did_resume:
                 resumed_train_iters += 1
             lr_now, schedule_lr = _update_lr()
             model.train()
             mbs = prof.mini_batch_size
             n_tot = len(b_obs_np)
-            pi_sum = v_sum = ent_sum = 0.0
+            pi_acc = torch.zeros((), dtype=torch.float32, device=device)
+            v_acc = torch.zeros((), dtype=torch.float32, device=device)
+            ent_acc = torch.zeros((), dtype=torch.float32, device=device)
             n_updates = 0
 
             for _ in range(prof.epochs_per_iter):
-                perm = rng.permutation(n_tot)
+                perm = torch.randperm(n_tot, device=device)
                 for start in range(0, n_tot, mbs):
-                    idx_np = perm[start : start + mbs]
-                    if len(idx_np) < mbs and use_cuda_compile:
+                    idx_t = perm[start : start + mbs]
+                    if idx_t.numel() < mbs and use_cuda_compile:
                         continue  # Keep static shape for CUDA Graph
-                    idx_t = torch.from_numpy(idx_np).to(device)
                     mb_obs = obs_all[idx_t]
                     mb_mask = mask_all[idx_t]
                     mb_act = act_all[idx_t]
@@ -669,11 +600,17 @@ def run_train(
                     optimizer.step()
                     _ema_update(target_model, model, prof.ema_tau)
 
-                    pi_sum += pi_loss.item()
-                    v_sum += v_loss.item()
-                    ent_sum += ent.item()
+                    with torch.no_grad():
+                        pi_acc += pi_loss.detach()
+                        v_acc += v_loss.detach()
+                        ent_acc += ent.detach()
                     n_updates += 1
                     total_grad_steps += 1
+
+            if n_updates > 0:
+                pi_sum, v_sum, ent_sum = torch.stack((pi_acc, v_acc, ent_acc)).cpu().tolist()
+            else:
+                pi_sum = v_sum = ent_sum = 0.0
 
             # 4. R-NaD Outer Fixed-Point Anchor Sync (pi_reg <- pi_target)
             sync_tag = ""
@@ -705,8 +642,7 @@ def run_train(
     finally:
         if iter_idx > last_saved_iter:
             _save_latest(last_schedule_lr)
-        if sp_executor is not None:
-            sp_executor.shutdown(wait=True)
+        rollout_runner.close()
 
     if interrupted:
         return best_path if best_path.exists() else latest_path

@@ -2,6 +2,7 @@
 //!
 //! Pure Rust (zero PyO3 / NumPy dependency). Games plug in by implementing `TrainingGame`.
 
+use half::f16;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -82,6 +83,7 @@ struct SelfPlaySlot<G: TrainingGame> {
     history: Vec<RecordedMove>,
     steps: u32,
     pending_obs: Vec<f32>,
+    scratch_logits: Vec<f32>,
     scratch_legal: Vec<usize>,
     rng: StdRng,
 }
@@ -98,6 +100,7 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
             history: Vec::with_capacity(96),
             steps: 0,
             pending_obs: Vec::new(),
+            scratch_logits: vec![0.0; G::ACTION_DIM],
             scratch_legal: Vec::with_capacity(32),
             rng,
         };
@@ -213,6 +216,41 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
         }
     }
 
+    /// Zero-allocation FP16 step: decodes packed binary16 `[logits | rel_vals]` into reusable
+    /// per-slot scratch buffers, advances MCTS, and encodes the next observation as binary16 bits.
+    fn step_eval_into_f16(
+        &mut self,
+        eval_row_bits: &[u16],
+        num_players: usize,
+        cfg: GumbelConfig,
+        augment: bool,
+        obs_out_bits: &mut [u16],
+    ) -> (Vec<CompletedSample>, usize, u64) {
+        let mut logits = std::mem::take(&mut self.scratch_logits);
+        logits.resize(G::ACTION_DIM, 0.0);
+        for (dst, &bits) in logits.iter_mut().zip(&eval_row_bits[..G::ACTION_DIM]) {
+            let v = f16::from_bits(bits).to_f32();
+            *dst = if v.is_finite() { v } else { 0.0 };
+        }
+        let mut rel_vals = [0.0f32; MAX_SEATS];
+        for (dst, &bits) in rel_vals
+            .iter_mut()
+            .zip(&eval_row_bits[G::ACTION_DIM..G::ACTION_DIM + MAX_SEATS])
+        {
+            let v = f16::from_bits(bits).to_f32();
+            *dst = if v.is_finite() { v } else { 0.0 };
+        }
+        let mut obs_f32 = std::mem::take(&mut self.pending_obs);
+        obs_f32.resize(G::OBS_DIM, 0.0);
+        let res = self.step_eval_into(&logits, &rel_vals, num_players, cfg, augment, &mut obs_f32);
+        for (dst, &v) in obs_out_bits.iter_mut().zip(&obs_f32) {
+            *dst = f16::from_f32(v).to_bits();
+        }
+        self.pending_obs = obs_f32;
+        self.scratch_logits = logits;
+        res
+    }
+
     fn step_eval(
         &mut self,
         logits: &[f32],
@@ -283,6 +321,24 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
         Ok(())
     }
 
+    /// Write all slots' pending observations encoded as IEEE-754 binary16 (`u16` bits) directly
+    /// into a caller-owned buffer (e.g. a CUDA pinned FP16 staging view) in parallel via Rayon.
+    pub fn write_current_obs_into_f16(&self, out_flat_bits: &mut [u16]) -> Result<(), String> {
+        let expected = self.slots.len() * G::OBS_DIM;
+        if out_flat_bits.len() != expected {
+            return Err(format!(
+                "expected obs_f16 buffer len {expected}, got {}",
+                out_flat_bits.len()
+            ));
+        }
+        for (dst, slot) in out_flat_bits.chunks_exact_mut(G::OBS_DIM).zip(&self.slots) {
+            for (d, &v) in dst.iter_mut().zip(&slot.pending_obs) {
+                *d = f16::from_f32(v).to_bits();
+            }
+        }
+        Ok(())
+    }
+
     /// Fused step + next-obs write using a single packed `[N, ACTION_DIM + MAX_SEATS]` eval buffer.
     ///
     /// Eliminates:
@@ -324,6 +380,51 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
                 let l = &row[..G::ACTION_DIM];
                 let v = &row[G::ACTION_DIM..eval_stride];
                 slot.step_eval_into(l, v, num_players, cfg, augment, obs_dst)
+            })
+            .collect();
+
+        Ok(Self::pack_completed_batch(per_slot))
+    }
+
+    /// Zero-copy FP16 variant of [`Self::step_packed_into`].
+    ///
+    /// Reads binary16 `[N, ACTION_DIM + MAX_SEATS]` evals (`u16` bits) and writes binary16
+    /// `[N, OBS_DIM]` next observations directly into caller-owned pinned FP16 memory across
+    /// Rayon workers, halving both H2D and D2H PCIe payloads with zero Python-side casting.
+    pub fn step_packed_into_f16(
+        &mut self,
+        eval_packed_bits: &[u16],
+        next_obs_out_bits: &mut [u16],
+    ) -> Result<SelfPlayBatch, String> {
+        let n = self.slots.len();
+        let eval_stride = G::ACTION_DIM + MAX_SEATS;
+        if eval_packed_bits.len() != n * eval_stride {
+            return Err(format!(
+                "expected packed eval_f16 len {}, got {}",
+                n * eval_stride,
+                eval_packed_bits.len()
+            ));
+        }
+        if next_obs_out_bits.len() != n * G::OBS_DIM {
+            return Err(format!(
+                "expected next_obs_f16 buffer len {}, got {}",
+                n * G::OBS_DIM,
+                next_obs_out_bits.len()
+            ));
+        }
+
+        let num_players = self.num_players;
+        let cfg = self.cfg;
+        let augment = self.augment;
+
+        let per_slot: Vec<(Vec<CompletedSample>, usize, u64)> = self
+            .slots
+            .par_iter_mut()
+            .zip(next_obs_out_bits.par_chunks_exact_mut(G::OBS_DIM))
+            .enumerate()
+            .map(|(i, (slot, obs_dst_bits))| {
+                let row = &eval_packed_bits[i * eval_stride..(i + 1) * eval_stride];
+                slot.step_eval_into_f16(row, num_players, cfg, augment, obs_dst_bits)
             })
             .collect();
 
@@ -631,6 +732,47 @@ impl<G: TrainingGame> BatchedEvalEngine<G> {
             if pos != usize::MAX {
                 let l = &logits_flat[pos * G::ACTION_DIM..(pos + 1) * G::ACTION_DIM];
                 let v = &values_flat[pos * MAX_SEATS..(pos + 1) * MAX_SEATS];
+                g.feed_eval(l, v, num_players, cfg_hero, cfg_opp, opponent, opp_is_external);
+            }
+        });
+
+        self.active_indices.retain(|&idx| !self.games[idx].finished);
+        Ok(self.active_indices.is_empty())
+    }
+
+    /// Fused evaluation step consuming a single `[M, ACTION_DIM + MAX_SEATS]` packed array
+    /// so Python evaluators perform one D2H transfer instead of two.
+    pub fn apply_eval_packed(&mut self, eval_packed: &[f32]) -> Result<bool, String> {
+        let m = self.active_indices.len();
+        if m == 0 {
+            return Ok(true);
+        }
+        let eval_stride = G::ACTION_DIM + MAX_SEATS;
+        if eval_packed.len() != m * eval_stride {
+            return Err(format!(
+                "expected packed eval len {}, got {}",
+                m * eval_stride,
+                eval_packed.len()
+            ));
+        }
+
+        let num_players = self.num_players;
+        let cfg_hero = self.cfg_hero;
+        let cfg_opp = self.cfg_opp;
+        let opponent = &self.opponent;
+        let opp_is_external = self.opp_is_external;
+
+        let mut slot_pos = vec![usize::MAX; self.games.len()];
+        for (pos, &g_idx) in self.active_indices.iter().enumerate() {
+            slot_pos[g_idx] = pos;
+        }
+
+        self.games.par_iter_mut().enumerate().for_each(|(g_idx, g)| {
+            let pos = slot_pos[g_idx];
+            if pos != usize::MAX {
+                let row = &eval_packed[pos * eval_stride..(pos + 1) * eval_stride];
+                let l = &row[..G::ACTION_DIM];
+                let v = &row[G::ACTION_DIM..eval_stride];
                 g.feed_eval(l, v, num_players, cfg_hero, cfg_opp, opponent, opp_is_external);
             }
         });

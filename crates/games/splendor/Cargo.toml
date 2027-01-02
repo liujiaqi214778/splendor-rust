@@ -13,3 +13,6 @@ boardgame-utils = { path = "../../utils" }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+half.workspace = true

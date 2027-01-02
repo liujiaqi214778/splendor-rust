@@ -602,4 +602,78 @@ mod tests {
         }
         assert_eq!(ev.summary().total_hands, 16);
     }
+
+    #[test]
+    fn rnad_step_packed_into_and_f16_match_reference() {
+        let num_envs = 12;
+        let num_players = 6;
+        let mut ref_pool = RnadRolloutEngine::<HoldemRnadGame>::new(num_envs, num_players, 99).unwrap();
+        let mut f32_pool = RnadRolloutEngine::<HoldemRnadGame>::new(num_envs, num_players, 99).unwrap();
+        let mut f16_pool = RnadRolloutEngine::<HoldemRnadGame>::new(num_envs, num_players, 99).unwrap();
+
+        let mut obs_f32 = vec![0.0f32; num_envs * encoding::OBS_DIM];
+        let mut mask_f32 = vec![false; num_envs * encoding::ACTION_DIM];
+        f32_pool
+            .write_current_obs_and_mask_into(&mut obs_f32, &mut mask_f32)
+            .unwrap();
+
+        let mut obs_f16 = vec![0u16; num_envs * encoding::OBS_DIM];
+        let mut mask_f16 = vec![false; num_envs * encoding::ACTION_DIM];
+        f16_pool
+            .write_current_obs_and_mask_into_f16(&mut obs_f16, &mut mask_f16)
+            .unwrap();
+
+        let (ref_obs, ref_mask) = ref_pool.current_obs_and_mask();
+        assert_eq!(obs_f32, ref_obs);
+        assert_eq!(mask_f32, ref_mask);
+        assert_eq!(mask_f16, ref_mask);
+        for (&bits, &v) in obs_f16.iter().zip(&ref_obs) {
+            let dec = half::f16::from_bits(bits).to_f32();
+            assert!((dec - v).abs() <= 1e-2, "f16 init mismatch: dec={dec}, ref={v}");
+        }
+
+        for step_i in 0..30 {
+            let (_obs_ref, mask_ref) = ref_pool.current_obs_and_mask();
+            let mut actions = Vec::with_capacity(num_envs);
+            let mut probs = Vec::with_capacity(num_envs);
+            let mut packed = Vec::with_capacity(num_envs * 2);
+            for i in 0..num_envs {
+                let row = &mask_ref[i * encoding::ACTION_DIM..(i + 1) * encoding::ACTION_DIM];
+                let legal: Vec<usize> = row.iter().enumerate().filter_map(|(a, &ok)| ok.then_some(a)).collect();
+                let act = legal[(step_i + i) % legal.len()] as i64;
+                let prob = 0.25 + ((i % 4) as f32) * 0.15;
+                actions.push(act);
+                probs.push(prob);
+                packed.push(act as f32);
+                packed.push(prob);
+            }
+
+            let b_ref = ref_pool.step(&actions, &probs).unwrap();
+            let b_f32 = f32_pool.step_packed_into(&packed, &mut obs_f32, &mut mask_f32).unwrap();
+            let b_f16 = f16_pool
+                .step_packed_into_f16(&packed, &mut obs_f16, &mut mask_f16)
+                .unwrap();
+
+            let (next_ref_obs, next_ref_mask) = ref_pool.current_obs_and_mask();
+            assert_eq!(obs_f32, next_ref_obs);
+            assert_eq!(mask_f32, next_ref_mask);
+            assert_eq!(mask_f16, next_ref_mask);
+            for (&bits, &v) in obs_f16.iter().zip(&next_ref_obs) {
+                let dec = half::f16::from_bits(bits).to_f32();
+                assert!((dec - v).abs() <= 1e-2, "f16 step mismatch: dec={dec}, ref={v}");
+            }
+
+            for b in [&b_f32, &b_f16] {
+                assert_eq!(b.num_steps, b_ref.num_steps);
+                assert_eq!(b.completed_episodes, b_ref.completed_episodes);
+                assert_eq!(b.obs, b_ref.obs);
+                assert_eq!(b.mask, b_ref.mask);
+                assert_eq!(b.actions, b_ref.actions);
+                assert_eq!(b.behav_probs, b_ref.behav_probs);
+                assert_eq!(b.seats, b_ref.seats);
+                assert_eq!(b.episode_ids, b_ref.episode_ids);
+                assert_eq!(b.rewards, b_ref.rewards);
+            }
+        }
+    }
 }

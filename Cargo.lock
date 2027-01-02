@@ -510,6 +510,7 @@ dependencies = [
 name = "boardgame-engine"
 version = "0.1.0"
 dependencies = [
+ "half",
  "rand 0.9.5",
  "rayon",
  "serde",
@@ -534,6 +535,7 @@ name = "boardgame-holdem"
 version = "0.1.0"
 dependencies = [
  "boardgame-engine",
+ "half",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -583,6 +585,7 @@ version = "0.1.0"
 dependencies = [
  "boardgame-engine",
  "boardgame-utils",
+ "half",
  "rand 0.9.5",
  "serde",
  "serde_json",

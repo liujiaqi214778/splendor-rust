@@ -46,6 +46,8 @@ def _run_pool(
     if opp_model is not None:
         opp_model.eval()
 
+    use_packed = hasattr(pool, "apply_eval_packed")
+    eval_cols = hero_model.action_dim + hero_model.value_dim
     while not pool.is_done():
         obs_np, is_hero = pool.pending_batch()
         n = len(obs_np)
@@ -54,20 +56,23 @@ def _run_pool(
         if opp_model is None or bool(np.all(is_hero)):
             with _infer_ctx(device):
                 l_t, v_t, _ = hero_model(torch.from_numpy(obs_np).to(device))
-            logits_np = l_t.float().cpu().numpy()
-            vals_np = v_t.float().cpu().numpy()
+            # Single fused D2H transfer instead of two sequential sync barriers.
+            packed_np = torch.cat((l_t.float(), v_t.float()), dim=-1).cpu().numpy()
         else:
-            logits_np = np.empty((n, hero_model.action_dim), dtype=np.float32)
-            vals_np = np.empty((n, hero_model.value_dim), dtype=np.float32)
+            packed_np = np.empty((n, eval_cols), dtype=np.float32)
             for idx, net in ((np.where(is_hero)[0], hero_model), (np.where(~is_hero)[0], opp_model)):
                 if len(idx) == 0:
                     continue
                 with _infer_ctx(device):
                     l_t, v_t, _ = net(torch.from_numpy(obs_np[idx]).to(device))
-                logits_np[idx] = l_t.float().cpu().numpy()
-                vals_np[idx] = v_t.float().cpu().numpy()
+                packed_np[idx] = torch.cat((l_t.float(), v_t.float()), dim=-1).cpu().numpy()
 
-        pool.apply_eval(logits_np, vals_np)
+        if use_packed:
+            pool.apply_eval_packed(packed_np)
+        else:
+            logits_np = np.ascontiguousarray(packed_np[:, : hero_model.action_dim])
+            vals_np = np.ascontiguousarray(packed_np[:, hero_model.action_dim :])
+            pool.apply_eval(logits_np, vals_np)
 
     wr, dr, avg_rnd, avg_win_rnd, v_mse, v_brier, total_g = pool.summary()
     return {
