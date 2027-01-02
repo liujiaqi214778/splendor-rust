@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.2" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="6" y="6" width="948" height="388" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="480" y="33" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">BatchedEvalPool — Cross-Game Batched GPU Evaluation</text>
+  <text x="480" y="51" text-anchor="middle" font-size="11.5" fill="#64748B">Inverts MCTS control flow: N duplicate-deal games pause at every leaf and share one batched GPU forward</text>
+
+  <!-- ==================== LEFT: Rust BatchedEvalEngine ==================== -->
+  <rect x="20" y="66" width="410" height="278" rx="12" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="36" y="86" font-size="12" font-weight="700" fill="#1E3A8A">Rust: BatchedEvalEngine (Rayon Parallel)</text>
+
+  <g filter="url(#sh)">
+    <!-- L1: N Duplicate Games -->
+    <rect x="36" y="96" width="378" height="62" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+    <text x="225" y="116" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">N Duplicate-Deal Games (deals × players)</text>
+    <rect x="52" y="126" width="76" height="22" rx="5" fill="#DBEAFE"/>
+    <text x="90" y="141" text-anchor="middle" font-size="10.2" font-weight="600" fill="#1D4ED8">Game 0</text>
+    <rect x="138" y="126" width="76" height="22" rx="5" fill="#DBEAFE"/>
+    <text x="176" y="141" text-anchor="middle" font-size="10.2" font-weight="600" fill="#1D4ED8">Game 1</text>
+    <text x="234" y="141" text-anchor="middle" font-size="12" font-weight="700" fill="#64748B">···</text>
+    <rect x="254" y="126" width="72" height="22" rx="5" fill="#DBEAFE"/>
+    <text x="290" y="141" text-anchor="middle" font-size="10.2" font-weight="600" fill="#1D4ED8">Game M</text>
+    <rect x="334" y="126" width="66" height="22" rx="5" fill="#E2E8F0"/>
+    <text x="367" y="141" text-anchor="middle" font-size="10.2" font-weight="600" fill="#475569">Done</text>
+
+    <!-- L2: State Machine Pause -->
+    <rect x="36" y="182" width="378" height="72" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+    <text x="225" y="203" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">Pause-at-Leaf GumbelTree State Machine</text>
+    <text x="225" y="222" text-anchor="middle" font-size="10.5" fill="#475569">Advance rules / builtins until NN eval needed</text>
+    <text x="225" y="240" text-anchor="middle" font-size="10.5" fill="#2563EB">Park pending_obs[541] + is_hero flag</text>
+
+    <!-- L3: Summary -->
+    <rect x="36" y="278" width="378" height="52" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
+    <text x="225" y="299" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">All Games Done → summary()</text>
+    <text x="225" y="317" text-anchor="middle" font-size="10.5" fill="#047857">Win rate · Draw rate · Avg rounds · Value Brier/MSE</text>
+  </g>
+  <line x1="225" y1="158" x2="225" y2="177" stroke="#2563EB" stroke-width="1.9" marker-end="url(#arr-b)"/>
+  <line x1="225" y1="254" x2="225" y2="273" stroke="#059669" stroke-width="1.9" stroke-dasharray="4 3" marker-end="url(#arr-g)"/>
+
+  <!-- ==================== CENTER: PyO3 FFI Bridge ==================== -->
+  <!-- Forward -->
+  <line x1="414" y1="146" x2="585" y2="146" stroke="#2563EB" stroke-width="2.3" marker-end="url(#arr-b)"/>
+  <text x="502" y="128" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1D4ED8">pending_batch()</text>
+  <text x="502" y="140" text-anchor="middle" font-size="9.8" fill="#1E40AF">obs [M, 541] + is_hero</text>
+  <text x="502" y="160" text-anchor="middle" font-size="9.5" fill="#64748B">Pack all M active games</text>
+
+  <!-- Return -->
+  <line x1="590" y1="234" x2="419" y2="234" stroke="#059669" stroke-width="2.3" marker-end="url(#arr-g)"/>
+  <text x="502" y="224" text-anchor="middle" font-size="10.8" font-weight="700" fill="#047857">apply_eval_packed()</text>
+  <text x="502" y="248" text-anchor="middle" font-size="9.8" fill="#065F46">packed [M, 76]</text>
+  <text x="502" y="261" text-anchor="middle" font-size="9.5" fill="#64748B">Rayon feed_eval in parallel</text>
+
+  <!-- ==================== RIGHT: Python GPU Evaluator ==================== -->
+  <rect x="574" y="66" width="366" height="278" rx="12" fill="#FAF5FF" stroke="#8B5CF6" stroke-width="1.6"/>
+  <text x="757" y="86" text-anchor="middle" font-size="12" font-weight="700" fill="#4C1D95">Python: evaluate.py (PyTorch GPU)</text>
+
+  <g filter="url(#sh)">
+    <!-- R1: Split -->
+    <rect x="590" y="96" width="334" height="54" rx="8" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.4"/>
+    <text x="757" y="117" text-anchor="middle" font-size="11.8" font-weight="700" fill="#5B21B6">Split Batch by is_hero Mask</text>
+    <text x="757" y="136" text-anchor="middle" font-size="10.3" fill="#475569">Group Hero rows &amp; Opponent rows</text>
+
+    <!-- R2a: Hero Model -->
+    <rect x="590" y="176" width="158" height="78" rx="8" fill="#F3E8FF" stroke="#7C3AED" stroke-width="1.5"/>
+    <text x="669" y="198" text-anchor="middle" font-size="11.8" font-weight="700" fill="#4C1D95">Hero Model</text>
+    <text x="669" y="217" text-anchor="middle" font-size="10.3" fill="#5B21B6">.pt or .onnx on GPU</text>
+    <text x="669" y="236" text-anchor="middle" font-size="10.2" fill="#6D28D9">Batched FP16 / BF16</text>
+
+    <!-- R2b: Opp Model -->
+    <rect x="766" y="176" width="158" height="78" rx="8" fill="#F3E8FF" stroke="#7C3AED" stroke-width="1.5"/>
+    <text x="845" y="198" text-anchor="middle" font-size="11.8" font-weight="700" fill="#4C1D95">Opponent Model</text>
+    <text x="845" y="217" text-anchor="middle" font-size="10.3" fill="#5B21B6">.pt or .onnx on GPU</text>
+    <text x="845" y="236" text-anchor="middle" font-size="10.2" fill="#6D28D9">(or builtin in Rust)</text>
+
+    <!-- R3: Scatter -->
+    <rect x="590" y="278" width="334" height="52" rx="8" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.4"/>
+    <text x="757" y="299" text-anchor="middle" font-size="11.8" font-weight="700" fill="#5B21B6">Fuse &amp; Scatter → packed [M, 76]</text>
+    <text x="757" y="317" text-anchor="middle" font-size="10.3" fill="#475569">Single D2H transfer (logits + values)</text>
+  </g>
+  <line x1="669" y1="150" x2="669" y2="171" stroke="#7C3AED" stroke-width="1.8" marker-end="url(#arr-p)"/>
+  <line x1="845" y1="150" x2="845" y2="171" stroke="#7C3AED" stroke-width="1.8" marker-end="url(#arr-p)"/>
+  <line x1="669" y1="254" x2="669" y2="273" stroke="#7C3AED" stroke-width="1.8" marker-end="url(#arr-p)"/>
+  <line x1="845" y1="254" x2="845" y2="273" stroke="#7C3AED" stroke-width="1.8" marker-end="url(#arr-p)"/>
+
+  <!-- ==================== FOOTER ==================== -->
+  <rect x="20" y="356" width="920" height="28" rx="7" fill="#EEF2FF" stroke="#6366F1" stroke-width="1.3"/>
+  <text x="480" y="374" text-anchor="middle" font-size="11" font-weight="600" fill="#312E81">Loop repeats every leaf until all N games finish — saturates GPU with large batches (vs CPU onnx_tests running small batch K per thread)</text>
+</svg>

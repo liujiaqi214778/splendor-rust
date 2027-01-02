@@ -73,9 +73,13 @@ uv run python export_onnx.py --checkpoint checkpoints/az_p2_1/best.pt
 
 ---
 
-## 4. 4-Layer Benchmark Suite
+## 4. 4-Layer Benchmark Suite & ONNX Head-to-Head Evaluation
 
 All evaluations use **Duplicate Deals** (identical shuffled deck rotated across all seats) to cut card-luck variance.
+
+![BatchedEvalPool Cross-Game GPU Evaluation](../../docs/assets/batched_eval_pool.svg)
+
+`BatchedEvalPool` (`crates/engine/training.rs::BatchedEvalEngine`, exposed via PyO3) runs `deals × players` games concurrently in Rust and pauses every game's `GumbelTree` whenever a leaf needs neural evaluation, packing all active observations into one `[M, 541]` GPU batch per step.
 
 1. **Sanity Floor (`0-sim`)**: `vs Random`, `vs Heuristic (0-ply)`, `vs Strong1Ply (1-ply)`
 2. **Strong Search Baseline**: `vs HeuristicMCTS-128` (pure-Rust lookahead search)
@@ -83,18 +87,18 @@ All evaluations use **Duplicate Deals** (identical shuffled deck rotated across 
 4. **MCTS Scaling & Calibration**: `32-sim vs 0-sim` and `128-sim vs 32-sim` self-duels, average winning rounds (top human 2P ≈ 22–24), and Value Brier/MSE
 
 ```bash
-# Python 4-layer benchmark:
+# 1. Python 4-layer benchmark on a .pt checkpoint (GPU-batched via PyO3 BatchedEvalPool):
 cd training/splendor
 uv run python evaluate.py --checkpoint checkpoints/az_p2_1/best.pt --deals 50
 
-# Deployed Rust ONNX + parallel MCTS vs legacy PPO or HeuristicMCTS (from repo root):
+# 2. Deployed Rust ONNX head-to-head benchmark (pure-Rust `tract-onnx` CPU multi-threaded, from repo root):
 TEST_ONNX_MODEL=models/splendor/splendor_az_p2_3m.onnx BENCH_OPP=models/splendor/splendor_ppo_2.onnx \
   BENCH_PLAYERS=2 BENCH_GAMES=100 TEST_MCTS_SIMS=64 \
-  cargo test --release -p boardgame-server onnx_tests -- --nocapture
+  cargo test --release -p boardgame-server --lib onnx_tests -- --nocapture
 
 TEST_ONNX_MODEL=models/splendor/splendor_az_p2_3m.onnx BENCH_OPP=heuristic_mcts \
   BENCH_PLAYERS=2 BENCH_GAMES=100 TEST_MCTS_SIMS=64 \
-  cargo test --release -p boardgame-server onnx_tests -- --nocapture
+  cargo test --release -p boardgame-server --lib onnx_tests -- --nocapture
 ```
 
 ---
