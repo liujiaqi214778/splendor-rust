@@ -5,7 +5,10 @@
 
 mod admin;
 mod handlers;
+#[cfg(test)]
+mod tests;
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -49,14 +52,51 @@ pub(super) struct DisconnectedSession {
 }
 
 pub(super) struct LobbyInner {
-    pub(super) players: HashMap<String, PlayerEntry>,
+    /// Sorted by player name so paginated lobby listings slice directly without `O(P log P)` sorting.
+    pub(super) players: BTreeMap<String, PlayerEntry>,
     pub(super) disconnected_sessions: HashMap<String, DisconnectedSession>,
     pub(super) conn_to_name: HashMap<u64, String>,
     pub(super) rooms: BTreeMap<u32, Arc<Room>>,
+    /// Secondary per-game index (keyed by lowercased canonical game name) for `O(1)` filtered counts
+    /// and direct paginated slicing without scanning all rooms.
+    pub(super) rooms_by_game: HashMap<String, BTreeMap<u32, Arc<Room>>>,
     pub(super) next_room_id: u32,
     pub(super) locked: bool,
     pub(super) total_attempts: u64,
     pub(super) total_logins: u64,
+}
+
+impl LobbyInner {
+    pub(super) fn insert_room(&mut self, room: Arc<Room>) {
+        let rid = room.room_id;
+        let key = room.game_name().to_ascii_lowercase();
+        self.rooms_by_game
+            .entry(key)
+            .or_default()
+            .insert(rid, room.clone());
+        self.rooms.insert(rid, room);
+    }
+
+    pub(super) fn remove_room_if_same(&mut self, room: &Arc<Room>) -> bool {
+        let rid = room.room_id;
+        if self
+            .rooms
+            .get(&rid)
+            .is_some_and(|existing| Arc::ptr_eq(existing, room))
+        {
+            self.rooms.remove(&rid);
+            let key = room.game_name().to_ascii_lowercase();
+            if let Some(by_game) = self.rooms_by_game.get_mut(&key) {
+                by_game.remove(&rid);
+                if by_game.is_empty() {
+                    self.rooms_by_game.remove(&key);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub struct LobbyManager {
@@ -67,6 +107,7 @@ pub struct LobbyManager {
     reconnect_grace_sec: AtomicU64,
     initial_room_ids: HashSet<u32>,
     pub(super) registry: GameRegistry,
+    game_specs_json: Value,
     pub(super) compute: ComputePool,
     pub(super) bot_catalog: BotCatalog,
     pub(super) started_at: Instant,
@@ -113,17 +154,21 @@ impl LobbyManager {
             .get(default_game)
             .expect("default game must be registered");
         let mut rooms = BTreeMap::new();
+        let mut rooms_by_game: HashMap<String, BTreeMap<u32, Arc<Room>>> = HashMap::new();
         let mut initial_room_ids = HashSet::new();
         let mut next_rid = 0u32;
         for &(game_name, count) in initial_rooms {
             let factory = registry
                 .get(game_name)
                 .expect("initial room game must be registered");
+            let game_key = factory.name().to_ascii_lowercase();
             for _ in 0..count {
-                rooms.insert(
-                    next_rid,
-                    Room::new(next_rid, factory.clone(), compute.clone(), turn_timeout_override),
-                );
+                let room = Room::new(next_rid, factory.clone(), compute.clone(), turn_timeout_override);
+                rooms_by_game
+                    .entry(game_key.clone())
+                    .or_default()
+                    .insert(next_rid, room.clone());
+                rooms.insert(next_rid, room);
                 initial_room_ids.insert(next_rid);
                 next_rid += 1;
             }
@@ -132,6 +177,8 @@ impl LobbyManager {
         let bot_catalog = bot_catalog
             .with_compute_pool(compute.clone())
             .with_registry(registry.clone());
+        let game_specs_json =
+            serde_json::to_value(registry.list_specs()).unwrap_or_else(|_| json!([]));
 
         Arc::new(Self {
             max_players,
@@ -141,14 +188,16 @@ impl LobbyManager {
             reconnect_grace_sec: AtomicU64::new(DEFAULT_RECONNECT_GRACE_SEC),
             initial_room_ids,
             registry,
+            game_specs_json,
             compute,
             bot_catalog,
             started_at: Instant::now(),
             inner: RwLock::new(LobbyInner {
-                players: HashMap::new(),
+                players: BTreeMap::new(),
                 disconnected_sessions: HashMap::new(),
                 conn_to_name: HashMap::new(),
                 rooms,
+                rooms_by_game,
                 next_room_id: next_rid,
                 locked: false,
                 total_attempts: 0,
@@ -172,11 +221,7 @@ impl LobbyManager {
         }
         if room.retire_if_empty().await {
             let mut g = self.write_inner();
-            if g.rooms
-                .get(&room.room_id)
-                .is_some_and(|existing| Arc::ptr_eq(existing, room))
-            {
-                g.rooms.remove(&room.room_id);
+            if g.remove_room_if_same(room) {
                 info!("Garbage-collected empty dynamic Room #{}", room.room_id);
             }
         }
@@ -227,6 +272,9 @@ impl LobbyManager {
 
     /// Build a lean, strictly paginated lobby snapshot from cached `Arc<RoomSummary>` values
     /// without acquiring any Room's gameplay Mutex.
+    ///
+    /// Uses pre-sorted `BTreeMap` player/room indexes and per-player room lookups so page-0
+    /// refreshes scale with page limits (`O(limit_p * log R + limit_r)`) instead of `O(P log P + R)`.
     pub fn lobby_snapshot_page(
         &self,
         room_offset: usize,
@@ -237,67 +285,84 @@ impl LobbyManager {
     ) -> Value {
         let clamped_room_limit = room_limit.clamp(1, MAX_LOBBY_ROOM_LIMIT);
         let clamped_player_limit = player_limit.clamp(1, MAX_LOBBY_PLAYER_LIMIT);
+        let game_filter_key = game_filter.map(str::to_ascii_lowercase);
 
-        let (mut players_meta, rooms) = {
+        let (total_players, total_rooms, page_players, page_rooms, player_rooms) = {
             let g = self.read_inner();
-            let players: Vec<(String, Option<u32>)> = g
-                .players
-                .values()
-                .map(|e| (e.name.clone(), e.room_id))
-                .collect();
-            let rooms: Vec<Arc<Room>> = g.rooms.values().cloned().collect();
-            (players, rooms)
+            let total_players = g.players.len();
+
+            let mut page_players: Vec<(String, Option<u32>)> =
+                Vec::with_capacity(clamped_player_limit.min(total_players));
+            let mut player_rooms: HashMap<u32, Arc<Room>> = HashMap::new();
+            for entry in g.players.values().skip(player_offset).take(clamped_player_limit) {
+                page_players.push((entry.name.clone(), entry.room_id));
+                if let Some(rid) = entry.room_id
+                    && let Entry::Vacant(slot) = player_rooms.entry(rid)
+                    && let Some(room) = g.rooms.get(&rid)
+                {
+                    slot.insert(room.clone());
+                }
+            }
+
+            let rooms_map = match game_filter_key.as_deref() {
+                Some(key) => g.rooms_by_game.get(key),
+                None => Some(&g.rooms),
+            };
+            let (total_rooms, page_rooms) = match rooms_map {
+                Some(map) => {
+                    let total = map.len();
+                    let rooms: Vec<Arc<Room>> = map
+                        .values()
+                        .skip(room_offset)
+                        .take(clamped_room_limit)
+                        .cloned()
+                        .collect();
+                    (total, rooms)
+                }
+                None => (0, Vec::new()),
+            };
+
+            (total_players, total_rooms, page_players, page_rooms, player_rooms)
         };
-        players_meta.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let all_summaries: Vec<Arc<RoomSummary>> =
-            rooms.into_iter().map(|r| r.summary_cached()).collect();
-
-        let mut seat_states: HashMap<&str, (bool, bool, bool)> = HashMap::new();
-        for s in &all_summaries {
-            for p in &s.players {
-                seat_states.insert(&p.name, (true, p.ready, p.status == "PLAYING"));
-            }
-            for sp in &s.spectators {
-                seat_states.entry(&sp.name).or_insert((false, false, false));
-            }
+        // Read cached `Arc<RoomSummary>` only for rooms referenced by this page, deduplicating
+        // overlap between `page_rooms` and `player_rooms`.
+        let mut summaries_by_id: HashMap<u32, Arc<RoomSummary>> =
+            HashMap::with_capacity(page_rooms.len() + player_rooms.len());
+        let mut rooms_page: Vec<LobbyRoomSummary> = Vec::with_capacity(page_rooms.len());
+        for room in &page_rooms {
+            let summary = room.summary_cached();
+            rooms_page.push(summary.to_lobby_summary());
+            summaries_by_id.insert(room.room_id, summary);
         }
-
-        let filtered_rooms: Vec<&Arc<RoomSummary>> = all_summaries
-            .iter()
-            .filter(|s| game_filter.is_none_or(|f| s.game.eq_ignore_ascii_case(f)))
-            .collect();
-        let total_rooms = filtered_rooms.len();
-        let rooms_page: Vec<LobbyRoomSummary> = filtered_rooms
-            .into_iter()
-            .skip(room_offset)
-            .take(clamped_room_limit)
-            .map(|s| s.to_lobby_summary())
-            .collect();
+        for (rid, room) in player_rooms {
+            summaries_by_id
+                .entry(rid)
+                .or_insert_with(|| room.summary_cached());
+        }
         let has_more_rooms = room_offset.saturating_add(rooms_page.len()) < total_rooms;
 
-        let total_players = players_meta.len();
-        let players_page: Vec<Value> = players_meta
+        let players_page: Vec<Value> = page_players
             .iter()
-            .skip(player_offset)
-            .take(clamped_player_limit)
             .map(|(name, room_id)| {
-                let (seated, ready, playing) = seat_states
-                    .get(name.as_str())
-                    .copied()
-                    .unwrap_or((false, false, false));
-                let status = if playing {
-                    "PLAYING"
-                } else if room_id.is_some() {
-                    if !seated {
-                        "SPECTATING"
-                    } else if ready {
-                        "READY"
-                    } else {
-                        "IN_ROOM"
-                    }
-                } else {
-                    "LOBBY"
+                let (status, ready) = match room_id {
+                    None => ("LOBBY", false),
+                    Some(rid) => match summaries_by_id
+                        .get(rid)
+                        .and_then(|s| s.players.iter().find(|p| p.name == *name))
+                    {
+                        Some(seat) => {
+                            let st = if seat.status == "PLAYING" {
+                                "PLAYING"
+                            } else if seat.ready {
+                                "READY"
+                            } else {
+                                "IN_ROOM"
+                            };
+                            (st, seat.ready)
+                        }
+                        None => ("SPECTATING", false),
+                    },
                 };
                 json!({ "name": name, "status": status, "room_id": room_id, "ready": ready })
             })
@@ -307,7 +372,7 @@ impl LobbyManager {
         json!({
             "players": players_page,
             "rooms": rooms_page,
-            "games": self.registry.list_specs(),
+            "games": self.game_specs_json,
             "total_rooms": total_rooms,
             "total_players": total_players,
             "offset": room_offset,

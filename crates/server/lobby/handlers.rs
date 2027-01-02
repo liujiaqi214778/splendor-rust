@@ -256,7 +256,7 @@ impl LobbyManager {
             let rid = g.next_room_id;
             g.next_room_id += 1;
             let room = Room::new(rid, factory, self.compute.clone(), self.turn_timeout_override);
-            g.rooms.insert(rid, room.clone());
+            g.insert_room(room.clone());
             room
         };
 
