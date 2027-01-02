@@ -149,54 +149,80 @@ mod onnx_tests {
                 AtomicUsize::new(0),
             );
             let bt0 = Instant::now();
-            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(10);
+            let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            let threads = cpus.min(10).min(num_games.max(1));
+            let active_workers = AtomicUsize::new(threads);
+
+            struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
+            impl Drop for ActiveWorkerGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
 
             std::thread::scope(|s| {
                 for _ in 0..threads {
-                    s.spawn(|| loop {
-                        let g = next_game.fetch_add(1, Ordering::Relaxed);
-                        if g >= num_games {
-                            break;
-                        }
-                        // Duplicate Deal: same deal seed across all seat rotations
-                        let deal_seed = 70000 + (g / bench_players) as u64;
-                        let g_players: Vec<String> = (0..bench_players)
-                            .map(|seat| {
-                                if seat == (g % bench_players) {
-                                    "Neural".into()
+                    s.spawn(|| {
+                        let _guard = ActiveWorkerGuard(&active_workers);
+                        loop {
+                            let g = next_game.fetch_add(1, Ordering::Relaxed);
+                            if g >= num_games {
+                                break;
+                            }
+                            // Duplicate Deal: same deal seed across all seat rotations
+                            let deal_seed = 70000 + (g / bench_players) as u64;
+                            let g_players: Vec<String> = (0..bench_players)
+                                .map(|seat| {
+                                    if seat == (g % bench_players) {
+                                        "Neural".into()
+                                    } else {
+                                        format!("Opp{seat}")
+                                    }
+                                })
+                                .collect();
+                            let mut gm = SplendorMatch::setup(&g_players, Some(deal_seed), &BTreeMap::new()).unwrap();
+                            let mut rng = StdRng::seed_from_u64(90000 + g as u64);
+                            let mut gsteps = 0usize;
+                            while !gm.state.is_over && gsteps < 360 {
+                                let cur = gm.current_player_id().unwrap();
+                                // Disable nested Rayon fan-out while outer game threads saturate
+                                // CPU cores (also unlocks static batch_size=K plans); re-enable
+                                // automatically for tail straggler games once spare cores free up.
+                                let active = active_workers.load(Ordering::Acquire);
+                                let allow_par = |k: usize| {
+                                    (active <= 1 && cpus > 1)
+                                        || active.saturating_mul(k.max(1)) <= cpus
+                                };
+                                let act = if cur == "Neural" {
+                                    bot.pick_action_id_mode(
+                                        &gm.state,
+                                        allow_par(bot.num_determinizations),
+                                    )
+                                } else if let Some(opp_bot) = &opp_onnx_bot {
+                                    opp_bot.pick_action_id_mode(
+                                        &gm.state,
+                                        allow_par(opp_bot.num_determinizations),
+                                    )
+                                } else if opp == "heuristic_mcts" {
+                                    heuristic_mcts_action_id(&gm.state, 128, &mut rng)
+                                } else if opp == "strong" {
+                                    strong_heuristic_action_id(&gm.state)
                                 } else {
-                                    format!("Opp{seat}")
-                                }
-                            })
-                            .collect();
-                        let mut gm = SplendorMatch::setup(&g_players, Some(deal_seed), &BTreeMap::new()).unwrap();
-                        let mut rng = StdRng::seed_from_u64(90000 + g as u64);
-                        let mut gsteps = 0usize;
-                        while !gm.state.is_over && gsteps < 360 {
-                            let cur = gm.current_player_id().unwrap();
-                            let act = if cur == "Neural" {
-                                bot.pick_action_id(&gm.state)
-                            } else if let Some(opp_bot) = &opp_onnx_bot {
-                                opp_bot.pick_action_id(&gm.state)
-                            } else if opp == "heuristic_mcts" {
-                                heuristic_mcts_action_id(&gm.state, 128, &mut rng)
-                            } else if opp == "strong" {
-                                strong_heuristic_action_id(&gm.state)
-                            } else {
-                                heuristic_action_id(&gm.state)
-                            };
-                            apply_action_id(&mut gm.state, act).unwrap();
-                            gsteps += 1;
+                                    heuristic_action_id(&gm.state)
+                                };
+                                apply_action_id(&mut gm.state, act).unwrap();
+                                gsteps += 1;
+                            }
+                            let tv = terminal_values(&gm.state);
+                            let n_idx = gm.player_idx("Neural").unwrap();
+                            if tv[n_idx] > 0.99 {
+                                wins.fetch_add(1, Ordering::Relaxed);
+                                win_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);
+                            } else if tv[n_idx] >= 0.0 {
+                                draws.fetch_add(1, Ordering::Relaxed);
+                            }
+                            tot_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);
                         }
-                        let tv = terminal_values(&gm.state);
-                        let n_idx = gm.player_idx("Neural").unwrap();
-                        if tv[n_idx] > 0.99 {
-                            wins.fetch_add(1, Ordering::Relaxed);
-                            win_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);
-                        } else if tv[n_idx] >= 0.0 {
-                            draws.fetch_add(1, Ordering::Relaxed);
-                        }
-                        tot_rounds.fetch_add(gm.state.round_num as u64, Ordering::Relaxed);
                     });
                 }
             });

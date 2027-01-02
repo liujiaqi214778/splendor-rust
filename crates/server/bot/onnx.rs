@@ -371,6 +371,13 @@ impl OnnxMctsBot {
 
     /// Run either direct policy sampling (`policy_sample`) or Batched Determinized Gumbel MCTS.
     pub fn pick_action_id(&self, state: &dyn NeuralState) -> usize {
+        self.pick_action_id_mode(state, true)
+    }
+
+    /// Like [`Self::pick_action_id`], but lets callers control nested Rayon world-parallelism.
+    /// Pass `allow_parallel = false` when outer game threads already saturate CPU cores to avoid
+    /// Rayon fork-join oversubscription and unlock the cached static `batch_size = K` plan.
+    pub fn pick_action_id_mode(&self, state: &dyn NeuralState, allow_parallel: bool) -> usize {
         let mut rng = StdRng::from_os_rng();
         if self.policy_sample {
             return Self::sample_policy_action(
@@ -401,7 +408,7 @@ impl OnnxMctsBot {
                     obs_dim,
                     action_dim,
                     num_players,
-                    true,
+                    allow_parallel,
                 )
                 .unwrap_or_else(|_| (vec![0.0; bsz * action_dim], vec![0.0; bsz * MAX_SEATS]))
             },
