@@ -1,6 +1,6 @@
-**English** | [简体中文](docs/README.zh-CN.md)
-
 # Splendor Rust
+
+**English** | [简体中文](docs/README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](Cargo.toml)
@@ -20,7 +20,7 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 ## Documentation
 
 | Doc | Scope |
-|---|---|
+| --- | --- |
 | **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Server framework, concurrency, `GameMatch` / `NeuralState` API, and lock-free bot pipeline |
 | **[Splendor Guide](crates/games/splendor/README.md)** ([中文](crates/games/splendor/README.zh-CN.md)) | Official 2–4P Splendor rules, turn state machine, and in-game commands |
 | **[Texas Hold'em Guide](crates/games/holdem/README.md)** ([中文](crates/games/holdem/README.zh-CN.md)) | 2–10P No-Limit Texas Hold'em rules, side pots, and in-game commands |
@@ -74,7 +74,7 @@ cargo run -p boardgame-client --features gui -- --host 127.0.0.1 --port 26104 --
 Pre-trained Splendor ONNX weights are hosted on Hugging Face: **[liujiaqi0724/splendor-models](https://huggingface.co/liujiaqi0724/splendor-models)** (metadata & SHA-256 checksums tracked alongside weights under [`models/splendor/`](models/splendor/)).
 
 | Model | Game / Mode | Params | Size | Eval (`vs Strong1Ply` / Elo) |
-|---|---|---:|---:|---|
+| --- | --- | ---: | ---: | --- |
 | `splendor_az_p2_8m_3h` | Splendor 2P · Gumbel AZ (8M, 3h) | 8.27M | 31 MB | **98.4%** · EstElo **1762** |
 | `splendor_az_p2_8m` | Splendor 2P · Gumbel AZ (8M) | 8.27M | 31 MB | 95.3% · EstElo 1385 |
 | `splendor_az_p2_3m` | Splendor 2P · Gumbel AZ (3M) | 3.00M | 11 MB | 81.0% · EstElo 1252 |
