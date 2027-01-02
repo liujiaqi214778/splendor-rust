@@ -282,9 +282,8 @@ pub fn apply_move(state: &mut HoldemState, mv: HoldemMove) -> Result<MoveSummary
 
     let pot_before = state.pot.max(1);
     let actor_name = state.players[idx].id.clone();
-    let description: String;
 
-    match mv {
+    let description = match mv {
         HoldemMove::Fold => {
             state.players[idx].folded = true;
             state.players[idx].acted_this_street = true;
@@ -295,7 +294,7 @@ pub fn apply_move(state: &mut HoldemState, mv: HoldemMove) -> Result<MoveSummary
                 kind: 0,
                 size_ratio_q100: 0,
             });
-            description = format!("{actor_name} folds");
+            format!("{actor_name} folds")
         }
         HoldemMove::CheckCall => {
             let need = state.current_bet.saturating_sub(state.players[idx].street_bet);
@@ -317,13 +316,13 @@ pub fn apply_move(state: &mut HoldemState, mv: HoldemMove) -> Result<MoveSummary
                 kind: if state.players[idx].all_in && paid > 0 { 3 } else { 1 },
                 size_ratio_q100: ratio,
             });
-            description = if paid == 0 {
+            if paid == 0 {
                 format!("{actor_name} checks")
             } else if state.players[idx].all_in {
                 format!("{actor_name} calls {paid} (ALL-IN)")
             } else {
                 format!("{actor_name} calls {paid}")
-            };
+            }
         }
         HoldemMove::RaiseTo(target_raw) => {
             if !state.can_raise(idx) {
@@ -373,15 +372,15 @@ pub fn apply_move(state: &mut HoldemState, mv: HoldemMove) -> Result<MoveSummary
                 kind: if state.players[idx].all_in { 3 } else { 2 },
                 size_ratio_q100: ratio,
             });
-            description = if state.players[idx].all_in {
+            if state.players[idx].all_in {
                 format!("{actor_name} goes ALL-IN to {target}")
             } else if prev_bet == 0 {
                 format!("{actor_name} bets {target}")
             } else {
                 format!("{actor_name} raises to {target}")
-            };
+            }
         }
-    }
+    };
 
     // Advance hand state
     let mut hand_finished = false;

@@ -95,10 +95,10 @@ pub fn rel_to_abs_zero_mean(rel: &[f32], actor_idx: usize, num_players: usize) -
     let k = num_players.min(MAX_SEATS);
     let mut clamped = [0.0f32; MAX_SEATS];
     let mut sum = 0.0f32;
-    for o in 0..k {
+    for (o, slot) in clamped.iter_mut().enumerate().take(k) {
         let v = rel.get(o).copied().unwrap_or(0.0);
         let v = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
-        clamped[o] = v;
+        *slot = v;
         sum += v;
     }
     let mean = if k > 0 { sum / (k as f32) } else { 0.0 };

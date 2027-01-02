@@ -333,7 +333,7 @@ fn handle_server_event(state: &mut CliState, event: &str, data: Value) -> bool {
             false
         }
         "game.started" => {
-            let gname = data["game"].as_str().unwrap_or("Splendor").to_string();
+            let gname = data["game"].as_str().unwrap_or("Game").to_string();
             let timeout = data["turn_timeout_sec"].as_u64().unwrap_or(0);
             let tlabel = if timeout > 0 { format!("{timeout}s") } else { "Unlimited".into() };
             state.active_game = Some(gname.clone());
@@ -348,8 +348,9 @@ fn handle_server_event(state: &mut CliState, event: &str, data: Value) -> bool {
             if !view.is_object() {
                 return false;
             }
-            if state.active_game.is_none() {
-                let g = data["game"].as_str().or_else(|| view["game"].as_str()).unwrap_or("Splendor");
+            if state.active_game.is_none()
+                && let Some(g) = data["game"].as_str().or_else(|| view["game"].as_str())
+            {
                 state.active_game = Some(g.to_string());
             }
             state.current_view = Some(view.clone());

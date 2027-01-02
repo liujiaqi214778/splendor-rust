@@ -164,7 +164,7 @@ mod tests {
     fn test_default_thread_partition_avoids_oversubscription() {
         for cpus in [2usize, 4, 6, 8, 10, 12, 16, 32] {
             let (io, cpu) = default_thread_partition(cpus);
-            assert!(io >= 1 && io <= 4);
+            assert!((1..=4).contains(&io));
             assert!(cpu >= 1);
             assert_eq!(io + cpu, cpus);
         }

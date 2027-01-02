@@ -157,19 +157,21 @@ pub fn heuristic_action_id(state: &HoldemState, rng: &mut StdRng) -> usize {
 
     // Solid hand: bet/raise when checked to or facing small bet, otherwise call
     if strength >= 0.56 {
-        if to_call == 0 || (state.num_raises_this_street == 0 && strength >= 0.64) {
-            if let Some(a) = pick_raise(&[ACT_BET_66, ACT_BET_33, ACT_BET_100]) {
-                return a;
-            }
+        if (to_call == 0 || (state.num_raises_this_street == 0 && strength >= 0.64))
+            && let Some(a) = pick_raise(&[ACT_BET_66, ACT_BET_33, ACT_BET_100])
+        {
+            return a;
         }
         return ACT_CHECK_CALL;
     }
 
     // Occasional semi-bluff when checked to
-    if to_call == 0 && bluff_roll < 0.14 && strength >= 0.28 {
-        if let Some(a) = pick_raise(&[ACT_BET_33, ACT_BET_66]) {
-            return a;
-        }
+    if to_call == 0
+        && bluff_roll < 0.14
+        && strength >= 0.28
+        && let Some(a) = pick_raise(&[ACT_BET_33, ACT_BET_66])
+    {
+        return a;
     }
 
     // Facing a bet: compare equity against pot odds with small safety margin

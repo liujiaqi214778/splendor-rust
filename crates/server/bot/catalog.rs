@@ -791,7 +791,14 @@ impl BotCatalog {
     /// Pure in-memory read-only snapshot for clients (`bot.list`) and admin queries.
     /// Never performs disk scans, ONNX downloads, or Ollama HTTP requests.
     pub fn snapshot_for_game(&self, game_filter: Option<&str>) -> BotCatalogSnapshot {
-        let mut bots = vec![heuristic_entry(game_filter, self.registry.as_ref())];
+        let canonical_filter = game_filter.map(|f| {
+            self.registry
+                .as_ref()
+                .and_then(|reg| reg.get(f).ok())
+                .map(|fac| fac.name())
+                .unwrap_or(f)
+        });
+        let mut bots = vec![heuristic_entry(canonical_filter, self.registry.as_ref())];
         let st = self.read_state();
 
         let mut onnx_model_count = 0usize;
@@ -802,7 +809,7 @@ impl BotCatalog {
             let Some(path) = &rec.path else {
                 continue;
             };
-            if let Some(filter) = game_filter {
+            if let Some(filter) = canonical_filter {
                 match rec.game.as_deref() {
                     Some(g) if g.eq_ignore_ascii_case(filter) => {}
                     _ => continue,

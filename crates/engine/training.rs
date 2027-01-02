@@ -590,6 +590,7 @@ impl<G: TrainingGame> EvalGame<G> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn feed_eval(
         &mut self,
         logits: &[f32],

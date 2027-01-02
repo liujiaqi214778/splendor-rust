@@ -19,16 +19,16 @@ pub enum ProtocolError {
     Truncated,
 }
 
-/// Encode an Envelope into `[4-byte BE length] + [UTF-8 JSON bytes]`.
+/// Encode an Envelope into `[4-byte BE length] + [UTF-8 JSON bytes]` in a single allocation.
 pub fn encode_frame(envelope: &Envelope) -> Result<Vec<u8>, ProtocolError> {
-    let body = serde_json::to_vec(envelope)?;
-    if body.is_empty() || body.len() > MAX_FRAME_BYTES {
-        return Err(ProtocolError::InvalidLength(body.len()));
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut out, envelope)?;
+    let body_len = out.len() - 4;
+    if body_len == 0 || body_len > MAX_FRAME_BYTES {
+        return Err(ProtocolError::InvalidLength(body_len));
     }
-    let len_be = (body.len() as u32).to_be_bytes();
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&len_be);
-    out.extend_from_slice(&body);
+    out[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
     Ok(out)
 }
 
@@ -70,13 +70,23 @@ pub async fn read_envelope<R: AsyncRead + Unpin>(
     Ok(Some(decode_frame(&body)?))
 }
 
-/// Write one framed JSON Envelope to an AsyncWrite stream and flush.
-pub async fn write_envelope<W: AsyncWrite + Unpin>(
+/// Write one framed JSON Envelope to an AsyncWrite stream without flushing
+/// (pairs with `BufWriter` to coalesce bursts of queued frames into a single flush/TLS record).
+pub async fn write_envelope_buffered<W: AsyncWrite + Unpin>(
     writer: &mut W,
     envelope: &Envelope,
 ) -> Result<(), ProtocolError> {
     let frame = encode_frame(envelope)?;
     writer.write_all(&frame).await?;
+    Ok(())
+}
+
+/// Write one framed JSON Envelope to an AsyncWrite stream and flush immediately.
+pub async fn write_envelope<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    envelope: &Envelope,
+) -> Result<(), ProtocolError> {
+    write_envelope_buffered(writer, envelope).await?;
     writer.flush().await?;
     Ok(())
 }

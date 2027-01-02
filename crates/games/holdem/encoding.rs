@@ -30,6 +30,7 @@ const HISTORY_LEN: usize = 16;
 /// - Global & pot/position context             = 16
 /// - Relative seat summaries: 10 × 8           = 80
 /// - Recent betting history: 16 × 4            = 64
+///
 /// Total = 279 floats.
 pub const OBS_DIM: usize = 34 + 85 + 16 + MAX_PLAYERS * 8 + HISTORY_LEN * 4;
 
@@ -169,11 +170,11 @@ pub fn legal_action_mask(state: &HoldemState, seat_idx: usize) -> Vec<bool> {
 
     if state.can_raise(seat_idx) {
         let mut prev_target = 0u32;
-        for aid in ACT_BET_33..=ACT_BET_250 {
+        for (aid, slot) in mask.iter_mut().enumerate().take(ACT_BET_250 + 1).skip(ACT_BET_33) {
             if let Some(t) = discrete_raise_target(state, seat_idx, aid)
                 && t > prev_target
             {
-                mask[aid] = true;
+                *slot = true;
                 prev_target = t;
             }
         }
@@ -295,10 +296,12 @@ impl NeuralState for HoldemState {
         }
         hidden_pool.shuffle(rng);
         for (i, p) in cloned.players.iter_mut().enumerate() {
-            if i != viewer_idx && p.has_hole && !p.eliminated {
-                if let (Some(c0), Some(c1)) = (hidden_pool.pop(), hidden_pool.pop()) {
-                    p.hole = [c0, c1];
-                }
+            if i != viewer_idx
+                && p.has_hole
+                && !p.eliminated
+                && let (Some(c0), Some(c1)) = (hidden_pool.pop(), hidden_pool.pop())
+            {
+                p.hole = [c0, c1];
             }
         }
         cloned.deck = hidden_pool;

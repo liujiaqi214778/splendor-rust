@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use boardgame_protocol::transport::{read_envelope, write_envelope};
+use boardgame_protocol::transport::{read_envelope, write_envelope_buffered};
 use boardgame_protocol::{ERR_RATE_LIMIT, Envelope, PROTOCOL_VERSION, ProtocolError};
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
@@ -487,7 +487,9 @@ async fn handle_connection_stream<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (raw_reader, raw_writer) = tokio::io::split(stream);
+    let mut reader = BufReader::with_capacity(8 * 1024, raw_reader);
+    let mut writer = BufWriter::with_capacity(8 * 1024, raw_writer);
     let (tx, mut rx) = mpsc::channel::<Envelope>(OUTBOUND_QUEUE_CAPACITY);
     let closed = Arc::new(AtomicBool::new(false));
     let evicted = Arc::new(AtomicBool::new(false));
@@ -505,19 +507,43 @@ async fn handle_connection_stream<S>(
     let writer_evicted = evicted.clone();
     let writer_notify = close_notify.clone();
     let mut writer_task = tokio::spawn(async move {
-        while let Some(env) = rx.recv().await {
+        while let Some(first) = rx.recv().await {
             if writer_evicted.load(Ordering::Acquire) {
                 break;
             }
-            let is_close_evt =
-                matches!(&env, Envelope::Event { event, .. } if event == "server.closed");
-            if write_envelope(&mut writer, &env).await.is_err() {
+            let mut should_break =
+                matches!(&first, Envelope::Event { event, .. } if event == "server.closed");
+            if write_envelope_buffered(&mut writer, &first).await.is_err() {
                 if !writer_closed.swap(true, Ordering::AcqRel) {
                     writer_notify.notify_waiters();
                 }
                 break;
             }
-            if is_close_evt {
+            // Coalesce any already-queued frames into the same BufWriter / TLS record before flushing.
+            while !should_break && !writer_evicted.load(Ordering::Acquire) {
+                match rx.try_recv() {
+                    Ok(next) => {
+                        if matches!(&next, Envelope::Event { event, .. } if event == "server.closed")
+                        {
+                            should_break = true;
+                        }
+                        if write_envelope_buffered(&mut writer, &next).await.is_err() {
+                            if !writer_closed.swap(true, Ordering::AcqRel) {
+                                writer_notify.notify_waiters();
+                            }
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if writer.flush().await.is_err() {
+                if !writer_closed.swap(true, Ordering::AcqRel) {
+                    writer_notify.notify_waiters();
+                }
+                break;
+            }
+            if should_break {
                 break;
             }
         }
@@ -618,11 +644,10 @@ async fn handle_connection_stream<S>(
     handle.close();
     lobby.disconnect_with_mode(conn_id, clean_logout || was_evicted).await;
     drop(handle);
-    if was_evicted {
-        writer_task.abort();
-    } else if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
-        .await
-        .is_err()
+    if was_evicted
+        || tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+            .await
+            .is_err()
     {
         writer_task.abort();
     }

@@ -102,11 +102,9 @@ pub fn evaluate_cards(cards: &[u8]) -> u32 {
                     t_len += 1;
                 }
             }
-            2 => {
-                if p_len < 3 {
-                    pairs[p_len] = Some(r as u32);
-                    p_len += 1;
-                }
+            2 if p_len < 3 => {
+                pairs[p_len] = Some(r as u32);
+                p_len += 1;
             }
             _ => {}
         }

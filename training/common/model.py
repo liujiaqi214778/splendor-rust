@@ -43,8 +43,9 @@ def mlp_head(in_dim: int, hid: int, out_dim: int = 1, tanh: bool = False) -> nn.
 
 
 def mask_logits(logits: torch.Tensor, legal_mask: torch.Tensor) -> torch.Tensor:
-    """Mask illegal action logits to -1e9 prior to softmax/log_softmax."""
-    return torch.where(legal_mask, logits, torch.tensor(-1e9, dtype=logits.dtype, device=logits.device))
+    """Mask illegal action logits with a dtype-safe finite floor prior to softmax/log_softmax."""
+    neg_val = -1e9 if logits.dtype == torch.float32 else -1e4
+    return logits.masked_fill(~legal_mask, neg_val)
 
 
 class MultiHeadSelfAttention(nn.Module):
