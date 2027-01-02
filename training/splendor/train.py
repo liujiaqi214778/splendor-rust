@@ -55,6 +55,7 @@ from model import (
 )
 
 TRAIN_DIR = Path(__file__).resolve().parent
+DEFAULT_SAVE_EVERY_SEC = 300.0
 
 
 @dataclass(frozen=True)
@@ -996,6 +997,7 @@ def run_train(
     samples_per_iter: int | None = None,
     train_steps_per_iter: int | None = None,
     eval_every_sec: float | None = None,
+    save_every_sec: float | None = None,
     eval_deals: int | None = None,
     bench_deals: int = 50,
     skip_build: bool = False,
@@ -1045,6 +1047,7 @@ def run_train(
     samp_per_iter = samples_per_iter or prof.samples_per_iter
     steps_per_iter = train_steps_per_iter or prof.train_steps_per_iter
     eval_interval = prof.eval_every_sec if eval_every_sec is None else eval_every_sec
+    save_interval = DEFAULT_SAVE_EVERY_SEC if save_every_sec is None else save_every_sec
     n_eval_deals = eval_deals or prof.eval_deals
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1099,8 +1102,24 @@ def run_train(
 
     t_wall_start = time.perf_counter()
     last_eval_t = t_wall_start
+    last_save_t = t_wall_start
+    last_saved_iter = state.iter_idx
+    last_schedule_lr = state.last_lr if state.last_lr is not None else prof.lr
     def elapsed_total() -> float:
         return state.prior_elapsed + (time.perf_counter() - t_wall_start)
+
+    def _save_latest(sched_lr: float) -> None:
+        nonlocal last_save_t, last_saved_iter
+        save_checkpoint(
+            latest_path, model, num_players, stage="gumbel_az", profile=resolved_profile,
+            iter=state.iter_idx, total_games=state.total_games, total_steps=state.total_samples,
+            total_grad_steps=state.total_grad_steps, elapsed_sec=round(elapsed_total(), 1),
+            running_elo=round(state.running_elo, 1), best_elo=round(state.best_elo, 1),
+            milestone_count=state.milestone_count, lr_total_steps=lr_total_steps,
+            last_lr=sched_lr, optimizer_state=optimizer.state_dict(),
+        )
+        last_saved_iter = state.iter_idx
+        last_save_t = time.perf_counter()
 
     interrupted = False
     with SelfPlayRunner(
@@ -1182,15 +1201,7 @@ def run_train(
                     f"aux={tr.aux_loss:.3f} ent={tr.entropy:.2f} lr={lr_now:.1e}"
                 )
 
-                save_checkpoint(
-                    latest_path, model, num_players, stage="gumbel_az", profile=resolved_profile,
-                    iter=state.iter_idx, total_games=state.total_games, total_steps=state.total_samples,
-                    total_grad_steps=state.total_grad_steps, elapsed_sec=round(elapsed_total(), 1),
-                    running_elo=round(state.running_elo, 1), best_elo=round(state.best_elo, 1),
-                    milestone_count=state.milestone_count, lr_total_steps=lr_total_steps,
-                    last_lr=schedule_lr, optimizer_state=optimizer.state_dict(),
-                )
-
+                last_schedule_lr = schedule_lr
                 now_t = time.perf_counter()
                 if eval_interval > 0 and (now_t - last_eval_t >= eval_interval):
                     _run_checkpoint_eval(
@@ -1199,12 +1210,17 @@ def run_train(
                         n_eval_deals=n_eval_deals, elapsed_s=elapsed_total(),
                         eval_vs_builtin=eval_vs_builtin, eval_vs_model=eval_vs_model,
                     )
+                    _save_latest(last_schedule_lr)
                     buf.save_snapshot(replay_path)
                     last_eval_t = time.perf_counter()
+                elif save_interval <= 0 or (now_t - last_save_t >= save_interval):
+                    _save_latest(last_schedule_lr)
         except KeyboardInterrupt:
             interrupted = True
-            print(f"\n[AZ-{num_players}P] Interrupted at iter {state.iter_idx}; persisting replay snapshot...")
+            print(f"\n[AZ-{num_players}P] Interrupted at iter {state.iter_idx}; persisting checkpoint & replay snapshot...")
         finally:
+            if state.iter_idx > last_saved_iter:
+                _save_latest(last_schedule_lr)
             if buf.size > 0:
                 saved_n = buf.save_snapshot(replay_path)
                 print(f"[AZ-{num_players}P] Saved ReplayBuffer snapshot ({saved_n:,} samples) -> {replay_path}")
@@ -1218,6 +1234,7 @@ def run_train(
         n_eval_deals=n_eval_deals, elapsed_s=elapsed_total(),
         eval_vs_builtin=eval_vs_builtin, eval_vs_model=eval_vs_model,
     )
+    _save_latest(last_schedule_lr)
     if not best_path.exists():
         save_checkpoint(
             best_path, model, num_players, stage="gumbel_az", profile=resolved_profile,
@@ -1269,6 +1286,12 @@ def main() -> None:
     p.add_argument("--samples-per-iter", type=int, default=None)
     p.add_argument("--train-steps", type=int, default=None)
     p.add_argument("--eval-every-sec", type=float, default=None)
+    p.add_argument(
+        "--save-every-sec",
+        type=float,
+        default=_env_float("SAVE_EVERY_SEC"),
+        help=f"Minimum seconds between latest.pt checkpoint saves (0 = every iter, default: {int(DEFAULT_SAVE_EVERY_SEC)})",
+    )
     p.add_argument("--eval-deals", type=int, default=None)
     p.add_argument(
         "--resume",
@@ -1299,6 +1322,7 @@ def main() -> None:
         samples_per_iter=args.samples_per_iter,
         train_steps_per_iter=args.train_steps,
         eval_every_sec=args.eval_every_sec,
+        save_every_sec=args.save_every_sec,
         eval_deals=args.eval_deals,
         bench_deals=args.deals,
         skip_build=args.skip_build,

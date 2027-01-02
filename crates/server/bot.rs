@@ -139,6 +139,8 @@ pub trait BotAgent: Send + Sync {
     fn needs_neural_state(&self) -> bool {
         false
     }
+    /// Clear any per-match ephemeral state (e.g., rolling LLM plan memo) on match start/end.
+    fn reset_match_state(&self) {}
     fn decide<'a>(
         &'a self,
         ctx: BotTurnContext,
@@ -208,7 +210,7 @@ pub struct OllamaBot {
     ollama_url: String,
     model: String,
     timeout: Duration,
-    last_plan: Mutex<Option<String>>,
+    last_plan: std::sync::Mutex<Option<String>>,
 }
 
 impl OllamaBot {
@@ -218,7 +220,7 @@ impl OllamaBot {
             ollama_url,
             model,
             timeout,
-            last_plan: Mutex::new(None),
+            last_plan: std::sync::Mutex::new(None),
         }
     }
 
@@ -285,6 +287,10 @@ impl BotAgent for OllamaBot {
         true
     }
 
+    fn reset_match_state(&self) {
+        *self.last_plan.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn decide<'a>(
         &'a self,
         ctx: BotTurnContext,
@@ -295,7 +301,11 @@ impl BotAgent for OllamaBot {
                 return BotDecision::plain(HeuristicBot::pick_best(&ctx));
             }
 
-            let prev_plan = self.last_plan.lock().await.clone();
+            let prev_plan = self
+                .last_plan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let mut messages = vec![
                 json!({ "role": "system", "content": ctx.rules_prompt }),
                 json!({ "role": "user", "content": build_turn_prompt(&ctx, prev_plan.as_deref()) }),
@@ -308,7 +318,8 @@ impl BotAgent for OllamaBot {
                 match self.query_ollama(&messages).await {
                     Ok(payload) if (0..=max_idx).contains(&payload.choice) => {
                         if let Some(plan) = payload.plan.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                            *self.last_plan.lock().await = Some(truncate_str(plan, 180));
+                            *self.last_plan.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(truncate_str(plan, 180));
                         }
                         let chat = payload
                             .chat
@@ -2551,5 +2562,20 @@ mod onnx_tests {
             m.state.is_over
         );
         assert!(m.state.is_over);
+    }
+
+    #[test]
+    fn test_ollama_bot_reset_match_state_clears_last_plan() {
+        let bot = OllamaBot::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1".to_string(),
+            "qwen3:8b".to_string(),
+            Duration::from_secs(1),
+        );
+        *bot.last_plan.lock().unwrap() = Some("Focus on blue/white engine".to_string());
+        assert!(bot.last_plan.lock().unwrap().is_some());
+
+        bot.reset_match_state();
+        assert!(bot.last_plan.lock().unwrap().is_none());
     }
 }

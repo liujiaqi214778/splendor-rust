@@ -51,6 +51,7 @@ from model import (
 
 TRAIN_DIR = Path(__file__).resolve().parent
 REWARD_SCALE_BB = 10.0  # Normalize chip EV (in BB) for stable value/advantage gradients
+DEFAULT_SAVE_EVERY_SEC = 300.0
 
 
 @dataclass(frozen=True)
@@ -229,6 +230,7 @@ def run_train(
     num_envs: int | None = None,
     steps_per_iter: int | None = None,
     eval_every_sec: float | None = None,
+    save_every_sec: float | None = None,
     eval_deals: int | None = None,
     bench_deals: int = 250,
     skip_build: bool = False,
@@ -275,6 +277,7 @@ def run_train(
     n_envs = num_envs or prof.num_envs
     n_steps_iter = steps_per_iter or prof.steps_per_iter
     eval_interval = prof.eval_every_sec if eval_every_sec is None else eval_every_sec
+    save_interval = DEFAULT_SAVE_EVERY_SEC if save_every_sec is None else save_every_sec
     n_eval_deals = eval_deals or prof.eval_deals
 
     milestone_dir = out_dir / "milestones"
@@ -412,9 +415,27 @@ def run_train(
 
     t_wall_start = time.perf_counter()
     last_eval_t = t_wall_start
+    last_save_t = t_wall_start
+    last_saved_iter = iter_idx
+    last_schedule_lr = saved_last_lr if saved_last_lr is not None else prof.lr
+    interrupted = False
 
     def _elapsed_total() -> float:
         return prior_elapsed + (time.perf_counter() - t_wall_start)
+
+    def _save_latest(sched_lr: float) -> None:
+        nonlocal last_save_t, last_saved_iter
+        save_checkpoint(
+            latest_path, model, num_players, stage="rnad", profile=resolved_profile,
+            iter=iter_idx, total_hands=total_hands, total_steps=total_steps,
+            total_grad_steps=total_grad_steps, elapsed_sec=round(_elapsed_total(), 1),
+            best_mbb=round(best_mbb, 1), milestone_count=milestone_count,
+            lr_total_steps=lr_total_steps, last_lr=sched_lr,
+            target_state=target_model.state_dict(), reg_state=reg_model.state_dict(),
+            optimizer_state=optimizer.state_dict(),
+        )
+        last_saved_iter = iter_idx
+        last_save_t = time.perf_counter()
 
     def _update_lr() -> tuple[float, float]:
         schedule_lr = compute_step_cosine_lr(
@@ -670,25 +691,28 @@ def run_train(
                 f"ent={ent_sum/denom:.2f} lr={lr_now:.1e}{sync_tag}"
             )
 
-            save_checkpoint(
-                latest_path, model, num_players, stage="rnad", profile=resolved_profile,
-                iter=iter_idx, total_hands=total_hands, total_steps=total_steps,
-                total_grad_steps=total_grad_steps, elapsed_sec=round(_elapsed_total(), 1),
-                best_mbb=round(best_mbb, 1), milestone_count=milestone_count,
-                lr_total_steps=lr_total_steps, last_lr=schedule_lr,
-                target_state=target_model.state_dict(), reg_state=reg_model.state_dict(),
-                optimizer_state=optimizer.state_dict(),
-            )
-
+            last_schedule_lr = schedule_lr
             now_t = time.perf_counter()
             if eval_interval > 0 and (now_t - last_eval_t >= eval_interval):
                 _run_checkpoint_eval(iter_idx, _elapsed_total())
+                _save_latest(last_schedule_lr)
                 last_eval_t = time.perf_counter()
+            elif save_interval <= 0 or (now_t - last_save_t >= save_interval):
+                _save_latest(last_schedule_lr)
+    except KeyboardInterrupt:
+        interrupted = True
+        print(f"\n[RNaD-{num_players}P] Interrupted at iter {iter_idx}; persisting latest checkpoint...")
     finally:
+        if iter_idx > last_saved_iter:
+            _save_latest(last_schedule_lr)
         if sp_executor is not None:
             sp_executor.shutdown(wait=True)
 
+    if interrupted:
+        return best_path if best_path.exists() else latest_path
+
     _run_checkpoint_eval(iter_idx, _elapsed_total())
+    _save_latest(last_schedule_lr)
     if not best_path.exists():
         save_checkpoint(
             best_path, target_model, num_players, stage="rnad", profile=resolved_profile,
@@ -739,6 +763,12 @@ def main() -> None:
     p.add_argument("--num-envs", type=int, default=_env_int("NUM_ENVS"))
     p.add_argument("--steps-per-iter", type=int, default=None)
     p.add_argument("--eval-every-sec", type=float, default=None)
+    p.add_argument(
+        "--save-every-sec",
+        type=float,
+        default=_env_float("SAVE_EVERY_SEC"),
+        help=f"Minimum seconds between latest.pt checkpoint saves (0 = every iter, default: {int(DEFAULT_SAVE_EVERY_SEC)})",
+    )
     p.add_argument("--eval-deals", type=int, default=None)
     p.add_argument("--resume", nargs="?", const="latest", default=_env_resume())
     p.add_argument("--deals", type=int, default=250)
@@ -761,6 +791,7 @@ def main() -> None:
         num_envs=args.num_envs,
         steps_per_iter=args.steps_per_iter,
         eval_every_sec=args.eval_every_sec,
+        save_every_sec=args.save_every_sec,
         eval_deals=args.eval_deals,
         bench_deals=args.deals,
         skip_build=args.skip_build,

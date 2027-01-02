@@ -430,6 +430,9 @@ impl RoomInner {
         self.recent_events.clear();
         for seat in self.seats.iter_mut().flatten() {
             seat.in_game = true;
+            if let SeatKind::Bot { agent, .. } = &seat.kind {
+                agent.reset_match_state();
+            }
         }
         self.sync_summary_cache();
 
@@ -579,6 +582,9 @@ impl RoomInner {
             seat.in_game = false;
             seat.delegate = None;
             seat.ready = seat.is_bot();
+            if let SeatKind::Bot { agent, .. } = &seat.kind {
+                agent.reset_match_state();
+            }
         }
         self.broadcast_updated(
             None,
@@ -1791,6 +1797,71 @@ mod tests {
         // Wait past Alice's aborted delegate window to confirm Alice never auto-acted.
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(room.apply_player_action("alice", json!({"type": "pick", "choice": 1})).await.is_ok());
+        room.shutdown().await;
+    }
+
+    struct ResetTrackingBot {
+        resets: Arc<AtomicUsize>,
+    }
+
+    impl BotAgent for ResetTrackingBot {
+        fn model_label(&self) -> String {
+            "reset_tracker".to_string()
+        }
+        fn reset_match_state(&self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+        fn decide<'a>(
+            &'a self,
+            _ctx: BotTurnContext,
+            _compute: &'a ComputePool,
+        ) -> BoxFuture<'a, BotDecision> {
+            Box::pin(async move {
+                BotDecision {
+                    action: json!({"type": "pick", "choice": 1}),
+                    chat: None,
+                    fallback_notice: None,
+                    warn_log: None,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn seated_bot_match_state_resets_on_start_finish_and_rematch() {
+        let timeouts = Arc::new(StdMutex::new(Vec::new()));
+        let factory = Arc::new(SimultaneousPickFactory {
+            rounds_total: 1,
+            timeouts_log: timeouts,
+        });
+        let compute = ComputePool::new(2).unwrap();
+        let room = Room::new(4, factory, compute, Some(0));
+
+        let (alice_h, mut alice_rx) = mock_human(1);
+        room.add_spectator("alice".to_string(), alice_h).await.unwrap();
+        room.select_seat("alice", Some(1), false).await.unwrap();
+
+        let resets = Arc::new(AtomicUsize::new(0));
+        let bot: Arc<dyn BotAgent> = Arc::new(ResetTrackingBot {
+            resets: resets.clone(),
+        });
+        room.add_bot("alice", 1, mock_bot_entry("tracker"), bot).await.unwrap();
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+
+        // Match 1 start -> 1 reset
+        room.toggle_ready("alice").await.unwrap();
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+
+        // Finish Match 1 -> 2nd reset
+        room.apply_player_action("alice", json!({"type": "pick", "choice": 1}))
+            .await
+            .unwrap();
+        wait_for_event(&mut alice_rx, Duration::from_secs(2), |ev, _| ev == "game.ended").await;
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+
+        // Match 2 rematch start -> 3rd reset
+        room.toggle_ready("alice").await.unwrap();
+        assert_eq!(resets.load(Ordering::SeqCst), 3);
         room.shutdown().await;
     }
 }

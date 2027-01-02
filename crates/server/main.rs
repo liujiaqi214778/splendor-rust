@@ -34,6 +34,10 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     max_players: usize,
 
+    /// Maximum concurrent rooms (default: max(max_players, rooms, 30))
+    #[arg(long)]
+    max_rooms: Option<usize>,
+
     /// Initial rooms created on startup (split evenly between Splendor and Texas Hold'em)
     #[arg(long, default_value_t = 4)]
     rooms: usize,
@@ -138,9 +142,10 @@ async fn async_main(
         .with_models_dir(models_dir, args.mcts_sims);
     let splendor_rooms = args.rooms.div_ceil(2);
     let holdem_rooms = args.rooms - splendor_rooms;
+    let max_rooms = resolve_max_rooms(args.max_rooms, args.max_players, args.rooms);
     let lobby = LobbyManager::new_with_initial_rooms(
         args.max_players,
-        30,
+        max_rooms,
         &[("Splendor", splendor_rooms), ("TexasHoldem", holdem_rooms)],
         "Splendor",
         args.turn_timeout,
@@ -208,4 +213,31 @@ async fn async_main(
 
     server.serve_listener(listener).await?;
     Ok(())
+}
+
+fn resolve_max_rooms(
+    max_rooms_arg: Option<usize>,
+    max_players: usize,
+    initial_rooms: usize,
+) -> usize {
+    match max_rooms_arg {
+        Some(limit) => limit.max(initial_rooms).max(1),
+        None => max_players.max(initial_rooms).max(30),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_max_rooms;
+
+    #[test]
+    fn max_rooms_defaults_and_clamps_safely() {
+        assert_eq!(resolve_max_rooms(None, 30, 4), 30);
+        assert_eq!(resolve_max_rooms(None, 12, 4), 30);
+        assert_eq!(resolve_max_rooms(None, 200, 4), 200);
+        assert_eq!(resolve_max_rooms(None, 30, 40), 40);
+        assert_eq!(resolve_max_rooms(Some(100), 30, 4), 100);
+        assert_eq!(resolve_max_rooms(Some(2), 30, 6), 6);
+        assert_eq!(resolve_max_rooms(Some(0), 30, 0), 1);
+    }
 }
