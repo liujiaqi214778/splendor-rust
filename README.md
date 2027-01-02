@@ -7,13 +7,13 @@
 [![Protocol](https://img.shields.io/badge/Protocol-TCP%2FJSON%20v2.0-green.svg)](docs/PROTOCOL.md)
 [![AI](https://img.shields.io/badge/AI-Gumbel%20AlphaZero%20%2B%20Transformer%20%2B%20ONNX-purple.svg)](training/splendor/README.md)
 
-A minimal, high-concurrency board game framework and AI lab built in **Rust (Tokio + Rayon + `tract-onnx`)** and **PyTorch**. Built to teach three things clearly:
+A minimal, high-concurrency board game framework and AI lab built in **Rust (Tokio + Rayon + `tract-onnx`)** and **PyTorch**.
 
-1. **Async Server Framework (`crates/server`)**: Game-agnostic TCP/TLS JSON server with connection hardening, session-token reconnect, per-room `Mutex` isolation, bounded write queues, per-actor turn timers (sequential & simultaneous), spectator/seat management, and lock-free bot dispatch (MCTS & direct policy sampling).
-2. **Pure Game Engine & Games (`crates/engine`, `crates/games/{splendor,holdem}`)**: Game-agnostic `GameMatch` / `GameFactory` traits, **Gumbel AlphaZero (`gumbel_mcts.rs`)**, **R-NaD (`rnad.rs`)**, plus official 2–4P **Splendor** and 2–10P **No-Limit Texas Hold'em** crates.
-3. **Unified Rust Client (`crates/client-rs`) & RL Lab (`crates/engine-py`, `training/{splendor,holdem}/`)**: One Rust client binary for Terminal CLI, native `iced` GUI, and game-agnostic `rmcp` MCP stdio server; PyO3 `boardgame_engine_py` glue driving batched Gumbel AlphaZero & DeepMind R-NaD exported to ONNX for pure-Rust `tract-onnx` serving.
+**Async Server Framework**: Game-agnostic TCP/TLS JSON server with session-token reconnect, room/spectator management, per-actor turn timers, async admin console, and a unified Rust CLI & native `iced` GUI client.
 
-![Architecture](docs/assets/architecture.svg)
+**Pure Game Engine & Games**: Decoupled, zero-IO game engine supporting sequential/simultaneous play and hidden-information views, shipping with official 2–4P **Splendor** and 2–10P **No-Limit Texas Hold'em**.
+
+**AI Lab & Bot Ecosystem**: PyTorch RL self-play via PyO3 (**Gumbel AlphaZero** & DeepMind **R-NaD**), pure-Rust **`tract-onnx`** neural+MCTS serving, local **Ollama** LLM bots, and a game-agnostic **MCP** server for external AI agents.
 
 ---
 
@@ -39,27 +39,18 @@ A minimal, high-concurrency board game framework and AI lab built in **Rust (Tok
 # Plaintext TCP (local dev; auto-verifies/caches built-in ONNX models into ~/.cache/boardgame-server/models)
 cargo run --release -p boardgame-server -- --host 127.0.0.1 --port 26104
 
-# Skip startup ONNX downloads & Ollama probing (manage models strictly via admin `model` / `ollama` commands)
-cargo run --release -p boardgame-server -- --no-auto-models
-
 # Optional TLS + custom reconnect grace window (see docs/TLS.md)
 cargo run --release -p boardgame-server -- --host 0.0.0.0 --port 26104 \
   --tls-cert cert.pem --tls-key key.pem --reconnect-grace 60
 ```
 
-Built-in `.meta.json` manifests are embedded directly into `boardgame-server` at compile time. Unless `--no-auto-models` is passed, the server verifies cached built-in ONNX models on startup (quarantining corrupt files and re-downloading missing/corrupt weights, respecting `HF_ENDPOINT` and `--models-dir` / `BOARDGAME_MODELS_DIR`) and probes local Ollama once. Clients' `bot.list` calls are strictly read-only against the in-memory registry; only the server admin can add, pull, refresh, or remove models.
+Built-in `models/*/*meta.json` manifests are embedded directly into `boardgame-server` at compile time. Unless `--no-auto-models` is passed, the server verifies cached built-in ONNX models on startup (quarantining corrupt files and re-downloading missing/corrupt weights, respecting `HF_ENDPOINT` and `--models-dir` / `BOARDGAME_MODELS_DIR`) and probes local Ollama once.
 
-### 2. Connect a Client (CLI / GUI / MCP)
+### 2. Connect a Client
 
 ```bash
-# Rust Terminal CLI (add `--tls` / `--tls-ca cert.pem` for TLS, `--token <tok>` to resume a match)
-cargo run -p boardgame-client -- --host 127.0.0.1 --port 26104 --name alice
-
 # Native iced desktop GUI
 cargo run -p boardgame-client --features gui -- --host 127.0.0.1 --port 26104 --name alice --gui
-
-# Game-agnostic MCP stdio server for desktop AI agents (see docs/MCP.md)
-cargo run --release -p boardgame-client -- --mcp
 ```
 
 ### 3. Play Against a Trained Neural+MCTS Bot
@@ -72,6 +63,9 @@ cargo run --release -p boardgame-client -- --mcp
 [Room #0 | Seat 1 | WAITING] > ready     # Start match
 [Splendor | YOUR TURN] > t w u g         # Take gems (or `auto 1` to delegate live)
 ```
+
+![splendor bots](./docs/assets/splendor.jpeg)
+*Splendor Autoplay*
 
 ---
 
