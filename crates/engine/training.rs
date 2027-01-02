@@ -10,6 +10,71 @@ use rayon::prelude::*;
 use crate::gumbel_mcts::{GumbelConfig, GumbelTree, SearchState};
 use crate::mcts::{MAX_SEATS, relative_seat_values};
 
+/// Floating-point buffer scalar (`f32` or IEEE-754 `half::f16`) for zero-copy training host buffers.
+///
+/// Monomorphized at compile time across `GumbelSelfPlayEngine` and `RnadRolloutEngine`, so `f32`
+/// uses direct SIMD `memcpy` / zero-copy slices while `f16` encodes/decodes inline across Rayon workers.
+pub trait FloatElem: Copy + Send + Sync {
+    fn from_f32(v: f32) -> Self;
+    fn to_f32(self) -> f32;
+
+    #[inline]
+    fn copy_from_f32(src: &[f32], dst: &mut [Self]) {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = Self::from_f32(s);
+        }
+    }
+
+    #[inline]
+    fn as_f32_slice(_slice: &[Self]) -> Option<&[f32]> {
+        None
+    }
+
+    #[inline]
+    fn as_f32_slice_mut(_slice: &mut [Self]) -> Option<&mut [f32]> {
+        None
+    }
+}
+
+impl FloatElem for f32 {
+    #[inline]
+    fn from_f32(v: f32) -> Self {
+        v
+    }
+
+    #[inline]
+    fn to_f32(self) -> f32 {
+        self
+    }
+
+    #[inline]
+    fn copy_from_f32(src: &[f32], dst: &mut [Self]) {
+        dst.copy_from_slice(src);
+    }
+
+    #[inline]
+    fn as_f32_slice(slice: &[Self]) -> Option<&[f32]> {
+        Some(slice)
+    }
+
+    #[inline]
+    fn as_f32_slice_mut(slice: &mut [Self]) -> Option<&mut [f32]> {
+        Some(slice)
+    }
+}
+
+impl FloatElem for f16 {
+    #[inline]
+    fn from_f32(v: f32) -> Self {
+        f16::from_f32(v)
+    }
+
+    #[inline]
+    fn to_f32(self) -> f32 {
+        f16::to_f32(self)
+    }
+}
+
 /// Game-specific hook required to run batched Gumbel AlphaZero self-play and evaluation.
 pub trait TrainingGame: Send + Sync + 'static {
     type State: SearchState;
@@ -216,36 +281,41 @@ impl<G: TrainingGame> SelfPlaySlot<G> {
         }
     }
 
-    /// Zero-allocation FP16 step: decodes packed binary16 `[logits | rel_vals]` into reusable
-    /// per-slot scratch buffers, advances MCTS, and encodes the next observation as binary16 bits.
-    fn step_eval_into_f16(
+    /// Generic zero-allocation step supporting any [`FloatElem`] (`f32` zero-copy fast path or
+    /// `f16` inline decode/encode via reusable per-slot scratch buffers).
+    fn step_eval_into_elem<T: FloatElem>(
         &mut self,
-        eval_row_bits: &[u16],
+        eval_row: &[T],
         num_players: usize,
         cfg: GumbelConfig,
         augment: bool,
-        obs_out_bits: &mut [u16],
+        obs_out: &mut [T],
     ) -> (Vec<CompletedSample>, usize, u64) {
+        if let (Some(eval_f32), Some(obs_f32)) =
+            (T::as_f32_slice(eval_row), T::as_f32_slice_mut(obs_out))
+        {
+            let l = &eval_f32[..G::ACTION_DIM];
+            let v = &eval_f32[G::ACTION_DIM..G::ACTION_DIM + MAX_SEATS];
+            return self.step_eval_into(l, v, num_players, cfg, augment, obs_f32);
+        }
         let mut logits = std::mem::take(&mut self.scratch_logits);
         logits.resize(G::ACTION_DIM, 0.0);
-        for (dst, &bits) in logits.iter_mut().zip(&eval_row_bits[..G::ACTION_DIM]) {
-            let v = f16::from_bits(bits).to_f32();
+        for (dst, &x) in logits.iter_mut().zip(&eval_row[..G::ACTION_DIM]) {
+            let v = x.to_f32();
             *dst = if v.is_finite() { v } else { 0.0 };
         }
         let mut rel_vals = [0.0f32; MAX_SEATS];
-        for (dst, &bits) in rel_vals
+        for (dst, &x) in rel_vals
             .iter_mut()
-            .zip(&eval_row_bits[G::ACTION_DIM..G::ACTION_DIM + MAX_SEATS])
+            .zip(&eval_row[G::ACTION_DIM..G::ACTION_DIM + MAX_SEATS])
         {
-            let v = f16::from_bits(bits).to_f32();
+            let v = x.to_f32();
             *dst = if v.is_finite() { v } else { 0.0 };
         }
         let mut obs_f32 = std::mem::take(&mut self.pending_obs);
         obs_f32.resize(G::OBS_DIM, 0.0);
         let res = self.step_eval_into(&logits, &rel_vals, num_players, cfg, augment, &mut obs_f32);
-        for (dst, &v) in obs_out_bits.iter_mut().zip(&obs_f32) {
-            *dst = f16::from_f32(v).to_bits();
-        }
+        T::copy_from_f32(&obs_f32, obs_out);
         self.pending_obs = obs_f32;
         self.scratch_logits = logits;
         res
@@ -305,9 +375,9 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
         flat
     }
 
-    /// Write all slots' pending root/leaf observations directly into a caller-owned buffer
-    /// (e.g. a pre-allocated CUDA pinned-memory NumPy view), avoiding intermediate allocations.
-    pub fn write_current_obs_into(&self, out_flat: &mut [f32]) -> Result<(), String> {
+    /// Write all slots' pending root/leaf observations directly into a caller-owned `T` buffer
+    /// (`f32` or `half::f16`, e.g. a pre-allocated pinned NumPy/Torch staging view).
+    pub fn write_current_obs_into<T: FloatElem>(&self, out_flat: &mut [T]) -> Result<(), String> {
         let expected = self.slots.len() * G::OBS_DIM;
         if out_flat.len() != expected {
             return Err(format!(
@@ -316,38 +386,17 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
             ));
         }
         for (dst, slot) in out_flat.chunks_exact_mut(G::OBS_DIM).zip(&self.slots) {
-            dst.copy_from_slice(&slot.pending_obs);
+            T::copy_from_f32(&slot.pending_obs, dst);
         }
         Ok(())
     }
 
-    /// Write all slots' pending observations encoded as IEEE-754 binary16 (`u16` bits) directly
-    /// into a caller-owned buffer (e.g. a CUDA pinned FP16 staging view) in parallel via Rayon.
-    pub fn write_current_obs_into_f16(&self, out_flat_bits: &mut [u16]) -> Result<(), String> {
-        let expected = self.slots.len() * G::OBS_DIM;
-        if out_flat_bits.len() != expected {
-            return Err(format!(
-                "expected obs_f16 buffer len {expected}, got {}",
-                out_flat_bits.len()
-            ));
-        }
-        for (dst, slot) in out_flat_bits.chunks_exact_mut(G::OBS_DIM).zip(&self.slots) {
-            for (d, &v) in dst.iter_mut().zip(&slot.pending_obs) {
-                *d = f16::from_f32(v).to_bits();
-            }
-        }
-        Ok(())
-    }
-
-    /// Fused step + next-obs write using a single packed `[N, ACTION_DIM + MAX_SEATS]` eval buffer.
-    ///
-    /// Eliminates:
-    /// - separate `logits` / `values` D2H transfers (fused into one `[N, ACTION_DIM + MAX_SEATS]` copy)
-    /// - the second `current_obs()` FFI call and its temporary `Vec<f32>` + host memcpy into pinned RAM.
-    pub fn step_packed_into(
+    /// Fused step + next-obs write using a single packed `[N, ACTION_DIM + MAX_SEATS]` eval buffer
+    /// generic over [`FloatElem`] (`f32` or `half::f16`).
+    pub fn step_packed_into<T: FloatElem>(
         &mut self,
-        eval_packed: &[f32],
-        next_obs_out: &mut [f32],
+        eval_packed: &[T],
+        next_obs_out: &mut [T],
     ) -> Result<SelfPlayBatch, String> {
         let n = self.slots.len();
         let eval_stride = G::ACTION_DIM + MAX_SEATS;
@@ -377,54 +426,7 @@ impl<G: TrainingGame> GumbelSelfPlayEngine<G> {
             .enumerate()
             .map(|(i, (slot, obs_dst))| {
                 let row = &eval_packed[i * eval_stride..(i + 1) * eval_stride];
-                let l = &row[..G::ACTION_DIM];
-                let v = &row[G::ACTION_DIM..eval_stride];
-                slot.step_eval_into(l, v, num_players, cfg, augment, obs_dst)
-            })
-            .collect();
-
-        Ok(Self::pack_completed_batch(per_slot))
-    }
-
-    /// Zero-copy FP16 variant of [`Self::step_packed_into`].
-    ///
-    /// Reads binary16 `[N, ACTION_DIM + MAX_SEATS]` evals (`u16` bits) and writes binary16
-    /// `[N, OBS_DIM]` next observations directly into caller-owned pinned FP16 memory across
-    /// Rayon workers, halving both H2D and D2H PCIe payloads with zero Python-side casting.
-    pub fn step_packed_into_f16(
-        &mut self,
-        eval_packed_bits: &[u16],
-        next_obs_out_bits: &mut [u16],
-    ) -> Result<SelfPlayBatch, String> {
-        let n = self.slots.len();
-        let eval_stride = G::ACTION_DIM + MAX_SEATS;
-        if eval_packed_bits.len() != n * eval_stride {
-            return Err(format!(
-                "expected packed eval_f16 len {}, got {}",
-                n * eval_stride,
-                eval_packed_bits.len()
-            ));
-        }
-        if next_obs_out_bits.len() != n * G::OBS_DIM {
-            return Err(format!(
-                "expected next_obs_f16 buffer len {}, got {}",
-                n * G::OBS_DIM,
-                next_obs_out_bits.len()
-            ));
-        }
-
-        let num_players = self.num_players;
-        let cfg = self.cfg;
-        let augment = self.augment;
-
-        let per_slot: Vec<(Vec<CompletedSample>, usize, u64)> = self
-            .slots
-            .par_iter_mut()
-            .zip(next_obs_out_bits.par_chunks_exact_mut(G::OBS_DIM))
-            .enumerate()
-            .map(|(i, (slot, obs_dst_bits))| {
-                let row = &eval_packed_bits[i * eval_stride..(i + 1) * eval_stride];
-                slot.step_eval_into_f16(row, num_players, cfg, augment, obs_dst_bits)
+                slot.step_eval_into_elem(row, num_players, cfg, augment, obs_dst)
             })
             .collect();
 

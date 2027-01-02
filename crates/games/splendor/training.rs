@@ -229,22 +229,22 @@ mod tests {
         .unwrap();
 
         let mut obs_f32 = vec![0.0f32; num_envs * OBS_DIM];
-        let mut obs_f16 = vec![0u16; num_envs * OBS_DIM];
+        let mut obs_f16 = vec![half::f16::ZERO; num_envs * OBS_DIM];
         eng_f32.write_current_obs_into(&mut obs_f32).unwrap();
-        eng_f16.write_current_obs_into_f16(&mut obs_f16).unwrap();
-        for (&bits, &v) in obs_f16.iter().zip(&obs_f32) {
-            assert_eq!(bits, half::f16::from_f32(v).to_bits());
+        eng_f16.write_current_obs_into(&mut obs_f16).unwrap();
+        for (&val_f16, &v) in obs_f16.iter().zip(&obs_f32) {
+            assert_eq!(val_f16, half::f16::from_f32(v));
         }
 
         let eval_stride = ACTION_DIM + MAX_SEATS;
         for step_i in 0..40 {
             let mut packed_f32 = vec![0.0f32; num_envs * eval_stride];
-            let mut packed_f16 = vec![0u16; num_envs * eval_stride];
+            let mut packed_f16 = vec![half::f16::ZERO; num_envs * eval_stride];
             for e in 0..num_envs {
                 for a in 0..ACTION_DIM {
                     let raw = (((step_i * 31 + e * 7 + a * 13) % 97) as f32 - 48.0) * 0.05;
                     let q = half::f16::from_f32(raw);
-                    packed_f16[e * eval_stride + a] = q.to_bits();
+                    packed_f16[e * eval_stride + a] = q;
                     packed_f32[e * eval_stride + a] = q.to_f32();
                 }
                 for s in 0..MAX_SEATS {
@@ -254,16 +254,16 @@ mod tests {
                         0.0
                     };
                     let q = half::f16::from_f32(raw);
-                    packed_f16[e * eval_stride + ACTION_DIM + s] = q.to_bits();
+                    packed_f16[e * eval_stride + ACTION_DIM + s] = q;
                     packed_f32[e * eval_stride + ACTION_DIM + s] = q.to_f32();
                 }
             }
 
             let b_ref = eng_f32.step_packed_into(&packed_f32, &mut obs_f32).unwrap();
-            let b_f16 = eng_f16.step_packed_into_f16(&packed_f16, &mut obs_f16).unwrap();
+            let b_f16 = eng_f16.step_packed_into(&packed_f16, &mut obs_f16).unwrap();
 
-            for (&bits, &v) in obs_f16.iter().zip(&obs_f32) {
-                assert_eq!(bits, half::f16::from_f32(v).to_bits());
+            for (&val_f16, &v) in obs_f16.iter().zip(&obs_f32) {
+                assert_eq!(val_f16, half::f16::from_f32(v));
             }
             assert_eq!(b_f16.num_samples, b_ref.num_samples);
             assert_eq!(b_f16.completed_games, b_ref.completed_games);

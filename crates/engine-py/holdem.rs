@@ -1,7 +1,7 @@
 //! Thin PyO3 + NumPy glue exposing `boardgame-engine`'s generic R-NaD rollout and
 //! Duplicate-Deal evaluator bound to `HoldemRnadGame` (2–10 players).
 
-use boardgame_engine::{RnadEvalEngine, RnadGame, RnadRolloutEngine};
+use boardgame_engine::{FloatElem, RnadEpisodeBatch, RnadEvalEngine, RnadGame, RnadRolloutEngine};
 use boardgame_holdem::training::HoldemRnadGame;
 use numpy::ndarray::{Array1, Array2};
 use numpy::{
@@ -11,7 +11,23 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::FloatArray2Mut;
+
 type H = HoldemRnadGame;
+
+fn rnad_batch_to_py<'py>(py: Python<'py>, batch: RnadEpisodeBatch) -> RnadStepTuple<'py> {
+    let m = batch.num_steps;
+    (
+        Array2::from_shape_vec((m, H::OBS_DIM), batch.obs).unwrap().into_pyarray(py),
+        Array2::from_shape_vec((m, H::ACTION_DIM), batch.mask).unwrap().into_pyarray(py),
+        Array1::from_vec(batch.actions).into_pyarray(py),
+        Array1::from_vec(batch.behav_probs).into_pyarray(py),
+        Array1::from_vec(batch.seats).into_pyarray(py),
+        Array1::from_vec(batch.episode_ids).into_pyarray(py),
+        Array1::from_vec(batch.rewards).into_pyarray(py),
+        batch.completed_episodes,
+    )
+}
 
 type RnadStepTuple<'py> = (
     Bound<'py, PyArray2<f32>>,  // obs [M, OBS_DIM]
@@ -23,6 +39,47 @@ type RnadStepTuple<'py> = (
     Bound<'py, PyArray1<f32>>,  // rewards [M] (in BB)
     usize,                      // completed_episodes
 );
+
+/// Generic over the obs buffer dtype (`f32` or `f16`): validates the obs shape, then writes
+/// the current observations and legal masks into the caller's buffers.
+fn write_obs_and_mask_into_typed<T: FloatElem + numpy::Element>(
+    py: Python<'_>,
+    inner: &RnadRolloutEngine<H>,
+    mut obs: PyReadwriteArray2<'_, T>,
+    mask_dst: &mut [bool],
+) -> PyResult<()> {
+    let exp_obs = [inner.num_envs(), H::OBS_DIM];
+    if obs.shape() != exp_obs {
+        return Err(PyValueError::new_err(format!(
+            "expected out_obs {exp_obs:?}, got {:?}",
+            obs.shape()
+        )));
+    }
+    let obs_dst = obs.as_slice_mut()?;
+    py.allow_threads(|| inner.write_current_obs_and_mask_into(obs_dst, mask_dst))
+        .map_err(PyValueError::new_err)
+}
+
+/// Generic over the next-obs buffer dtype (`f32` or `f16`): validates the obs shape, then runs
+/// the fused step + next-obs/mask write.
+fn step_packed_into_typed<T: FloatElem + numpy::Element>(
+    py: Python<'_>,
+    inner: &mut RnadRolloutEngine<H>,
+    ap_slice: &[f32],
+    mut obs: PyReadwriteArray2<'_, T>,
+    mask_dst: &mut [bool],
+) -> PyResult<RnadEpisodeBatch> {
+    let exp_obs = [inner.num_envs(), H::OBS_DIM];
+    if obs.shape() != exp_obs {
+        return Err(PyValueError::new_err(format!(
+            "expected next_obs {exp_obs:?}, got {:?}",
+            obs.shape()
+        )));
+    }
+    let obs_dst = obs.as_slice_mut()?;
+    py.allow_threads(|| inner.step_packed_into(ap_slice, obs_dst, mask_dst))
+        .map_err(PyValueError::new_err)
+}
 
 #[pyclass]
 pub struct HoldemRnadPool {
@@ -51,130 +108,60 @@ impl HoldemRnadPool {
         )
     }
 
+    /// Write current observations (`float32` or native `float16`) and legal masks into caller buffers.
     fn write_current_obs_and_mask_into(
         &self,
         py: Python<'_>,
-        mut out_obs: PyReadwriteArray2<'_, f32>,
+        out_obs: FloatArray2Mut<'_>,
         mut out_mask: PyReadwriteArray2<'_, bool>,
     ) -> PyResult<()> {
         let n = self.inner.num_envs();
-        if out_obs.shape() != [n, H::OBS_DIM] || out_mask.shape() != [n, H::ACTION_DIM] {
+        let exp_mask = [n, H::ACTION_DIM];
+        if out_mask.shape() != exp_mask {
             return Err(PyValueError::new_err(format!(
-                "expected out_obs [{n}, {}] and out_mask [{n}, {}], got {:?} and {:?}",
-                H::OBS_DIM,
-                H::ACTION_DIM,
-                out_obs.shape(),
+                "expected out_mask {exp_mask:?}, got {:?}",
                 out_mask.shape()
             )));
         }
-        let obs_dst = out_obs.as_slice_mut()?;
         let mask_dst = out_mask.as_slice_mut()?;
-        py.allow_threads(|| self.inner.write_current_obs_and_mask_into(obs_dst, mask_dst))
-            .map_err(PyValueError::new_err)
-    }
-
-    fn write_current_obs_and_mask_into_f16(
-        &self,
-        py: Python<'_>,
-        mut out_obs_u16: PyReadwriteArray2<'_, u16>,
-        mut out_mask: PyReadwriteArray2<'_, bool>,
-    ) -> PyResult<()> {
-        let n = self.inner.num_envs();
-        if out_obs_u16.shape() != [n, H::OBS_DIM] || out_mask.shape() != [n, H::ACTION_DIM] {
-            return Err(PyValueError::new_err(format!(
-                "expected out_obs_u16 [{n}, {}] and out_mask [{n}, {}], got {:?} and {:?}",
-                H::OBS_DIM,
-                H::ACTION_DIM,
-                out_obs_u16.shape(),
-                out_mask.shape()
-            )));
+        match out_obs {
+            FloatArray2Mut::F32(arr) => {
+                write_obs_and_mask_into_typed(py, &self.inner, arr, mask_dst)
+            }
+            FloatArray2Mut::F16(arr) => {
+                write_obs_and_mask_into_typed(py, &self.inner, arr, mask_dst)
+            }
         }
-        let obs_dst = out_obs_u16.as_slice_mut()?;
-        let mask_dst = out_mask.as_slice_mut()?;
-        py.allow_threads(|| self.inner.write_current_obs_and_mask_into_f16(obs_dst, mask_dst))
-            .map_err(PyValueError::new_err)
     }
 
+    /// Fused step + in-place next-obs (`float32` or native `float16`) & mask write.
     fn step_packed_into<'py>(
         &mut self,
         py: Python<'py>,
         action_prob_packed: PyReadonlyArray2<'py, f32>,
-        mut next_obs_out: PyReadwriteArray2<'py, f32>,
+        next_obs_out: FloatArray2Mut<'py>,
         mut next_mask_out: PyReadwriteArray2<'py, bool>,
     ) -> PyResult<RnadStepTuple<'py>> {
         let n = self.inner.num_envs();
-        if action_prob_packed.shape() != [n, 2]
-            || next_obs_out.shape() != [n, H::OBS_DIM]
-            || next_mask_out.shape() != [n, H::ACTION_DIM]
-        {
+        let exp_mask = [n, H::ACTION_DIM];
+        if action_prob_packed.shape() != [n, 2] || next_mask_out.shape() != exp_mask {
             return Err(PyValueError::new_err(format!(
-                "expected action_prob [{n}, 2], next_obs [{n}, {}], next_mask [{n}, {}], got {:?}, {:?}, {:?}",
-                H::OBS_DIM,
-                H::ACTION_DIM,
+                "expected action_prob [{n}, 2] and next_mask {exp_mask:?}, got {:?} and {:?}",
                 action_prob_packed.shape(),
-                next_obs_out.shape(),
                 next_mask_out.shape()
             )));
         }
         let ap_slice = action_prob_packed.as_slice()?;
-        let obs_dst = next_obs_out.as_slice_mut()?;
         let mask_dst = next_mask_out.as_slice_mut()?;
-        let batch = py
-            .allow_threads(|| self.inner.step_packed_into(ap_slice, obs_dst, mask_dst))
-            .map_err(PyValueError::new_err)?;
-
-        let m = batch.num_steps;
-        Ok((
-            Array2::from_shape_vec((m, H::OBS_DIM), batch.obs).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, H::ACTION_DIM), batch.mask).unwrap().into_pyarray(py),
-            Array1::from_vec(batch.actions).into_pyarray(py),
-            Array1::from_vec(batch.behav_probs).into_pyarray(py),
-            Array1::from_vec(batch.seats).into_pyarray(py),
-            Array1::from_vec(batch.episode_ids).into_pyarray(py),
-            Array1::from_vec(batch.rewards).into_pyarray(py),
-            batch.completed_episodes,
-        ))
-    }
-
-    fn step_packed_into_f16<'py>(
-        &mut self,
-        py: Python<'py>,
-        action_prob_packed: PyReadonlyArray2<'py, f32>,
-        mut next_obs_u16: PyReadwriteArray2<'py, u16>,
-        mut next_mask_out: PyReadwriteArray2<'py, bool>,
-    ) -> PyResult<RnadStepTuple<'py>> {
-        let n = self.inner.num_envs();
-        if action_prob_packed.shape() != [n, 2]
-            || next_obs_u16.shape() != [n, H::OBS_DIM]
-            || next_mask_out.shape() != [n, H::ACTION_DIM]
-        {
-            return Err(PyValueError::new_err(format!(
-                "expected action_prob [{n}, 2], next_obs_u16 [{n}, {}], next_mask [{n}, {}], got {:?}, {:?}, {:?}",
-                H::OBS_DIM,
-                H::ACTION_DIM,
-                action_prob_packed.shape(),
-                next_obs_u16.shape(),
-                next_mask_out.shape()
-            )));
-        }
-        let ap_slice = action_prob_packed.as_slice()?;
-        let obs_dst = next_obs_u16.as_slice_mut()?;
-        let mask_dst = next_mask_out.as_slice_mut()?;
-        let batch = py
-            .allow_threads(|| self.inner.step_packed_into_f16(ap_slice, obs_dst, mask_dst))
-            .map_err(PyValueError::new_err)?;
-
-        let m = batch.num_steps;
-        Ok((
-            Array2::from_shape_vec((m, H::OBS_DIM), batch.obs).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, H::ACTION_DIM), batch.mask).unwrap().into_pyarray(py),
-            Array1::from_vec(batch.actions).into_pyarray(py),
-            Array1::from_vec(batch.behav_probs).into_pyarray(py),
-            Array1::from_vec(batch.seats).into_pyarray(py),
-            Array1::from_vec(batch.episode_ids).into_pyarray(py),
-            Array1::from_vec(batch.rewards).into_pyarray(py),
-            batch.completed_episodes,
-        ))
+        let batch = match next_obs_out {
+            FloatArray2Mut::F32(arr) => {
+                step_packed_into_typed(py, &mut self.inner, ap_slice, arr, mask_dst)?
+            }
+            FloatArray2Mut::F16(arr) => {
+                step_packed_into_typed(py, &mut self.inner, ap_slice, arr, mask_dst)?
+            }
+        };
+        Ok(rnad_batch_to_py(py, batch))
     }
 
     fn step<'py>(

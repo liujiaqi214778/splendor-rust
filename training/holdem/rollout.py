@@ -90,15 +90,7 @@ class RnadRolloutRunner:
                 )
             ]
 
-        self.use_fp16_xfer = (
-            device.type in ("cuda", "mps")
-            and hasattr(self.pools[0], "step_packed_into_f16")
-            and hasattr(self.pools[0], "write_current_obs_and_mask_into_f16")
-        )
-        self.use_packed_f32 = (
-            hasattr(self.pools[0], "step_packed_into")
-            and hasattr(self.pools[0], "write_current_obs_and_mask_into")
-        )
+        self.use_fp16_xfer = device.type in ("cuda", "mps")
         xfer_dtype = torch.float16 if self.use_fp16_xfer else torch.float32
         xfer_tag = "fp16" if self.use_fp16_xfer else "fp32"
         stream_tag = "+3stream" if self.use_cuda else ""
@@ -121,10 +113,7 @@ class RnadRolloutRunner:
             torch.empty((self.pool_envs, 2), dtype=torch.float32, pin_memory=self.use_pinned)
             for _ in self.pools
         ]
-        if self.use_fp16_xfer:
-            self.obs_np_views = [t.numpy().view(np.uint16) for t in self.obs_host]
-        else:
-            self.obs_np_views = [t.numpy() for t in self.obs_host]
+        self.obs_np_views = [t.numpy() for t in self.obs_host]
         self.mask_np_views = [t.numpy() for t in self.mask_host]
         self.action_prob_np_views = [t.numpy() for t in self.action_prob_host]
 
@@ -164,14 +153,7 @@ class RnadRolloutRunner:
             self.d2h_events = None
 
         for p_idx, pool in enumerate(self.pools):
-            if self.use_fp16_xfer:
-                pool.write_current_obs_and_mask_into_f16(self.obs_np_views[p_idx], self.mask_np_views[p_idx])
-            elif self.use_packed_f32:
-                pool.write_current_obs_and_mask_into(self.obs_np_views[p_idx], self.mask_np_views[p_idx])
-            else:
-                obs_np, mask_np = pool.current_obs_and_mask()
-                self.obs_np_views[p_idx][:] = obs_np
-                self.mask_np_views[p_idx][:] = mask_np
+            pool.write_current_obs_and_mask_into(self.obs_np_views[p_idx], self.mask_np_views[p_idx])
 
         self._executor = ThreadPoolExecutor(max_workers=1) if use_double_buf else None
 
@@ -187,26 +169,11 @@ class RnadRolloutRunner:
             self._executor = None
 
     def _step_pool_in_place(self, pool_idx: int):
-        if self.use_fp16_xfer:
-            return self.pools[pool_idx].step_packed_into_f16(
-                self.action_prob_np_views[pool_idx],
-                self.obs_np_views[pool_idx],
-                self.mask_np_views[pool_idx],
-            )
-        if self.use_packed_f32:
-            return self.pools[pool_idx].step_packed_into(
-                self.action_prob_np_views[pool_idx],
-                self.obs_np_views[pool_idx],
-                self.mask_np_views[pool_idx],
-            )
-        ap = self.action_prob_np_views[pool_idx]
-        acts = np.rint(ap[:, 0]).astype(np.int64)
-        probs = np.ascontiguousarray(ap[:, 1], dtype=np.float32)
-        res = self.pools[pool_idx].step(acts, probs)
-        obs_np, mask_np = self.pools[pool_idx].current_obs_and_mask()
-        self.obs_np_views[pool_idx][:] = obs_np
-        self.mask_np_views[pool_idx][:] = mask_np
-        return res
+        return self.pools[pool_idx].step_packed_into(
+            self.action_prob_np_views[pool_idx],
+            self.obs_np_views[pool_idx],
+            self.mask_np_views[pool_idx],
+        )
 
     def _is_d2h_ready(self, pool_idx: int) -> bool:
         if self.d2h_events is None:

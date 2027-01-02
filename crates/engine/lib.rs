@@ -17,6 +17,6 @@ pub use mcts::{LeafValue, MAX_SEATS, relative_seat_values};
 pub use registry::GameRegistry;
 pub use rnad::{RnadEpisodeBatch, RnadEvalEngine, RnadEvalSummary, RnadGame, RnadRolloutEngine};
 pub use training::{
-    BatchedEvalEngine, EvalSummary, GumbelSelfPlayEngine, SelfPlayBatch, TrainingGame,
+    BatchedEvalEngine, EvalSummary, FloatElem, GumbelSelfPlayEngine, SelfPlayBatch, TrainingGame,
     benchmark_builtins,
 };

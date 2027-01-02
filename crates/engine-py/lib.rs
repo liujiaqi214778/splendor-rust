@@ -12,9 +12,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use boardgame_splendor::training::SplendorTrainingGame;
 use boardgame_splendor::{SPLENDOR_SPEC, SplendorSpec as RustSplendorSpec};
 use boardgame_engine::{
-    BatchedEvalEngine, GumbelConfig, GumbelSelfPlayEngine, MAX_SEATS, TrainingGame,
+    BatchedEvalEngine, FloatElem, GumbelConfig, GumbelSelfPlayEngine, MAX_SEATS, SelfPlayBatch,
+    TrainingGame,
     benchmark_builtins as engine_benchmark_builtins,
 };
+use half::f16;
 use numpy::ndarray::{Array1, Array2};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods,
@@ -23,6 +25,33 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 type G = SplendorTrainingGame;
+
+/// Dynamic-dtype read-only 2D NumPy view (`float32` or native `float16`) for zero-copy FFI dispatch.
+#[derive(FromPyObject)]
+pub(crate) enum FloatArray2Ro<'py> {
+    F32(PyReadonlyArray2<'py, f32>),
+    F16(PyReadonlyArray2<'py, f16>),
+}
+
+/// Dynamic-dtype read-write 2D NumPy view (`float32` or native `float16`) for zero-copy FFI writes.
+#[derive(FromPyObject)]
+pub(crate) enum FloatArray2Mut<'py> {
+    F32(PyReadwriteArray2<'py, f32>),
+    F16(PyReadwriteArray2<'py, f16>),
+}
+
+fn selfplay_batch_to_py<'py>(py: Python<'py>, batch: SelfPlayBatch) -> SelfPlayStepTuple<'py> {
+    let m = batch.num_samples;
+    (
+        Array2::from_shape_vec((m, G::OBS_DIM), batch.obs).unwrap().into_pyarray(py),
+        Array2::from_shape_vec((m, G::ACTION_DIM), batch.mask).unwrap().into_pyarray(py),
+        Array2::from_shape_vec((m, G::ACTION_DIM), batch.pi).unwrap().into_pyarray(py),
+        Array2::from_shape_vec((m, MAX_SEATS), batch.val).unwrap().into_pyarray(py),
+        Array2::from_shape_vec((m, G::AUX_DIM), batch.aux).unwrap().into_pyarray(py),
+        batch.completed_games,
+        batch.completed_rounds_sum,
+    )
+}
 
 type SelfPlayStepTuple<'py> = (
     Bound<'py, PyArray2<f32>>,  // obs [M, OBS_DIM]
@@ -33,6 +62,49 @@ type SelfPlayStepTuple<'py> = (
     usize,                      // completed_games
     u64,                        // completed_rounds_sum
 );
+
+/// Generic over the buffer dtype (`f32` or `f16`): validates the shape, then writes the current
+/// observations into the caller's buffer. Shared by both `FloatArray2Mut` variants.
+fn write_current_obs_into_typed<T: FloatElem + numpy::Element>(
+    py: Python<'_>,
+    inner: &GumbelSelfPlayEngine<G>,
+    mut arr: PyReadwriteArray2<'_, T>,
+) -> PyResult<()> {
+    let expected = [inner.num_envs(), G::OBS_DIM];
+    if arr.shape() != expected {
+        return Err(PyValueError::new_err(format!(
+            "expected out_obs {expected:?}, got {:?}",
+            arr.shape()
+        )));
+    }
+    let dst = arr.as_slice_mut()?;
+    py.allow_threads(|| inner.write_current_obs_into(dst))
+        .map_err(PyValueError::new_err)
+}
+
+/// Generic over the buffer dtype (`f32` or `f16`): validates both shapes, then runs the fused
+/// step + next-obs write. Shared by both matching-dtype (`FloatArray2Ro`, `FloatArray2Mut`) arms.
+fn step_packed_into_typed<T: FloatElem + numpy::Element>(
+    py: Python<'_>,
+    inner: &mut GumbelSelfPlayEngine<G>,
+    ev: PyReadonlyArray2<'_, T>,
+    mut obs: PyReadwriteArray2<'_, T>,
+) -> PyResult<SelfPlayBatch> {
+    let n = inner.num_envs();
+    let exp_eval = [n, G::ACTION_DIM + MAX_SEATS];
+    let exp_obs = [n, G::OBS_DIM];
+    if ev.shape() != exp_eval || obs.shape() != exp_obs {
+        return Err(PyValueError::new_err(format!(
+            "expected eval_packed {exp_eval:?} and next_obs_out {exp_obs:?}, got {:?} and {:?}",
+            ev.shape(),
+            obs.shape()
+        )));
+    }
+    let eval_slice = ev.as_slice()?;
+    let obs_dst = obs.as_slice_mut()?;
+    py.allow_threads(|| inner.step_packed_into(eval_slice, obs_dst))
+        .map_err(PyValueError::new_err)
+}
 
 #[pyclass]
 struct GumbelSelfPlayPool {
@@ -76,115 +148,45 @@ impl GumbelSelfPlayPool {
         Array2::from_shape_vec((n, G::OBS_DIM), flat).unwrap().into_pyarray(py)
     }
 
-    /// Write current observations directly into a caller-allocated `[N, OBS_DIM]` buffer.
+    /// Write current observations directly into a caller-allocated `[N, OBS_DIM]` buffer
+    /// (`float32` or native `float16` NumPy/Torch view, zero intermediate copies).
     fn write_current_obs_into(
         &self,
         py: Python<'_>,
-        mut out_obs: PyReadwriteArray2<'_, f32>,
+        out_obs: FloatArray2Mut<'_>,
     ) -> PyResult<()> {
-        let n = self.inner.num_envs();
-        if out_obs.shape() != [n, G::OBS_DIM] {
-            return Err(PyValueError::new_err(format!(
-                "expected out_obs [{n}, {}], got {:?}",
-                G::OBS_DIM,
-                out_obs.shape()
-            )));
+        match out_obs {
+            FloatArray2Mut::F32(arr) => {
+                write_current_obs_into_typed(py, &self.inner, arr)
+            }
+            FloatArray2Mut::F16(arr) => {
+                write_current_obs_into_typed(py, &self.inner, arr)
+            }
         }
-        let dst = out_obs.as_slice_mut()?;
-        py.allow_threads(|| self.inner.write_current_obs_into(dst))
-            .map_err(PyValueError::new_err)
-    }
-
-    /// Write current observations encoded as IEEE-754 binary16 (`u16` bits) directly into a
-    /// caller-allocated `[N, OBS_DIM]` uint16 view of a pinned `float16` buffer.
-    fn write_current_obs_into_f16(
-        &self,
-        py: Python<'_>,
-        mut out_obs_u16: PyReadwriteArray2<'_, u16>,
-    ) -> PyResult<()> {
-        let n = self.inner.num_envs();
-        if out_obs_u16.shape() != [n, G::OBS_DIM] {
-            return Err(PyValueError::new_err(format!(
-                "expected out_obs_u16 [{n}, {}], got {:?}",
-                G::OBS_DIM,
-                out_obs_u16.shape()
-            )));
-        }
-        let dst = out_obs_u16.as_slice_mut()?;
-        py.allow_threads(|| self.inner.write_current_obs_into_f16(dst))
-            .map_err(PyValueError::new_err)
     }
 
     /// Fused step using a single packed `[N, ACTION_DIM + MAX_SEATS]` eval array and writing
-    /// the next `[N, OBS_DIM]` observations directly into `next_obs_out` (zero intermediate copies).
+    /// the next `[N, OBS_DIM]` observations directly into `next_obs_out` (`float32` or `float16`).
     fn step_packed_into<'py>(
         &mut self,
         py: Python<'py>,
-        eval_packed: PyReadonlyArray2<'py, f32>,
-        mut next_obs_out: PyReadwriteArray2<'py, f32>,
+        eval_packed: FloatArray2Ro<'py>,
+        next_obs_out: FloatArray2Mut<'py>,
     ) -> PyResult<SelfPlayStepTuple<'py>> {
-        let n = self.inner.num_envs();
-        let eval_cols = G::ACTION_DIM + MAX_SEATS;
-        if eval_packed.shape() != [n, eval_cols] || next_obs_out.shape() != [n, G::OBS_DIM] {
-            return Err(PyValueError::new_err(format!(
-                "expected eval_packed [{n}, {eval_cols}] and next_obs_out [{n}, {}], got {:?} and {:?}",
-                G::OBS_DIM,
-                eval_packed.shape(),
-                next_obs_out.shape()
-            )));
-        }
-        let eval_slice = eval_packed.as_slice()?;
-        let obs_dst = next_obs_out.as_slice_mut()?;
-        let batch = py
-            .allow_threads(|| self.inner.step_packed_into(eval_slice, obs_dst))
-            .map_err(PyValueError::new_err)?;
-
-        let m = batch.num_samples;
-        Ok((
-            Array2::from_shape_vec((m, G::OBS_DIM), batch.obs).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, G::ACTION_DIM), batch.mask).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, G::ACTION_DIM), batch.pi).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, MAX_SEATS), batch.val).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, G::AUX_DIM), batch.aux).unwrap().into_pyarray(py),
-            batch.completed_games,
-            batch.completed_rounds_sum,
-        ))
-    }
-
-    /// Zero-copy FP16 fused step reading packed binary16 `[N, ACTION_DIM + MAX_SEATS]` evals
-    /// (`uint16` view) and writing binary16 `[N, OBS_DIM]` next observations in parallel.
-    fn step_packed_into_f16<'py>(
-        &mut self,
-        py: Python<'py>,
-        eval_packed_u16: PyReadonlyArray2<'py, u16>,
-        mut next_obs_u16: PyReadwriteArray2<'py, u16>,
-    ) -> PyResult<SelfPlayStepTuple<'py>> {
-        let n = self.inner.num_envs();
-        let eval_cols = G::ACTION_DIM + MAX_SEATS;
-        if eval_packed_u16.shape() != [n, eval_cols] || next_obs_u16.shape() != [n, G::OBS_DIM] {
-            return Err(PyValueError::new_err(format!(
-                "expected eval_packed_u16 [{n}, {eval_cols}] and next_obs_u16 [{n}, {}], got {:?} and {:?}",
-                G::OBS_DIM,
-                eval_packed_u16.shape(),
-                next_obs_u16.shape()
-            )));
-        }
-        let eval_slice = eval_packed_u16.as_slice()?;
-        let obs_dst = next_obs_u16.as_slice_mut()?;
-        let batch = py
-            .allow_threads(|| self.inner.step_packed_into_f16(eval_slice, obs_dst))
-            .map_err(PyValueError::new_err)?;
-
-        let m = batch.num_samples;
-        Ok((
-            Array2::from_shape_vec((m, G::OBS_DIM), batch.obs).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, G::ACTION_DIM), batch.mask).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, G::ACTION_DIM), batch.pi).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, MAX_SEATS), batch.val).unwrap().into_pyarray(py),
-            Array2::from_shape_vec((m, G::AUX_DIM), batch.aux).unwrap().into_pyarray(py),
-            batch.completed_games,
-            batch.completed_rounds_sum,
-        ))
+        let batch = match (eval_packed, next_obs_out) {
+            (FloatArray2Ro::F32(ev), FloatArray2Mut::F32(obs)) => {
+                step_packed_into_typed(py, &mut self.inner, ev, obs)?
+            }
+            (FloatArray2Ro::F16(ev), FloatArray2Mut::F16(obs)) => {
+                step_packed_into_typed(py, &mut self.inner, ev, obs)?
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "eval_packed and next_obs_out must share the same dtype (both float32 or both float16)",
+                ));
+            }
+        };
+        Ok(selfplay_batch_to_py(py, batch))
     }
 
     fn step<'py>(

@@ -4,12 +4,12 @@
 //! Pure Rust (zero PyO3 / NumPy dependency). Any imperfect-information game plugs in by
 //! implementing [`RnadGame`].
 
-use half::f16;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 
 use crate::base::RuleError;
+use crate::training::FloatElem;
 
 /// Game-specific hook required to run vectorized R-NaD self-play and policy-sampling evaluation.
 pub trait RnadGame: Send + Sync + 'static {
@@ -205,10 +205,11 @@ impl<G: RnadGame> RnadRolloutEngine<G> {
         (obs, mask)
     }
 
-    /// Write current observations (`f32`) and legal masks directly into caller-owned buffers.
-    pub fn write_current_obs_and_mask_into(
+    /// Write current observations (`T: FloatElem`, e.g. `f32` or `half::f16`) and legal masks
+    /// directly into caller-owned buffers (e.g. pinned staging memory).
+    pub fn write_current_obs_and_mask_into<T: FloatElem>(
         &self,
-        obs_out: &mut [f32],
+        obs_out: &mut [T],
         mask_out: &mut [bool],
     ) -> Result<(), String> {
         let n = self.slots.len();
@@ -227,38 +228,7 @@ impl<G: RnadGame> RnadRolloutEngine<G> {
             .zip(obs_out.chunks_exact_mut(G::OBS_DIM))
             .zip(mask_out.chunks_exact_mut(G::ACTION_DIM))
         {
-            o_dst.copy_from_slice(&slot.pending_obs);
-            m_dst.copy_from_slice(&slot.pending_mask);
-        }
-        Ok(())
-    }
-
-    /// Write current observations encoded as IEEE-754 binary16 (`u16` bits) and legal masks
-    /// directly into caller-owned buffers (e.g. CUDA pinned FP16 staging memory).
-    pub fn write_current_obs_and_mask_into_f16(
-        &self,
-        obs_out_bits: &mut [u16],
-        mask_out: &mut [bool],
-    ) -> Result<(), String> {
-        let n = self.slots.len();
-        if obs_out_bits.len() != n * G::OBS_DIM || mask_out.len() != n * G::ACTION_DIM {
-            return Err(format!(
-                "expected obs_f16 len {} and mask len {}, got {} and {}",
-                n * G::OBS_DIM,
-                n * G::ACTION_DIM,
-                obs_out_bits.len(),
-                mask_out.len()
-            ));
-        }
-        for ((slot, o_dst), m_dst) in self
-            .slots
-            .iter()
-            .zip(obs_out_bits.chunks_exact_mut(G::OBS_DIM))
-            .zip(mask_out.chunks_exact_mut(G::ACTION_DIM))
-        {
-            for (dst, &v) in o_dst.iter_mut().zip(&slot.pending_obs) {
-                *dst = f16::from_f32(v).to_bits();
-            }
+            T::copy_from_f32(&slot.pending_obs, o_dst);
             m_dst.copy_from_slice(&slot.pending_mask);
         }
         Ok(())
@@ -284,12 +254,12 @@ impl<G: RnadGame> RnadRolloutEngine<G> {
         Ok(self.pack_completed_episodes(per_slot))
     }
 
-    /// Fused step + in-place next-obs (`f32`) & mask write reading a single packed `[N, 2]`
-    /// `(action_id as f32, behav_prob)` buffer from one D2H transfer.
-    pub fn step_packed_into(
+    /// Fused step + in-place next-obs (`T: FloatElem`, e.g. `f32` or `half::f16`) & mask write
+    /// reading a single packed `[N, 2]` `(action_id as f32, behav_prob)` buffer from one D2H transfer.
+    pub fn step_packed_into<T: FloatElem>(
         &mut self,
         action_prob_packed: &[f32],
-        next_obs_out: &mut [f32],
+        next_obs_out: &mut [T],
         next_mask_out: &mut [bool],
     ) -> Result<RnadEpisodeBatch, String> {
         let n = self.slots.len();
@@ -320,54 +290,7 @@ impl<G: RnadGame> RnadRolloutEngine<G> {
                 let act = action_prob_packed[i * 2].round().max(0.0) as usize;
                 let prob = action_prob_packed[i * 2 + 1];
                 let eps = slot.apply_action(act, prob, num_players);
-                o_dst.copy_from_slice(&slot.pending_obs);
-                m_dst.copy_from_slice(&slot.pending_mask);
-                eps
-            })
-            .collect();
-
-        Ok(self.pack_completed_episodes(per_slot))
-    }
-
-    /// Fused step + in-place next-obs (IEEE-754 binary16 `u16` bits) & mask write reading
-    /// a single packed `[N, 2]` `(action_id as f32, behav_prob)` buffer.
-    pub fn step_packed_into_f16(
-        &mut self,
-        action_prob_packed: &[f32],
-        next_obs_out_bits: &mut [u16],
-        next_mask_out: &mut [bool],
-    ) -> Result<RnadEpisodeBatch, String> {
-        let n = self.slots.len();
-        if action_prob_packed.len() != n * 2 {
-            return Err(format!(
-                "expected packed action_prob len {}, got {}",
-                n * 2,
-                action_prob_packed.len()
-            ));
-        }
-        if next_obs_out_bits.len() != n * G::OBS_DIM || next_mask_out.len() != n * G::ACTION_DIM {
-            return Err(format!(
-                "expected next_obs_f16 len {} and next_mask len {}, got {} and {}",
-                n * G::OBS_DIM,
-                n * G::ACTION_DIM,
-                next_obs_out_bits.len(),
-                next_mask_out.len()
-            ));
-        }
-        let num_players = self.num_players;
-        let per_slot: Vec<Vec<(Vec<PendingStep>, Vec<f32>)>> = self
-            .slots
-            .par_iter_mut()
-            .zip(next_obs_out_bits.par_chunks_exact_mut(G::OBS_DIM))
-            .zip(next_mask_out.par_chunks_exact_mut(G::ACTION_DIM))
-            .enumerate()
-            .map(|(i, ((slot, o_dst), m_dst))| {
-                let act = action_prob_packed[i * 2].round().max(0.0) as usize;
-                let prob = action_prob_packed[i * 2 + 1];
-                let eps = slot.apply_action(act, prob, num_players);
-                for (dst, &v) in o_dst.iter_mut().zip(&slot.pending_obs) {
-                    *dst = f16::from_f32(v).to_bits();
-                }
+                T::copy_from_f32(&slot.pending_obs, o_dst);
                 m_dst.copy_from_slice(&slot.pending_mask);
                 eps
             })

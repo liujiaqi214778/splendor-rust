@@ -617,18 +617,18 @@ mod tests {
             .write_current_obs_and_mask_into(&mut obs_f32, &mut mask_f32)
             .unwrap();
 
-        let mut obs_f16 = vec![0u16; num_envs * encoding::OBS_DIM];
+        let mut obs_f16 = vec![half::f16::ZERO; num_envs * encoding::OBS_DIM];
         let mut mask_f16 = vec![false; num_envs * encoding::ACTION_DIM];
         f16_pool
-            .write_current_obs_and_mask_into_f16(&mut obs_f16, &mut mask_f16)
+            .write_current_obs_and_mask_into(&mut obs_f16, &mut mask_f16)
             .unwrap();
 
         let (ref_obs, ref_mask) = ref_pool.current_obs_and_mask();
         assert_eq!(obs_f32, ref_obs);
         assert_eq!(mask_f32, ref_mask);
         assert_eq!(mask_f16, ref_mask);
-        for (&bits, &v) in obs_f16.iter().zip(&ref_obs) {
-            let dec = half::f16::from_bits(bits).to_f32();
+        for (&val_f16, &v) in obs_f16.iter().zip(&ref_obs) {
+            let dec = val_f16.to_f32();
             assert!((dec - v).abs() <= 1e-2, "f16 init mismatch: dec={dec}, ref={v}");
         }
 
@@ -651,15 +651,15 @@ mod tests {
             let b_ref = ref_pool.step(&actions, &probs).unwrap();
             let b_f32 = f32_pool.step_packed_into(&packed, &mut obs_f32, &mut mask_f32).unwrap();
             let b_f16 = f16_pool
-                .step_packed_into_f16(&packed, &mut obs_f16, &mut mask_f16)
+                .step_packed_into(&packed, &mut obs_f16, &mut mask_f16)
                 .unwrap();
 
             let (next_ref_obs, next_ref_mask) = ref_pool.current_obs_and_mask();
             assert_eq!(obs_f32, next_ref_obs);
             assert_eq!(mask_f32, next_ref_mask);
             assert_eq!(mask_f16, next_ref_mask);
-            for (&bits, &v) in obs_f16.iter().zip(&next_ref_obs) {
-                let dec = half::f16::from_bits(bits).to_f32();
+            for (&val_f16, &v) in obs_f16.iter().zip(&next_ref_obs) {
+                let dec = val_f16.to_f32();
                 assert!((dec - v).abs() <= 1e-2, "f16 step mismatch: dec={dec}, ref={v}");
             }
 

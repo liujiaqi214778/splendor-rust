@@ -111,11 +111,7 @@ class SelfPlayRunner:
                 )
             ]
 
-        self.use_fp16_xfer = (
-            device.type in ("cuda", "mps")
-            and hasattr(self.sp_pools[0], "step_packed_into_f16")
-            and hasattr(self.sp_pools[0], "write_current_obs_into_f16")
-        )
+        self.use_fp16_xfer = device.type in ("cuda", "mps")
         xfer_dtype = torch.float16 if self.use_fp16_xfer else torch.float32
         xfer_tag = "fp16" if self.use_fp16_xfer else "fp32"
         stream_tag = "+3stream" if self.use_cuda else ""
@@ -125,7 +121,7 @@ class SelfPlayRunner:
             self.envs_tag = f"{total_envs} ({xfer_tag}{stream_tag})"
 
         # Pre-allocated ping-pong host staging buffers (CUDA pinned RAM; contiguous CPU RAM on MPS/CPU).
-        # Rust writes next-step observations directly into `obs_np_views[i]` (zero extra host copies),
+        # Rust writes next-step observations directly into `obs_np_views[i]` (native float16 or float32),
         # and GPU writes fused `[logits | values]` into `eval_host[i]` in a single transfer.
         eval_cols = self.action_dim + self.value_dim
         self.obs_host = [
@@ -136,12 +132,8 @@ class SelfPlayRunner:
             torch.empty((self.pool_envs, eval_cols), dtype=xfer_dtype, pin_memory=self.use_pinned)
             for _ in self.sp_pools
         ]
-        if self.use_fp16_xfer:
-            self.obs_np_views = [t.numpy().view(np.uint16) for t in self.obs_host]
-            self.eval_np_views = [t.numpy().view(np.uint16) for t in self.eval_host]
-        else:
-            self.obs_np_views = [t.numpy() for t in self.obs_host]
-            self.eval_np_views = [t.numpy() for t in self.eval_host]
+        self.obs_np_views = [t.numpy() for t in self.obs_host]
+        self.eval_np_views = [t.numpy() for t in self.eval_host]
 
         # Per-pool persistent device staging buffers prevent cross-pool hazards when H2D(cur),
         # Forward(other), and D2H(other) overlap on separate CUDA streams. `obs_compute` keeps a
@@ -177,10 +169,7 @@ class SelfPlayRunner:
             self.d2h_events = None
 
         for p_idx, pool in enumerate(self.sp_pools):
-            if self.use_fp16_xfer:
-                pool.write_current_obs_into_f16(self.obs_np_views[p_idx])
-            else:
-                pool.write_current_obs_into(self.obs_np_views[p_idx])
+            pool.write_current_obs_into(self.obs_np_views[p_idx])
 
         self._executor = ThreadPoolExecutor(max_workers=1) if use_double_buf else None
 
@@ -196,10 +185,6 @@ class SelfPlayRunner:
             self._executor = None
 
     def _step_pool_in_place(self, pool_idx: int):
-        if self.use_fp16_xfer:
-            return self.sp_pools[pool_idx].step_packed_into_f16(
-                self.eval_np_views[pool_idx], self.obs_np_views[pool_idx]
-            )
         return self.sp_pools[pool_idx].step_packed_into(
             self.eval_np_views[pool_idx], self.obs_np_views[pool_idx]
         )
