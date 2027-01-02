@@ -92,6 +92,7 @@ cd training/splendor
 uv run python evaluate.py --checkpoint checkpoints/az_p2_1/best.pt --deals 50
 
 # 2. Deployed Rust ONNX head-to-head benchmark (pure-Rust `tract-onnx` CPU multi-threaded, from repo root):
+#    Tests exact production serving (`OnnxMctsBot` + K-world determinized Gumbel MCTS, one game per CPU thread).
 TEST_ONNX_MODEL=models/splendor/splendor_az_p2_3m.onnx BENCH_OPP=models/splendor/splendor_ppo_2.onnx \
   BENCH_PLAYERS=2 BENCH_GAMES=100 TEST_MCTS_SIMS=64 \
   cargo test --release -p boardgame-server --lib onnx_tests -- --nocapture
@@ -99,6 +100,19 @@ TEST_ONNX_MODEL=models/splendor/splendor_az_p2_3m.onnx BENCH_OPP=models/splendor
 TEST_ONNX_MODEL=models/splendor/splendor_az_p2_3m.onnx BENCH_OPP=heuristic_mcts \
   BENCH_PLAYERS=2 BENCH_GAMES=100 TEST_MCTS_SIMS=64 \
   cargo test --release -p boardgame-server --lib onnx_tests -- --nocapture
+
+# 3. Fast Rust `ort_bench` (`--features ort-coreml`: optional ONNX Runtime + Apple CoreML GPU/ANE, from repo root):
+#    drives `BatchedEvalEngine` cross-game batching on CoreML (~5–6x faster at 100g × 128-sim;
+#    Optional `ORT_COREML_CACHE=<dir>` persists compiled CoreML models (omit to keep compilation in-memory only).
+#    Prebuilt `libonnxruntime` downloads into `target/ort-cache` (via `.cargo/config.toml`), cleaned by `cargo clean`.
+TEST_ONNX_MODEL=~/.cache/boardgame-server/models/splendor/splendor_az_p2_3m.onnx \
+  BENCH_OPP=~/.cache/boardgame-server/models/splendor/splendor_az_p2_1m.onnx \
+  BENCH_PLAYERS=2 BENCH_GAMES=100 TEST_MCTS_SIMS=128 \
+  ORT_COREML_CACHE=target/ort-coreml-cache \
+  cargo test --release -p boardgame-server --features ort-coreml --lib ort_bench -- --nocapture
+
+# Clean downloaded ONNX Runtime lib & CoreML cache (all under `target/`, or just run `cargo clean`):
+cargo clean --release -p ort -p ort-sys && rm -rf target/ort-cache target/ort-coreml-cache
 ```
 
 ---

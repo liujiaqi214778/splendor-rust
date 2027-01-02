@@ -20,6 +20,63 @@ fn test_ollama_bot_reset_match_state_clears_last_plan() {
 }
 
 #[cfg(feature = "builtin-games")]
+pub(super) struct OnnxBenchConfig {
+    pub model_path: std::path::PathBuf,
+    pub model_stem: String,
+    pub opp: String,
+    pub opp_model_path: Option<std::path::PathBuf>,
+    pub num_players: usize,
+    pub num_games: usize,
+    pub mcts_sims: usize,
+}
+
+#[cfg(feature = "builtin-games")]
+impl OnnxBenchConfig {
+    fn resolve_path(raw: &str, env_name: &str) -> std::path::PathBuf {
+        let direct = std::path::PathBuf::from(raw);
+        if direct.is_file() {
+            return direct;
+        }
+        let from_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(raw);
+        assert!(from_root.is_file(), "{env_name}='{raw}' not found");
+        from_root
+    }
+
+    /// Parses the shared ONNX benchmark config from environment variables.
+    /// Requires all 5 vars: `TEST_ONNX_MODEL`, `BENCH_OPP`, `BENCH_PLAYERS`, `BENCH_GAMES`,
+    /// `TEST_MCTS_SIMS`. Returns `None` if any is absent so normal `cargo test` skips cleanly.
+    pub(super) fn from_env() -> Option<Self> {
+        let model_raw = std::env::var("TEST_ONNX_MODEL").ok()?;
+        let opp = std::env::var("BENCH_OPP").ok()?;
+        let num_players: usize = std::env::var("BENCH_PLAYERS").ok()?.parse().ok()?;
+        let num_games: usize = std::env::var("BENCH_GAMES").ok()?.parse().ok()?;
+        let mcts_sims: usize = std::env::var("TEST_MCTS_SIMS").ok()?.parse().ok()?;
+
+        let model_path = Self::resolve_path(&model_raw, "TEST_ONNX_MODEL");
+        let model_stem = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("splendor_onnx")
+            .to_string();
+        let opp_model_path = opp
+            .ends_with(".onnx")
+            .then(|| Self::resolve_path(&opp, "BENCH_OPP"));
+
+        Some(Self {
+            model_path,
+            model_stem,
+            opp,
+            opp_model_path,
+            num_players: num_players.clamp(2, 4),
+            num_games,
+            mcts_sims,
+        })
+    }
+}
+
+#[cfg(feature = "builtin-games")]
 mod onnx_tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -36,17 +93,17 @@ mod onnx_tests {
     use serde_json::json;
 
     use super::super::OnnxMctsBot;
+    use super::OnnxBenchConfig;
 
     #[test]
     fn test_onnx_mcts_bot_loads_and_plays_legal_moves() {
-        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let model_path = if let Ok(raw) = std::env::var("TEST_ONNX_MODEL") {
-            let direct = PathBuf::from(&raw);
-            let resolved = if direct.is_file() { direct } else { workspace_root.join(&raw) };
-            assert!(resolved.is_file(), "TEST_ONNX_MODEL='{raw}' not found");
-            resolved
+        let bench_cfg = OnnxBenchConfig::from_env();
+        let model_path = if let Some(cfg) = &bench_cfg {
+            cfg.model_path.clone()
+        } else if let Ok(raw) = std::env::var("TEST_ONNX_MODEL") {
+            OnnxBenchConfig::resolve_path(&raw, "TEST_ONNX_MODEL")
         } else {
-            let models_dir = workspace_root.join("models").join("splendor");
+            let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/splendor");
             let mut found = None;
             if let Ok(entries) = std::fs::read_dir(&models_dir) {
                 let mut onnx_files: Vec<PathBuf> = entries
@@ -73,15 +130,19 @@ mod onnx_tests {
                 None => return,
             }
         };
-        if !model_path.is_file() {
-            return;
-        }
 
-        let mcts_sims: usize = std::env::var("TEST_MCTS_SIMS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(16);
-        let model_stem = model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("splendor_ppo");
+        let mcts_sims: usize = bench_cfg.as_ref().map(|c| c.mcts_sims).unwrap_or_else(|| {
+            std::env::var("TEST_MCTS_SIMS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16)
+        });
+        let model_stem = bench_cfg.as_ref().map(|c| c.model_stem.as_str()).unwrap_or_else(|| {
+            model_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("splendor_ppo")
+        });
         let bot = OnnxMctsBot::load(model_stem, &model_path, mcts_sims)
             .expect("tract-onnx must load exported Splendor ONNX model cleanly");
 
@@ -121,25 +182,15 @@ mod onnx_tests {
         );
         assert!(m.state.is_over);
 
-        if let Ok(bench_str) = std::env::var("BENCH_GAMES")
-            && let Ok(num_games) = bench_str.parse::<usize>()
-        {
+        if let Some(cfg) = &bench_cfg {
             use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-            let opp = std::env::var("BENCH_OPP").unwrap_or_else(|_| "strong".to_string());
-            let bench_players: usize = std::env::var("BENCH_PLAYERS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2)
-                .clamp(2, 4);
-            let opp_onnx_bot: Option<OnnxMctsBot> = if opp.ends_with(".onnx") {
-                let p = PathBuf::from(&opp);
-                let resolved = if p.is_file() { p } else { workspace_root.join(&opp) };
-                assert!(resolved.is_file(), "BENCH_OPP ONNX '{opp}' not found");
+            let opp = &cfg.opp;
+            let bench_players = cfg.num_players;
+            let num_games = cfg.num_games;
+            let opp_onnx_bot: Option<OnnxMctsBot> = cfg.opp_model_path.as_ref().map(|resolved| {
                 let stem = resolved.file_stem().and_then(|s| s.to_str()).unwrap_or("opp_onnx");
-                Some(OnnxMctsBot::load(stem, &resolved, mcts_sims).expect("load BENCH_OPP ONNX"))
-            } else {
-                None
-            };
+                OnnxMctsBot::load(stem, resolved, cfg.mcts_sims).expect("load BENCH_OPP ONNX")
+            });
 
             let (wins, draws, tot_rounds, win_rounds, next_game) = (
                 AtomicUsize::new(0),

@@ -8,6 +8,8 @@ mod admin_models;
 mod catalog;
 mod ollama;
 mod onnx;
+#[cfg(all(test, feature = "builtin-games", feature = "ort-coreml"))]
+mod ort_bench;
 #[cfg(test)]
 mod tests;
 

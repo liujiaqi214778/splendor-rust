@@ -10,6 +10,11 @@ pub mod room;
 pub mod session;
 pub mod tls;
 
+// `ort` is an optional dependency used solely by `bot::ort_bench` unit tests
+// when `--features ort-coreml` is enabled.
+#[cfg(all(not(test), feature = "ort-coreml"))]
+use ort as _;
+
 pub use compute::{ComputeError, ComputePool, default_thread_partition};
 #[cfg(feature = "builtin-games")]
 pub use games::{builtin_game_registry, default_builtin_game, distribute_initial_rooms};

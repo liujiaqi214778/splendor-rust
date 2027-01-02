@@ -1,0 +1,2 @@
+[env]
+ORT_CACHE_DIR = { value = "target/ort-cache", relative = true }
