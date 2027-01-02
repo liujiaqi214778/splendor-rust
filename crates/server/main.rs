@@ -1,5 +1,7 @@
 //! Binary entrypoint for the Rust async board game server.
 
+mod console;
+
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,7 +18,7 @@ use boardgame_server::{
     default_thread_partition, distribute_initial_rooms,
 };
 use clap::Parser;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use console::{ConsoleLogWriter, spawn_admin_console};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -99,15 +101,18 @@ struct Args {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let log_writer = ConsoleLogWriter::new();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_target(false)
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_writer(log_writer.clone())
         .init();
 
-    let args = Args::parse();
     let total_cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -125,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
 
-    runtime.block_on(async_main(args, total_cpus, io_threads, cpu_threads))
+    runtime.block_on(async_main(args, total_cpus, io_threads, cpu_threads, log_writer))
 }
 
 async fn async_main(
@@ -133,6 +138,7 @@ async fn async_main(
     total_cpus: usize,
     io_threads: usize,
     cpu_threads: usize,
+    log_writer: ConsoleLogWriter,
 ) -> Result<(), Box<dyn std::error::Error>> {
     info!(
         "Thread partition ({total_cpus} logical cores): {io_threads} Tokio IO worker(s) + {cpu_threads} Rayon CPU worker(s)"
@@ -177,6 +183,21 @@ async fn async_main(
     }
     let server = Arc::new(game_server);
 
+    let addr = format!("{}:{}", args.host, args.port);
+    let listener = TcpListener::bind(&addr).await?;
+
+    // Ctrl+C graceful shutdown (handles external SIGINT and non-TTY runs)
+    let shutdown_sig = server.shutdown_handle();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            shutdown_sig.notify_waiters();
+        }
+    });
+
+    // Optional interactive admin console when attached to a TTY (started before startup model
+    // sync so all background logs render cleanly above the `> ` prompt).
+    let admin_console = spawn_admin_console(server.clone(), log_writer);
+
     // Background startup model sync (non-blocking to TCP bind):
     // verifies/downloads embedded built-in ONNX cache + probes Ollama once unless `--no-auto-models` is set.
     let auto_models = !args.no_auto_models;
@@ -185,36 +206,12 @@ async fn async_main(
         startup_catalog.sync_startup(auto_models).await;
     });
 
-    let addr = format!("{}:{}", args.host, args.port);
-    let listener = TcpListener::bind(&addr).await?;
-
-    // Ctrl+C graceful shutdown
-    let shutdown_sig = server.shutdown_handle();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            shutdown_sig.notify_waiters();
-        }
-    });
-
-    // Optional interactive admin console when attached to a TTY
-    if std::io::stdin().is_terminal() {
-        let admin_srv = server.clone();
-        tokio::spawn(async move {
-            println!("Type 'help' for server admin commands.");
-            let mut lines = BufReader::new(tokio::io::stdin()).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let out = admin_srv.execute_admin_command(&line).await;
-                if !out.is_empty() {
-                    println!("{out}");
-                }
-                if matches!(line.trim().to_lowercase().as_str(), "quit" | "exit") {
-                    break;
-                }
-            }
-        });
+    let serve_res = server.serve_listener(listener).await;
+    server.shutdown_handle().notify_waiters();
+    if let Some(handle) = admin_console {
+        let _ = handle.await;
     }
-
-    server.serve_listener(listener).await?;
+    serve_res?;
     Ok(())
 }
 
