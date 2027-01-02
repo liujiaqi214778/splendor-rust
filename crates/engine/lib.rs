@@ -11,6 +11,7 @@ pub mod training;
 pub use base::{DomainEvent, GameFactory, GameMatch, LegalAction, NeuralState, RuleError};
 pub use gumbel_mcts::{
     GumbelConfig, GumbelTree, SearchOutcome, SearchState, run_determinized_gumbel_mcts,
+    run_determinized_gumbel_mcts_async,
 };
 pub use mcts::{LeafValue, MAX_SEATS, relative_seat_values};
 pub use registry::GameRegistry;

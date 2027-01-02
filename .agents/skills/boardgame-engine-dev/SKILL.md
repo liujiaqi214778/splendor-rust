@@ -18,7 +18,10 @@ Follow these rules whenever adding a new board game or refactoring engine/client
   - `crates/engine/`: 100% pure synchronous game-agnostic traits & engines (`base.rs`, `registry.rs`, `gumbel_mcts.rs`, `mcts.rs`, `training.rs`, `rnad.rs`, zero `tokio`).
   - `crates/games/<game>/`: One crate per game (`splendor/`, `holdem/`), e.g., `cards.rs`, `models.rs`, `rules.rs`, `encoding.rs`, `bots.rs`, `training.rs`, `README.md`, `README.zh-CN.md`.
   - `docs/assets/`: Architecture/protocol/AI SVGs and static doc assets. All non-root docs live in `docs/`.
-- **Pure Engine Isolation**: `crates/engine/` and `crates/games/<game>/` MUST remain pure and transport-agnostic—never import Tokio networking, TCP, or room state.
+- **Pure Engine & Dependency Isolation (`crates/engine` Zero-`tokio` Invariant)**:
+  - `crates/engine/` and `crates/games/<game>/` MUST remain pure and transport-agnostic—**NEVER add `tokio`, `reqwest`, `futures`, or any async runtime / networking crate to `crates/engine/Cargo.toml` or `crates/games/*/Cargo.toml`**.
+  - **Why**: `crates/engine-py/` compiles `boardgame-engine` and concrete game crates directly into the synchronous PyO3 RL training extension (`boardgame_engine_py`). Pull-in of `tokio` or server runtime crates bloats the Python wheel, slows `maturin` builds, and violates runtime separation—`engine-py` never uses Tokio.
+  - When `crates/server` needs async search orchestration (e.g., `run_determinized_gumbel_mcts_async` for remote GPU inference), write generic `async fn` using **only Rust stdlib `std::future::Future`** so callers inject the async transport closure while `crates/engine` stays 100% runtime-free and zero-cost for `engine-py`.
 - **Single Source of Truth**: Validation, state transitions, tie-breakers, and hidden-info redaction live solely in `crates/games/<game>/`. Clients are thin renderers and command parsers.
 - **Zero-Blocking Heavy Compute**: Never block Tokio async workers with >2ms CPU work; offload via `compute.spawn_cpu(...)` / `compute.spawn_cpu_timeout(...)` (`crates/server/compute.rs`).
 

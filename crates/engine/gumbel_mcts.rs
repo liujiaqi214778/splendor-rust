@@ -16,6 +16,8 @@
 //!    determinized worlds in lockstep and pools their root statistics through the same Q-rescaling
 //!    primitives used by single-world search.
 
+use std::future::Future;
+
 use rand::Rng;
 use rand::rngs::StdRng;
 
@@ -993,12 +995,90 @@ fn build_world_configs(cfg: GumbelConfig, num_determinizations: usize) -> Vec<Gu
         .collect()
 }
 
+/// Pre-extracted root dimensions, legal moves, and encoded observation shared by sync and async
+/// determinized Gumbel MCTS entry points.
+struct DeterminizedRootMeta {
+    legal: Vec<usize>,
+    obs_dim: usize,
+    action_dim: usize,
+    num_players: usize,
+    root_actor: usize,
+    root_obs: Vec<f32>,
+}
+
+/// Extract root metadata and observation, or short-circuit with `Err(action_id)` when `<= 1`
+/// legal action exists.
+fn prepare_determinized_root(root_state: &dyn NeuralState) -> Result<DeterminizedRootMeta, usize> {
+    let legal = legal_actions_from_mask(&root_state.legal_mask());
+    if legal.is_empty() {
+        return Err(0);
+    }
+    if legal.len() == 1 {
+        return Err(legal[0]);
+    }
+    Ok(DeterminizedRootMeta {
+        legal,
+        obs_dim: root_state.obs_dim(),
+        action_dim: root_state.action_dim(),
+        num_players: root_state.num_players(),
+        root_actor: root_state.current_player_idx(),
+        root_obs: root_state.encode_obs(),
+    })
+}
+
 /// Intermediate state for `K` determinized search trees stepped together in lockstep.
 struct WorldBatchState {
     trees: Vec<GumbelTree<BoxedNeuralState>>,
     active: Vec<usize>,
     pending_obs: Vec<Vec<f32>>,
     winners: Vec<Option<usize>>,
+}
+
+impl WorldBatchState {
+    /// Pack every active world's pending leaf observation contiguously into `flat_obs` and return
+    /// the resulting batch size (`active.len()`).
+    #[inline]
+    fn pack_active_obs(&self, flat_obs: &mut Vec<f32>) -> usize {
+        flat_obs.clear();
+        for &w in &self.active {
+            flat_obs.extend_from_slice(&self.pending_obs[w]);
+        }
+        self.active.len()
+    }
+
+    /// Feed a batched neural evaluation `(logits_flat, vals_flat)` back into all active worlds,
+    /// recording completed world finalists and retiring finished trees from `self.active`.
+    fn apply_eval_batch(
+        &mut self,
+        logits_flat: &[f32],
+        vals_flat: &[f32],
+        world_cfgs: &[GumbelConfig],
+        meta: &DeterminizedRootMeta,
+        rng: &mut StdRng,
+        next_active: &mut Vec<usize>,
+    ) {
+        next_active.clear();
+        for (i, &w) in self.active.iter().enumerate() {
+            let l_start = i * meta.action_dim;
+            let v_start = i * MAX_SEATS;
+            let l_slice = logits_flat
+                .get(l_start..l_start + meta.action_dim)
+                .unwrap_or(&[]);
+            let v_slice = vals_flat
+                .get(v_start..v_start + MAX_SEATS)
+                .unwrap_or(&[]);
+            match self.trees[w].feed_eval(l_slice, v_slice, meta.num_players, world_cfgs[w], rng) {
+                Ok(next_obs) => {
+                    self.pending_obs[w] = next_obs;
+                    next_active.push(w);
+                }
+                Err(outcome) => {
+                    self.winners[w] = Some(outcome.action_id);
+                }
+            }
+        }
+        std::mem::swap(&mut self.active, next_active);
+    }
 }
 
 /// Create `k_worlds` determinized root trees and seed all of them with the single shared root NN eval.
@@ -1048,49 +1128,59 @@ fn seed_determinized_worlds(
 fn run_lockstep_world_expansion<F>(
     batch: &mut WorldBatchState,
     world_cfgs: &[GumbelConfig],
-    obs_dim: usize,
-    action_dim: usize,
-    num_players: usize,
+    meta: &DeterminizedRootMeta,
     rng: &mut StdRng,
     eval_batch: &mut F,
 ) where
     F: FnMut(&[f32], usize) -> (Vec<f32>, Vec<f32>),
 {
     let k_worlds = world_cfgs.len();
-    let mut flat_obs = Vec::with_capacity(k_worlds * obs_dim);
+    let mut flat_obs = Vec::with_capacity(k_worlds * meta.obs_dim);
     let mut next_active = Vec::with_capacity(k_worlds);
 
     while !batch.active.is_empty() {
-        let bsz = batch.active.len();
-        flat_obs.clear();
-        for &w in &batch.active {
-            flat_obs.extend_from_slice(&batch.pending_obs[w]);
-        }
-
+        let bsz = batch.pack_active_obs(&mut flat_obs);
         let (logits_flat, vals_flat) = eval_batch(&flat_obs, bsz);
-
-        next_active.clear();
-        for (i, &w) in batch.active.iter().enumerate() {
-            let l_start = i * action_dim;
-            let v_start = i * MAX_SEATS;
-            let l_slice = logits_flat
-                .get(l_start..l_start + action_dim)
-                .unwrap_or(&[]);
-            let v_slice = vals_flat
-                .get(v_start..v_start + MAX_SEATS)
-                .unwrap_or(&[]);
-            match batch.trees[w].feed_eval(l_slice, v_slice, num_players, world_cfgs[w], rng) {
-                Ok(next_obs) => {
-                    batch.pending_obs[w] = next_obs;
-                    next_active.push(w);
-                }
-                Err(outcome) => {
-                    batch.winners[w] = Some(outcome.action_id);
-                }
-            }
-        }
-        std::mem::swap(&mut batch.active, &mut next_active);
+        batch.apply_eval_batch(
+            &logits_flat,
+            &vals_flat,
+            world_cfgs,
+            meta,
+            rng,
+            &mut next_active,
+        );
     }
+}
+
+/// Async sibling of [`run_lockstep_world_expansion`] that suspends at `.await` on each batched
+/// neural evaluation and short-circuits immediately on the first inference error.
+async fn run_lockstep_world_expansion_async<F, Fut, E>(
+    batch: &mut WorldBatchState,
+    world_cfgs: &[GumbelConfig],
+    meta: &DeterminizedRootMeta,
+    rng: &mut StdRng,
+    eval_batch: &mut F,
+) -> Result<(), E>
+where
+    F: FnMut(Vec<f32>, usize) -> Fut,
+    Fut: Future<Output = Result<(Vec<f32>, Vec<f32>), E>>,
+{
+    let mut next_active = Vec::with_capacity(world_cfgs.len());
+
+    while !batch.active.is_empty() {
+        let mut flat_obs = Vec::with_capacity(batch.active.len() * meta.obs_dim);
+        let bsz = batch.pack_active_obs(&mut flat_obs);
+        let (logits_flat, vals_flat) = eval_batch(flat_obs, bsz).await?;
+        batch.apply_eval_batch(
+            &logits_flat,
+            &vals_flat,
+            world_cfgs,
+            meta,
+            rng,
+            &mut next_active,
+        );
+    }
+    Ok(())
 }
 
 /// Root search statistics aggregated across `K` determinized worlds, aligned 1:1 with `legal[0..k]`.
@@ -1216,6 +1306,30 @@ fn select_pooled_world_action(
     legal.get(best_edge).copied().unwrap_or(legal[0])
 }
 
+/// Resolve the final action after all determinized worlds finish expanding: returns the direct
+/// winner for `k_worlds == 1`, or pools root stats with `mctx` min-max Q rescaling for `k_worlds >= 2`.
+fn finalize_determinized_worlds(
+    meta: &DeterminizedRootMeta,
+    batch: &WorldBatchState,
+    root_vals: &[f32],
+    k_worlds: usize,
+    cfg: GumbelConfig,
+) -> usize {
+    if k_worlds == 1 {
+        return batch.winners[0].unwrap_or(meta.legal[0]);
+    }
+    let pooled = pool_world_root_stats(&meta.legal, meta.action_dim, &batch.trees, &batch.winners);
+    select_pooled_world_action(
+        &meta.legal,
+        &pooled,
+        root_vals,
+        meta.root_actor,
+        meta.num_players,
+        k_worlds,
+        cfg,
+    )
+}
+
 /// Run Determinized 2022 Gumbel AlphaZero search across `num_determinizations` parallel worlds,
 /// batching leaf evaluations across active worlds into a single `eval_batch` call per ply.
 ///
@@ -1223,13 +1337,12 @@ fn select_pooled_world_action(
 /// must return `(logits_flat [batch_size * action_dim], rel_values_flat [batch_size * MAX_SEATS])`.
 ///
 /// High-level pipeline:
-/// 1. Short-circuit 0/1 legal actions.
+/// 1. Short-circuit 0/1 legal actions ([`prepare_determinized_root`]).
 /// 2. Evaluate the viewer-invariant root observation once (`batch_size = 1`), handling `num_sims == 0`.
 /// 3. Split simulation budget across `K` determinized worlds ([`build_world_configs`]) and seed
 ///    all worlds with the shared root evaluation ([`seed_determinized_worlds`]).
 /// 4. Step all active worlds in lockstep with batched leaf evaluations ([`run_lockstep_world_expansion`]).
-/// 5. Return the single-world finalist directly (`K == 1`) or pool visits/Q-values with `mctx`
-///    min-max Q rescaling across surviving finalists (`K >= 2`, [`select_pooled_world_action`]).
+/// 5. Return the single-world finalist or pool visits/Q-values across worlds ([`finalize_determinized_worlds`]).
 pub fn run_determinized_gumbel_mcts<F>(
     root_state: &dyn NeuralState,
     cfg: GumbelConfig,
@@ -1240,22 +1353,14 @@ pub fn run_determinized_gumbel_mcts<F>(
 where
     F: FnMut(&[f32], usize) -> (Vec<f32>, Vec<f32>),
 {
-    let legal = legal_actions_from_mask(&root_state.legal_mask());
-    if legal.is_empty() {
-        return 0;
-    }
-    if legal.len() == 1 {
-        return legal[0];
-    }
+    let meta = match prepare_determinized_root(root_state) {
+        Ok(m) => m,
+        Err(action_id) => return action_id,
+    };
 
-    let obs_dim = root_state.obs_dim();
-    let action_dim = root_state.action_dim();
-    let num_players = root_state.num_players();
-
-    let root_obs = root_state.encode_obs();
-    let (root_logits, root_vals) = eval_batch(&root_obs, 1);
+    let (root_logits, root_vals) = eval_batch(&meta.root_obs, 1);
     if cfg.num_sims == 0 {
-        return argmax_legal_logit(&legal, &root_logits);
+        return argmax_legal_logit(&meta.legal, &root_logits);
     }
 
     let world_cfgs = build_world_configs(cfg, num_determinizations);
@@ -1264,33 +1369,59 @@ where
         &world_cfgs,
         &root_logits,
         &root_vals,
-        num_players,
+        meta.num_players,
         rng,
     );
-    run_lockstep_world_expansion(
-        &mut batch,
-        &world_cfgs,
-        obs_dim,
-        action_dim,
-        num_players,
-        rng,
-        &mut eval_batch,
-    );
+    run_lockstep_world_expansion(&mut batch, &world_cfgs, &meta, rng, &mut eval_batch);
+    finalize_determinized_worlds(&meta, &batch, &root_vals, world_cfgs.len(), cfg)
+}
 
-    if world_cfgs.len() == 1 {
-        return batch.winners[0].unwrap_or(legal[0]);
+/// Async variant of [`run_determinized_gumbel_mcts`] for stateless remote GPU inference servers.
+///
+/// Runtime-agnostic (zero `tokio` dependency): uses only `std::future::Future`, suspends at
+/// `.await` on every batched neural eval without holding CPU worker threads, and short-circuits
+/// on the first `Err(E)` so callers can immediately fall back to heuristics.
+pub async fn run_determinized_gumbel_mcts_async<F, Fut, E>(
+    root_state: Box<dyn NeuralState>,
+    cfg: GumbelConfig,
+    num_determinizations: usize,
+    rng: &mut StdRng,
+    mut eval_batch: F,
+) -> Result<usize, E>
+where
+    F: FnMut(Vec<f32>, usize) -> Fut,
+    Fut: Future<Output = Result<(Vec<f32>, Vec<f32>), E>>,
+{
+    let mut meta = match prepare_determinized_root(root_state.as_ref()) {
+        Ok(m) => m,
+        Err(action_id) => return Ok(action_id),
+    };
+
+    let root_obs = std::mem::take(&mut meta.root_obs);
+    let (root_logits, root_vals) = eval_batch(root_obs, 1).await?;
+    if cfg.num_sims == 0 {
+        return Ok(argmax_legal_logit(&meta.legal, &root_logits));
     }
 
-    let pooled = pool_world_root_stats(&legal, action_dim, &batch.trees, &batch.winners);
-    select_pooled_world_action(
-        &legal,
-        &pooled,
+    let world_cfgs = build_world_configs(cfg, num_determinizations);
+    let mut batch = seed_determinized_worlds(
+        root_state.as_ref(),
+        &world_cfgs,
+        &root_logits,
         &root_vals,
-        root_state.current_player_idx(),
-        num_players,
+        meta.num_players,
+        rng,
+    );
+    drop(root_state);
+    run_lockstep_world_expansion_async(&mut batch, &world_cfgs, &meta, rng, &mut eval_batch)
+        .await?;
+    Ok(finalize_determinized_worlds(
+        &meta,
+        &batch,
+        &root_vals,
         world_cfgs.len(),
         cfg,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -1552,6 +1683,35 @@ mod tests {
 
         assert_eq!(a_single, 1, "single-world Gumbel must pick higher-Q action 1");
         assert_eq!(a_multi, 1, "multi-world pooled Gumbel must rescale Q and pick action 1");
+
+        // Verify zero-tokio async MCTS produces identical results and short-circuits on error.
+        let mut rng_async = StdRng::seed_from_u64(11);
+        let fut = run_determinized_gumbel_mcts_async(state.clone_state(), cfg, 2, &mut rng_async, |obs, bsz| {
+            let res = eval(&obs, bsz);
+            async move { Ok::<_, &'static str>(res) }
+        });
+        let a_async = poll_ready_once(fut).unwrap();
+        assert_eq!(a_async, a_multi);
+
+        let mut rng_err = StdRng::seed_from_u64(11);
+        let mut calls = 0usize;
+        let err_fut = run_determinized_gumbel_mcts_async(state.clone_state(), cfg, 2, &mut rng_err, |_obs, _bsz| {
+            calls += 1;
+            async move { Err::<(Vec<f32>, Vec<f32>), _>("infer offline") }
+        });
+        assert_eq!(poll_ready_once(err_fut), Err("infer offline"));
+        assert_eq!(calls, 1, "async MCTS must short-circuit immediately on first eval error");
+    }
+
+    fn poll_ready_once<F: Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut fut = std::pin::pin!(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("expected immediately ready future in sync test"),
+        }
     }
 
     #[derive(Clone)]

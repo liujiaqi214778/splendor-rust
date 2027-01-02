@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 480" width="980" height="480" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.2" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="6" y="6" width="968" height="468" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="490" y="33" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">Stateless GPU Dynamic-Batching Inference Architecture</text>
+  <text x="490" y="51" text-anchor="middle" font-size="11.5" fill="#64748B">Controlled by --infer-url: remote GPU batching (all-Tokio gateway) vs. default local CPU (Rayon + tract-onnx)</text>
+
+  <!-- ==================== LEFT: boardgame-server ==================== -->
+  <rect x="20" y="66" width="540" height="362" rx="12" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5"/>
+  <text x="36" y="86" font-size="12.5" font-weight="700" fill="#0F172A">boardgame-server (Rust · Rules Engine + Async Gateway)</text>
+
+  <!-- Top Shared Row -->
+  <g filter="url(#sh)">
+    <rect x="42" y="96" width="196" height="46" rx="8" fill="#F8FAFC" stroke="#64748B" stroke-width="1.3"/>
+    <text x="140" y="116" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Rooms 1 .. N</text>
+    <text x="140" y="133" text-anchor="middle" font-size="10.5" fill="#475569">TCP/TLS · GameMatch</text>
+
+    <rect x="270" y="96" width="274" height="46" rx="8" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.4"/>
+    <text x="407" y="116" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">Lock-Free Bot Dispatch</text>
+    <text x="407" y="133" text-anchor="middle" font-size="10.5" fill="#2563EB">Clone NeuralState · --infer-url switch</text>
+  </g>
+  <line x1="238" y1="119" x2="265" y2="119" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-s)"/>
+
+  <!-- Branch A Trigger -->
+  <line x1="407" y1="142" x2="407" y2="164" stroke="#2563EB" stroke-width="2" marker-end="url(#arr-b)"/>
+  <rect x="416" y="145" width="96" height="17" rx="8.5" fill="#DBEAFE"/>
+  <text x="464" y="157" text-anchor="middle" font-size="10" font-weight="700" fill="#1D4ED8">--infer-url set</text>
+
+  <!-- Branch B Trigger (clean left gutter x=31) -->
+  <path d="M 310 142 L 310 153 Q 310 157 304 157 L 37 157 Q 31 157 31 163 L 31 366 Q 31 372 37 372 L 49 372"
+        fill="none" stroke="#64748B" stroke-width="1.7" stroke-dasharray="5 3" marker-end="url(#arr-s)"/>
+  <rect x="86" y="148" width="132" height="17" rx="8.5" fill="#E2E8F0"/>
+  <text x="152" y="160" text-anchor="middle" font-size="10" font-weight="700" fill="#334155">Default (no --infer-url)</text>
+
+  <!-- Mode A: Remote GPU -->
+  <rect x="42" y="170" width="502" height="140" rx="10" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="56" y="188" font-size="11.2" font-weight="700" fill="#1E3A8A">Remote Mode (All-Tokio workers · no local Rayon / tract-onnx)</text>
+
+  <g filter="url(#sh)">
+    <rect x="54" y="198" width="222" height="72" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+    <text x="165" y="218" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">RemoteOnnxBot (Tokio)</text>
+    <text x="165" y="236" text-anchor="middle" font-size="10.5" fill="#475569">Async MCTS (std::future only)</text>
+    <text x="165" y="254" text-anchor="middle" font-size="10.5" fill="#2563EB">Tree step → flat obs</text>
+
+    <rect x="314" y="198" width="218" height="72" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+    <text x="423" y="218" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">RemoteInferClient</text>
+    <text x="423" y="236" text-anchor="middle" font-size="10.5" fill="#475569">Micro-batch: ≤ 2ms / 64 rows</text>
+    <text x="423" y="254" text-anchor="middle" font-size="10.5" fill="#2563EB">FP16 binary · HTTP/1.1 keep-alive</text>
+  </g>
+  <line x1="276" y1="224" x2="309" y2="224" stroke="#2563EB" stroke-width="1.9" marker-end="url(#arr-b)"/>
+  <text x="295" y="218" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1D4ED8">obs</text>
+  <line x1="314" y1="248" x2="281" y2="248" stroke="#059669" stroke-width="1.9" stroke-dasharray="4 3" marker-end="url(#arr-g)"/>
+  <text x="295" y="261" text-anchor="middle" font-size="9.5" font-weight="700" fill="#059669">p, v</text>
+
+  <!-- Fallback Pill -->
+  <rect x="54" y="278" width="478" height="24" rx="6" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.2"/>
+  <text x="293" y="294" text-anchor="middle" font-size="10.5" font-weight="600" fill="#92400E">Timeout / Outage / HTTP 503 → Instant HeuristicBot fallback</text>
+
+  <!-- Mode B: Local CPU -->
+  <rect x="42" y="322" width="502" height="94" rx="10" fill="#F1F5F9" stroke="#64748B" stroke-width="1.4"/>
+  <text x="56" y="340" font-size="11.2" font-weight="700" fill="#334155">Default Local Mode (Tokio IO + Rayon ComputePool)</text>
+
+  <g filter="url(#sh)">
+    <rect x="54" y="350" width="142" height="54" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1.3"/>
+    <text x="125" y="372" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">OnnxMctsBot</text>
+    <text x="125" y="390" text-anchor="middle" font-size="10.2" fill="#475569">ComputePool::spawn_cpu</text>
+
+    <rect x="224" y="350" width="148" height="54" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1.3"/>
+    <text x="298" y="372" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">Sync Gumbel MCTS</text>
+    <text x="298" y="390" text-anchor="middle" font-size="10.2" fill="#475569">Rayon worker thread</text>
+
+    <rect x="400" y="350" width="132" height="54" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1.3"/>
+    <text x="466" y="372" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">tract-onnx</text>
+    <text x="466" y="390" text-anchor="middle" font-size="10.2" fill="#475569">In-process CPU</text>
+  </g>
+  <line x1="196" y1="377" x2="219" y2="377" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-s)"/>
+  <line x1="372" y1="377" x2="395" y2="377" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-s)"/>
+
+  <!-- ==================== NETWORK BRIDGE ==================== -->
+  <!-- Control plane -->
+  <line x1="544" y1="119" x2="703" y2="119" stroke="#7C3AED" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr-p)"/>
+  <text x="626" y="109" text-anchor="middle" font-size="10.2" font-weight="700" fill="#6D28D9">/v1/models (meta/admin)</text>
+  <text x="626" y="133" text-anchor="middle" font-size="9.6" fill="#7C3AED">Sync &amp; model add/rm</text>
+
+  <!-- Forward -->
+  <line x1="532" y1="214" x2="703" y2="214" stroke="#2563EB" stroke-width="2.3" marker-end="url(#arr-b)"/>
+  <text x="626" y="196" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1D4ED8">POST /v1/infer/&lt;m&gt;</text>
+  <text x="626" y="208" text-anchor="middle" font-size="9.8" fill="#1E40AF">FP16 [B, obs_dim]</text>
+  <text x="626" y="229" text-anchor="middle" font-size="9.5" fill="#475569">Raw flat obs</text>
+
+  <!-- Return -->
+  <line x1="708" y1="264" x2="538" y2="264" stroke="#059669" stroke-width="2.3" marker-end="url(#arr-g)"/>
+  <text x="626" y="255" text-anchor="middle" font-size="10.5" font-weight="700" fill="#047857">200 OK · FP16</text>
+  <text x="626" y="278" text-anchor="middle" font-size="9.8" fill="#065F46">[B, act + val]</text>
+
+  <!-- ==================== RIGHT: Stateless Inference Service ==================== -->
+  <rect x="692" y="66" width="268" height="362" rx="12" fill="#FAF5FF" stroke="#8B5CF6" stroke-width="1.6"/>
+  <text x="826" y="86" text-anchor="middle" font-size="12.5" font-weight="700" fill="#4C1D95">Stateless Inference Service</text>
+  <text x="826" y="102" text-anchor="middle" font-size="10" fill="#6D28D9">Independent process · LB-scalable</text>
+
+  <g filter="url(#sh)">
+    <rect x="708" y="112" width="236" height="54" rx="8" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.4"/>
+    <text x="826" y="133" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5B21B6">HTTP/1.1 Keep-Alive Ingress</text>
+    <text x="826" y="151" text-anchor="middle" font-size="10.2" fill="#475569">/healthz · /v1/models · /v1/infer/&lt;m&gt;</text>
+
+    <rect x="708" y="188" width="236" height="62" rx="8" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="1.4"/>
+    <text x="826" y="209" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5B21B6">Per-Model DynamicBatcher</text>
+    <text x="826" y="226" text-anchor="middle" font-size="10.2" fill="#7C3AED">Coalesce ≤ 2ms / 256 rows</text>
+    <text x="826" y="242" text-anchor="middle" font-size="10" fill="#475569">Queue cap → HTTP 503 backpressure</text>
+
+    <rect x="708" y="272" width="236" height="90" rx="8" fill="#F3E8FF" stroke="#7C3AED" stroke-width="1.6"/>
+    <text x="826" y="293" text-anchor="middle" font-size="11.5" font-weight="700" fill="#4C1D95">ONNX Runtime Backend</text>
+    <text x="826" y="311" text-anchor="middle" font-size="10.2" fill="#5B21B6">Dynamic-batch GPU forward (FP16/BF16)</text>
+    <text x="826" y="329" text-anchor="middle" font-size="10.2" fill="#1E293B">In-graph tokenize + forward</text>
+    <text x="826" y="347" text-anchor="middle" font-size="10" fill="#6D28D9">Pure NN only (no rules / no MCTS)</text>
+
+    <rect x="708" y="376" width="236" height="38" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
+    <text x="826" y="399" text-anchor="middle" font-size="10.5" font-weight="700" fill="#065F46">Stateless · Game-Agnostic · Scalable</text>
+  </g>
+  <line x1="826" y1="166" x2="826" y2="183" stroke="#7C3AED" stroke-width="1.8" marker-end="url(#arr-p)"/>
+  <line x1="826" y1="250" x2="826" y2="267" stroke="#7C3AED" stroke-width="1.8" marker-end="url(#arr-p)"/>
+
+  <!-- ==================== FOOTER ==================== -->
+  <rect x="20" y="438" width="940" height="28" rx="7" fill="#EEF2FF" stroke="#6366F1" stroke-width="1.3"/>
+  <text x="490" y="456" text-anchor="middle" font-size="11" font-weight="600" fill="#312E81">Dependency Boundary: crates/engine uses std::future only (zero tokio) — keeping crates/engine-py lean and runtime-free</text>
+</svg>
